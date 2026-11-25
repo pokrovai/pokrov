@@ -42,18 +42,30 @@ mod llm_proxy_gateway_auth_failure_path;
 mod llm_proxy_happy_path;
 #[path = "integration/llm_proxy_output_sanitization_path.rs"]
 mod llm_proxy_output_sanitization_path;
+#[path = "integration/llm_proxy_provider_headers_path.rs"]
+mod llm_proxy_provider_headers_path;
+#[path = "integration/llm_proxy_redirect_hardening_path.rs"]
+mod llm_proxy_redirect_hardening_path;
 #[path = "integration/llm_proxy_route_and_stream_contract_path.rs"]
 mod llm_proxy_route_and_stream_contract_path;
 #[path = "integration/llm_proxy_routing_path.rs"]
 mod llm_proxy_routing_path;
+#[path = "integration/llm_proxy_secret_redaction_path.rs"]
+mod llm_proxy_secret_redaction_path;
 #[path = "integration/llm_proxy_stream_output_sanitization_path.rs"]
 mod llm_proxy_stream_output_sanitization_path;
 #[path = "integration/llm_proxy_streaming_path.rs"]
 mod llm_proxy_streaming_path;
 #[path = "common/llm_proxy_test_support.rs"]
 pub mod llm_proxy_test_support;
+#[path = "integration/llm_proxy_unavailable_provider_routing_path.rs"]
+mod llm_proxy_unavailable_provider_routing_path;
 #[path = "integration/llm_proxy_upstream_error_path.rs"]
 mod llm_proxy_upstream_error_path;
+#[path = "integration/llm_proxy_wildcard_model_veto_path.rs"]
+mod llm_proxy_wildcard_model_veto_path;
+#[path = "integration/llm_proxy_wildcard_routing_path.rs"]
+mod llm_proxy_wildcard_routing_path;
 #[path = "integration/llm_sse_tool_argument_policy_path.rs"]
 mod llm_sse_tool_argument_policy_path;
 #[path = "integration/llm_sse_tool_arguments_path.rs"]
