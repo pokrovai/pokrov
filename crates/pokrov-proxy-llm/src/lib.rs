@@ -2,6 +2,7 @@ pub mod audit;
 pub mod errors;
 pub mod handler;
 pub mod normalize;
+pub(crate) mod redaction;
 pub mod routing;
 pub mod stream;
 #[cfg(feature = "llm_payload_trace")]

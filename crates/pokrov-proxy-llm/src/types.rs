@@ -1,8 +1,8 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use bytes::Bytes;
 use futures_util::stream::BoxStream;
-use http::StatusCode;
+use http::{HeaderMap, StatusCode};
 use pokrov_config::UpstreamAuthMode;
 use pokrov_core::types::PolicyAction;
 use serde::Serialize;
@@ -58,6 +58,13 @@ pub struct ContentBlock {
     pub json: Option<Value>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteMatchKind {
+    Canonical,
+    Alias,
+    Wildcard,
+}
+
 #[derive(Debug, Clone)]
 pub struct RouteResolution {
     pub provider_id: String,
@@ -65,8 +72,10 @@ pub struct RouteResolution {
     pub base_url: String,
     pub effective_upstream_path: String,
     pub canonical_model: String,
-    pub resolved_via_alias: bool,
+    pub match_kind: RouteMatchKind,
+    pub matched_pattern: Option<String>,
     pub api_key: Option<String>,
+    pub upstream_headers: Arc<HeaderMap>,
     pub timeout_ms: u64,
     pub retry_budget: u8,
     pub output_sanitization: bool,

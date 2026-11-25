@@ -85,7 +85,9 @@ pub async fn handle_chat_completions(
         )
         .await
         .map_err(|error| {
-            if error.code().as_str().starts_with("upstream_") {
+            // RouteUnavailable is a pre-dispatch routing failure recorded by
+            // its own metric; no upstream transport was attempted.
+            if error.code().as_str().starts_with("upstream_") && !error.is_route_unavailable() {
                 let error_class = match error.upstream_status() {
                     Some(status) if (400..500).contains(&status) => "upstream_4xx",
                     Some(status) if (500..600).contains(&status) => "upstream_5xx",

@@ -85,6 +85,12 @@ WARNING:
 
 ## Local Run
 
+For the local zai-gate setup, create `env/pokrov.local.yaml` (gitignored) from
+`config/pokrov.example.yaml`, then run `./scripts/run-pokrov-local.sh`. Pass an
+alternate config path as the first argument; a relative path is resolved
+against your current working directory, while the default config is looked up
+in the repository root.
+
 ```bash
 export POKROV_API_KEY='dev-bootstrap-key'
 cargo run -p pokrov-runtime -- --config ./config/pokrov.example.yaml
@@ -132,7 +138,30 @@ curl -sS -X POST http://127.0.0.1:8080/v1/chat/completions \
 - `llm.providers[*].id` must be unique and referenced by `llm.routes[*].provider_id`.
 - `llm.providers[*].profile_id` (optional) sets provider-level profile fallback.
 - Provider secrets must use `env:` or `file:` references in `llm.providers[*].auth.api_key`.
-- Only enabled providers and enabled routes are loaded into the runtime route table.
+- `llm.providers[*].auth.headers` adds static headers to every upstream request;
+  values must be `env:` or `file:` references, and reserved/hop-by-hop header
+  names (including `authorization`, `proxy-authorization`, and
+  `proxy-authenticate`) are rejected. Duplicate exact keys fail YAML parsing;
+  case-insensitive duplicates fail validation.
+- Only enabled providers and enabled routes are loaded into the runtime route
+  table. Routes from providers whose configured credential/header references
+  cannot be resolved (or whose resolved headers are invalid) remain selectable
+  but return `503 upstream_unavailable`; they never fall back to a broader
+  wildcard or another provider. No configured credential keeps a provider
+  eligible under the normal auth-mode rules.
+- `llm.routes[*].model` accepts an opt-in trailing-`*` prefix wildcard (`zai/*`, `gpt-*`,
+  or bare `*`). Exact routes win over wildcards, the longest wildcard prefix wins,
+  wildcard routes must not define `aliases`, and `/v1/models` lists only usable
+  exact/alias routes.
+- Wildcard matches forward the trimmed, case-preserved requested model only when
+  input policy leaves the `/model` field unchanged. A policy transform of
+  `/model` fails the request with `403 policy_blocked` before any upstream call;
+  wildcard logs/audit use the configured pattern rather than the client model.
+- Upstream redirects are disabled: `base_url` + `upstream_path` must be the final
+  endpoint, and any 3xx (with or without `Location`) returns `502 upstream_error`
+  without following, retrying, or relaying redirect content.
+- Readiness requires at least one enabled exact/alias/wildcard route with a
+  usable provider.
 - `llm.defaults.profile_id` controls fallback profile selection when payload metadata
   does not specify a valid profile.
 - Effective LLM profile precedence is: request `metadata.profile` -> provider `profile_id` ->

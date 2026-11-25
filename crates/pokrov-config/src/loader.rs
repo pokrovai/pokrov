@@ -53,6 +53,58 @@ mod tests {
     use super::load_runtime_config;
 
     #[test]
+    fn rejects_duplicate_provider_auth_header_keys_at_yaml_load() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock should be monotonic for test id")
+            .as_nanos();
+        let config_path = std::env::temp_dir().join(format!(
+            "pokrov-config-loader-duplicate-headers-{unique}.yaml"
+        ));
+        let config = r#"
+server:
+  host: 127.0.0.1
+  port: 8080
+logging:
+  level: info
+  format: json
+shutdown:
+  drain_timeout_ms: 5000
+  grace_period_ms: 10000
+security:
+  api_keys: []
+sanitization:
+  enabled: false
+llm:
+  providers:
+    - id: openai
+      base_url: https://api.openai.com/v1
+      auth:
+        headers:
+          x-api-key: env:OPENAI_API_KEY
+          x-api-key: env:OPENAI_API_KEY
+      enabled: true
+  routes:
+    - model: gpt-4o-mini
+      provider_id: openai
+      enabled: true
+  defaults:
+    profile_id: strict
+    output_sanitization: false
+"#;
+        fs::write(&config_path, config).expect("temp config file must be written");
+
+        let error = load_runtime_config(&config_path)
+            .expect_err("duplicate provider auth header keys must fail YAML loading");
+        assert!(
+            error.to_string().contains("duplicate provider auth header key"),
+            "unexpected error: {error}"
+        );
+
+        let _ = fs::remove_file(config_path);
+    }
+
+    #[test]
     fn resolves_relative_llm_payload_trace_output_path_against_config_directory() {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)

@@ -17,6 +17,7 @@ pub use auth::{
 };
 pub use llm::{
     LlmConfig, LlmDefaultsConfig, LlmProviderAuthConfig, LlmProviderConfig, LlmRouteConfig,
+    ProviderHeaders,
 };
 pub use mcp::{
     McpConfig, McpDefaultsConfig, McpServerDefinition, McpToolPolicy, ToolArgumentConstraints,

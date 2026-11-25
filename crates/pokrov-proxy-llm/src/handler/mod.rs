@@ -17,10 +17,11 @@ use crate::{
     normalize::{
         estimate_token_units, normalize_request, normalize_responses_payload, resolve_profile_id,
     },
+    redaction::SecretScrubber,
     routing::{select_upstream_credential, ProviderRouteTable},
     types::{
-        LLMProxyBody, LLMProxyResponse, RouteResolution, UpstreamCredentialOrigin,
-        UpstreamJsonResponse, RESPONSES_ENDPOINT,
+        LLMProxyBody, LLMProxyResponse, RouteMatchKind, RouteResolution,
+        UpstreamCredentialOrigin, UpstreamJsonResponse, RESPONSES_ENDPOINT,
     },
     upstream::UpstreamClient,
 };
@@ -117,7 +118,6 @@ impl LLMProxyHandler {
         let started = Instant::now();
         let envelope = normalize_request(&request_id, payload)?;
         let estimated_token_units = estimate_token_units(&envelope.original_payload);
-        let normalized_model_key = normalize_model_key(&envelope.model);
         let route = match self.routes.resolve(&request_id, &envelope.model) {
             Ok(route) => {
                 self.metrics.on_model_resolution();
@@ -125,29 +125,42 @@ impl LLMProxyHandler {
             }
             Err(error) => {
                 self.metrics.on_model_resolution_failed();
+                let log_model = self.routes.audit_model_for_log(&envelope.model);
                 tracing::info!(
                     component = "llm_proxy",
                     action = "model_resolution",
                     request_id = %request_id,
                     route = %endpoint,
-                    input_model_key = %envelope.model,
-                    normalized_model_key = %normalized_model_key,
+                    input_model_key = %log_model,
+                    normalized_model_key = %normalize_model_key(&log_model),
                     resolution_status = %error.code().as_str(),
                 );
                 return Err(error);
             }
+        };
+        let audit_model = match route.match_kind {
+            RouteMatchKind::Wildcard => route
+                .matched_pattern
+                .clone()
+                .unwrap_or_else(|| "<wildcard>".to_string()),
+            RouteMatchKind::Canonical | RouteMatchKind::Alias => envelope.model.clone(),
+        };
+        let normalized_audit_model_key = normalize_model_key(&audit_model);
+        let log_canonical_model = match route.match_kind {
+            RouteMatchKind::Wildcard => audit_model.as_str(),
+            RouteMatchKind::Canonical | RouteMatchKind::Alias => route.canonical_model.as_str(),
         };
         tracing::info!(
             component = "llm_proxy",
             action = "model_resolution",
             request_id = %request_id,
             route = %endpoint,
-            input_model_key = %envelope.model,
-            normalized_model_key = %normalized_model_key,
-            canonical_model = %route.canonical_model,
-            resolved_model = %route.canonical_model,
+            input_model_key = %audit_model,
+            normalized_model_key = %normalized_audit_model_key,
+            canonical_model = %log_canonical_model,
+            resolved_model = %log_canonical_model,
             provider_id = %route.provider_id,
-            resolved_via_alias = route.resolved_via_alias,
+            match_kind = ?route.match_kind,
             resolution_status = "resolved",
         );
         let profile_id = resolve_profile_id(
@@ -161,7 +174,7 @@ impl LLMProxyHandler {
             action = "request_received",
             request_id = %request_id,
             endpoint = %endpoint,
-            model = %envelope.model,
+            model = %audit_model,
             provider_id = %route.provider_id,
             profile_id = %profile_id,
             stream = envelope.stream,
@@ -218,7 +231,7 @@ impl LLMProxyHandler {
                     endpoint,
                     profile_id: &profile_id,
                     provider_id: None,
-                    model: &envelope.model,
+                    model: &audit_model,
                     stream: envelope.stream,
                     final_action,
                     rule_hits_total: total_hits,
@@ -239,6 +252,38 @@ impl LLMProxyHandler {
                 sanitized_payload = sanitized;
                 restore_tool_definitions(&envelope.original_payload, &mut sanitized_payload);
             }
+        }
+
+        // A wildcard route forwards the client model only while policy leaves
+        // the `/model` field byte-identical. Any replacement would silently
+        // change the upstream target identity, so the request fails closed.
+        if route.match_kind == RouteMatchKind::Wildcard
+            && !wildcard_model_unmodified(&envelope.original_payload, &sanitized_payload)
+        {
+            let error = LLMProxyError::policy_blocked(
+                request_id.clone(),
+                "model field was modified by policy for a wildcard route",
+            );
+            self.emit_terminal_event(TerminalEvent {
+                request_id: &request_id,
+                endpoint,
+                profile_id: &profile_id,
+                provider_id: None,
+                model: &audit_model,
+                stream: envelope.stream,
+                final_action: PolicyAction::Block,
+                rule_hits_total: total_hits,
+                blocked: true,
+                upstream_status: None,
+                duration_ms: started.elapsed().as_millis() as u64,
+                estimated_token_units,
+                auth_mode: mode_as_str(auth_mode),
+                credential_origin: UpstreamCredentialOrigin::Config,
+                tokenized_spans_total: rehydration_map.spans_total(),
+                rehydrated_tokens_total: 0,
+                unrestored_tokens_total: 0,
+            });
+            return Err(error);
         }
 
         override_payload_model(&mut sanitized_payload, &route.canonical_model);
@@ -263,7 +308,7 @@ impl LLMProxyHandler {
                     endpoint,
                     request_id,
                     profile_id,
-                    envelope.model,
+                    audit_model,
                     route,
                     sanitized_payload,
                     final_action,
@@ -283,7 +328,7 @@ impl LLMProxyHandler {
             endpoint,
             request_id,
             profile_id,
-            envelope.model,
+            audit_model,
             route,
             sanitized_payload,
             final_action,
@@ -338,6 +383,9 @@ impl LLMProxyHandler {
         rehydration_map: RehydrationMap,
     ) -> Result<LLMProxyResponse, LLMProxyError> {
         let tokenized_spans_total = rehydration_map.spans_total();
+        let route_scrubber = SecretScrubber::from_route(&route, None);
+        #[cfg(feature = "llm_payload_trace")]
+        let log_scrubber = SecretScrubber::from_route(&route, upstream_credential.as_deref());
         let upstream = self
             .upstream
             .execute_json(&request_id, &route, &sanitized_payload, upstream_credential.as_deref())
@@ -369,6 +417,13 @@ impl LLMProxyHandler {
                 return Err(error);
             }
         };
+
+        // Resolved provider credentials and configured auth headers are
+        // Pokrov-owned secrets in every auth mode; scrub them before output
+        // policy so a provider echo never reaches the client. The selected
+        // passthrough credential is deliberately not part of this scrubber:
+        // the client already owns it and its response body stays unchanged.
+        route_scrubber.redact_json_in_place(&mut body);
 
         let mut sanitized_output = false;
         if route.output_sanitization {
@@ -447,7 +502,7 @@ impl LLMProxyHandler {
             )?;
         }
         #[cfg(feature = "llm_payload_trace")]
-        self.upstream.emit_response_trace(&request_id, &route, endpoint, &body);
+        self.upstream.emit_response_trace(&request_id, &route, endpoint, &body, &log_scrubber);
 
         // Rehydration runs strictly after output policy evaluation and payload
         // tracing so restored originals are never re-scanned or traced.
@@ -544,6 +599,18 @@ fn override_payload_model(payload: &mut Value, canonical_model: &str) {
     object.insert("model".to_string(), Value::String(canonical_model.to_string()));
 }
 
+/// Wildcard routes require the policy left the model leaf untouched; a missing
+/// or non-string effective model also fails closed.
+fn wildcard_model_unmodified(original_payload: &Value, sanitized_payload: &Value) -> bool {
+    matches!(
+        (
+            original_payload.get("model"),
+            sanitized_payload.get("model"),
+        ),
+        (Some(Value::String(original)), Some(Value::String(sanitized))) if original == sanitized
+    )
+}
+
 /// Preserves original tool definitions so sanitization cannot break tool-calling contracts.
 ///
 /// Tool schemas and names must remain byte-stable for upstream function-calling validation.
@@ -564,7 +631,18 @@ fn restore_tool_definitions(original_payload: &Value, sanitized_payload: &mut Va
 mod tests {
     use serde_json::json;
 
-    use super::restore_tool_definitions;
+    use super::{restore_tool_definitions, wildcard_model_unmodified};
+
+    #[test]
+    fn wildcard_model_comparison_requires_identical_strings() {
+        let original = json!({"model": "Zai/GLM-5.4"});
+        assert!(wildcard_model_unmodified(&original, &json!({"model": "Zai/GLM-5.4"})));
+        assert!(!wildcard_model_unmodified(&original, &json!({"model": "zai/glm-5.4"})));
+        assert!(!wildcard_model_unmodified(&original, &json!({"model": "[PKV_TOKEN]"})));
+        assert!(!wildcard_model_unmodified(&original, &json!({})));
+        assert!(!wildcard_model_unmodified(&original, &json!({"model": 42})));
+        assert!(!wildcard_model_unmodified(&json!({}), &json!({"model": 42})));
+    }
 
     #[test]
     fn restore_tool_definitions_keeps_original_tools_payload() {

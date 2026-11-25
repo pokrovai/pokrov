@@ -9,5 +9,5 @@ pub use model::{
     AuthConfig, GatewayAuthMode, IdentityConfig, IdentitySource, McpConfig, McpDefaultsConfig,
     McpServerDefinition, McpToolPolicy, ToolArgumentConstraints, UpstreamAuthMode,
 };
-pub use model_key::normalize_model_key;
+pub use model_key::{normalize_model_key, wildcard_model_prefix};
 pub use rate_limit::{RateLimitConfig, RateLimitEnforcementMode, RateLimitProfile};

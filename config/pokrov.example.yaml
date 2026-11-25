@@ -208,6 +208,13 @@ llm:
       upstream_path: /chat/completions
       auth:
         api_key: env:OPENAI_API_KEY
+        # Static headers forwarded on every upstream request. Values must be
+        # env:VAR or file:/path references; reserved headers (including
+        # proxy-authorization) and duplicate keys are rejected. A provider with
+        # unresolved or invalid resolved headers stays selectable but returns
+        # 503 upstream_unavailable instead of falling back to another route.
+        # headers:
+        #   x-api-key: env:OPENAI_API_KEY
       timeout_ms: 30000
       retry_budget: 1
       enabled: true
@@ -219,6 +226,15 @@ llm:
         - team-default-mini
       output_sanitization: true
       enabled: true
+    # Opt-in prefix wildcard with exactly one trailing '*'. Exact routes win;
+    # the longest prefix wins; aliases are not allowed. The requested model is
+    # forwarded trimmed and case-preserved only if policy leaves /model
+    # unchanged; otherwise the request fails with 403 policy_blocked. Wildcard
+    # models are not listed by /v1/models and are not logged from client text.
+    # - model: "zai/*"
+    #   provider_id: openai
+    #   output_sanitization: true
+    #   enabled: true
   defaults:
     profile_id: strict
     output_sanitization: true

@@ -70,6 +70,13 @@ logging:
 | `format` | `enum` | `json` | Log format. Only `json` is supported in v1. |
 | `component` | `string` | `runtime` | Component name included in all log entries. |
 
+Pokrov installs a dedicated deny layer for tracing targets `h2` and `h2::*`,
+independent of the configured `RUST_LOG`/`logging.level` filter. HTTP/2
+implementation diagnostics can carry provider-controlled frame and GOAWAY data,
+so `h2` debug/trace events stay suppressed even when a target-specific
+`RUST_LOG` directive enables a submodule. Use Pokrov's own `llm_proxy` events
+for request-level upstream diagnostics instead.
+
 ---
 
 ## shutdown
@@ -101,7 +108,7 @@ security:
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `fail_on_unresolved_api_keys` | `bool` | `false` | If `true`, runtime fails to start when any API key reference cannot be resolved. |
-| `fail_on_unresolved_provider_keys` | `bool` | `false` | If `true`, runtime fails to start when any provider API key reference cannot be resolved. |
+| `fail_on_unresolved_provider_keys` | `bool` | `false` | If `true`, runtime fails to start when any provider auth reference (API key or configured header) cannot be resolved. An invalid *resolved* header name/value does not abort startup; it marks that provider unavailable instead. |
 | `api_keys` | `array` | `[]` | Gateway API key bindings. Each key maps to a sanitization profile. |
 | `api_keys[].key` | `string` | _required_ | Secret reference: `env:VAR_NAME` (from environment) or `file:/path` (from file). |
 | `api_keys[].profile` | `string` | _required_ | Sanitization profile to bind this key to. Must be one of `minimal`, `strict`, `custom`. |
@@ -685,7 +692,8 @@ llm:
 | `base_url` | `string` | _required_ | Provider API base URL. |
 | `profile_id` | `string?` | `null` | Optional provider-level fallback profile for LLM sanitization. Must be one of `minimal`, `strict`, `custom`. |
 | `upstream_path` | `string?` | `null` | Override upstream endpoint path. Must start with `/`. Normalized to remove trailing slashes and double slashes. |
-| `auth.api_key` | `string` | `""` | Optional provider API key reference: `env:VAR_NAME` or `file:/path`. Leave empty for local/no-auth upstreams; Pokrov skips the upstream `Authorization` header when no key is configured. |
+| `auth.api_key` | `string` | `""` | Optional provider API key reference: `env:VAR_NAME` or `file:/path`. Leave empty for local/no-auth upstreams; Pokrov skips the upstream `Authorization` header when no key is configured. A configured reference that cannot be resolved keeps the provider's routes selectable but marks the provider unavailable; selected requests return `503 upstream_unavailable` with no fallback. |
+| `auth.headers` | `map<string,string>` | `{}` | Static extra HTTP headers sent on every upstream LLM request (JSON and SSE). Each value must be an `env:VAR_NAME` or `file:/path` secret reference. Reserved/hop-by-hop names (`authorization`, `proxy-authorization`, `proxy-authenticate`, `host`, `content-length`, `content-type`, `connection`, `transfer-encoding`, `upgrade`, `te`, `trailer`, `proxy-connection`, `keep-alive`) are rejected, as are case-insensitive duplicate names. Duplicate exact keys are rejected while parsing the config. If any configured header reference cannot be resolved, or a resolved name/value is not a valid HTTP header, the provider is marked unavailable; a partial header set is never sent. |
 | `timeout_ms` | `u64` | `30000` | Upstream request timeout (ms). |
 | `retry_budget` | `u8` | `0` | Number of retry attempts on upstream failure (5xx/network). `0` = no retries. |
 | `enabled` | `bool` | _required_ | Whether the provider is active. Disabled providers are skipped during route resolution. |
@@ -694,11 +702,11 @@ llm:
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `model` | `string` | _required_ | Canonical model ID exposed to clients. |
+| `model` | `string` | _required_ | Canonical model ID exposed to clients. May instead be a prefix wildcard with exactly one trailing `*`: `zai/*`, `gpt-*`, or bare `*`. A `*` elsewhere, a non-final `*`, or whitespace immediately before `*` is rejected. Exact routes always win over wildcard routes; wildcard matches use the longest normalized prefix, with bare `*` as the last-resort catch-all. Wildcard routes must not define `aliases`. For a wildcard match the client-requested model (trimmed, original case) is forwarded unchanged only while input policy leaves the `/model` field byte-identical; if policy modifies, removes, or type-converts it, the request fails with `403 policy_blocked` before any upstream call, and logs/audit use the configured wildcard pattern rather than the client model. Exact/alias routes always forward the configured canonical model. `/v1/models` lists only exact/alias routes. |
 | `provider_id` | `string` | _required_ | Provider to route requests to. Must reference a valid `providers[].id`. |
-| `aliases` | `array` | `[]` | Alternative model IDs that map to this route. Normalized to lowercase for comparison. Max 128 chars per alias. |
+| `aliases` | `array` | `[]` | Alternative model IDs that map to this route. Normalized to lowercase for comparison. Max 128 chars per alias. Must be empty for wildcard routes. |
 | `output_sanitization` | `bool?` | `null` | Override default output sanitization for this route. `null` = use `llm.defaults.output_sanitization`. |
-| `enabled` | `bool` | `true` | Whether the route is active. Only one enabled route per canonical model ID. |
+| `enabled` | `bool` | `true` | Whether the route is active. Only one enabled route per canonical model ID or wildcard pattern. |
 
 ### LLM defaults
 
@@ -707,6 +715,34 @@ llm:
 | `profile_id` | `string` | _required_ | Default sanitization profile for LLM input/output. |
 | `output_sanitization` | `bool` | `true` | Whether to sanitize LLM responses. |
 | `stream_sanitization_max_buffer_bytes` | `usize` | `1048576` | Max buffer size (bytes) for SSE stream sanitization. Range: `1024..=16777216` (1KB-16MB). |
+
+### Provider availability, catalog, and readiness
+
+- Route selection is independent of credential/header availability. Exact, alias, and wildcard routes are built from all enabled configured providers, then the winning route is chosen as exact -> alias -> longest wildcard -> bare `*`.
+- After selection, the winning provider must be usable. A configured non-empty `auth.api_key` with no resolved secret, a non-empty `auth.headers` set that is not fully resolved, or any resolved header name/value that fails HTTP header parsing marks the provider unavailable.
+- An unavailable winner is never skipped in favor of a broader wildcard or another provider: the request returns `503 upstream_unavailable` without contacting any upstream. Providers with no configured credentials remain eligible under the normal auth-mode rules.
+- `/v1/models` lists only usable exact/alias entries; wildcard routes and unavailable providers are never listed. Readiness is `ready` iff at least one enabled exact/alias/wildcard route points to a usable provider.
+
+### Redirects
+
+- Outbound upstream redirects are disabled (`reqwest` redirect policy `none`). Configure `base_url` + `upstream_path` to the final provider endpoint; Pokrov never requests the redirect target, never retries because of a redirect, and never relays the redirect body or `Location` header.
+- The HTTP library may internally inspect or parse the `Location` header while handling the response. That inspection never changes the client-visible result and never contacts the redirect target.
+- Any 3xx response from the configured endpoint (including a 3xx without `Location`, a malformed `Location`, or a redirect parsing/builder error) returns `502 upstream_error`. No redirect target is requested, no retry is attempted, and no redirect body or `Location` value reaches the client or ordinary diagnostics.
+
+### Wildcard routes and input policy
+
+- A wildcard match forwards the requested model trimmed with its original case only when input policy leaves the `/model` field exactly unchanged.
+- If input policy replaces, removes, or type-converts `/model`, the request fails closed with `403 policy_blocked` before credential selection or any upstream call. The original model is not restored or forwarded.
+- Diagnostics and terminal audit events for wildcard matches use the configured wildcard pattern (for example `zai/*`) or `<wildcard>`, never the client-supplied model text.
+- Ordinary upstream failure logs for wildcard matches are reduced to trusted metadata (status, attempt, retry budget, timeout, credential presence, transport-error class, retry decision). Provider-controlled header values, error type/code/param/message, body keys/size/format, stream-read errors, and raw transport error/source strings are omitted.
+- The separately enabled `observability.llm_payload_trace` debug stream records upstream payloads with one exception: matches of Pokrov-owned secrets in decoded JSON strings and keys are replaced with `[REDACTED]`. That covers the resolved `auth.api_key`, every resolved `auth.headers` value, and the credential selected for the request. It may still contain the submitted model (wildcard routes forward the client model unchanged) and other provider data; keep it disabled outside isolated local debugging.
+
+### Credential redaction in client responses
+
+- In every auth mode, Pokrov's resolved `auth.api_key` and every resolved `auth.headers` value are replaced with `[REDACTED]` wherever they appear in a provider response. In `static`, the selected credential is the route API key and is covered by the same rule.
+- The scrubber runs on buffered JSON bodies before output policy, on fully buffered SSE bodies before policy/tracing/conversion/restoration, and on live upstream SSE bytes before rehydration or `/v1/responses` conversion. A secret split across network chunks is still recognized.
+- In `passthrough` auth mode, the selected client credential is not rewritten in the response because the client already owns it. Configured route credentials (`auth.api_key` and `auth.headers`) are still Pokrov-owned and are scrubbed. The debug payload trace redacts both route secrets and the selected credential.
+- Redaction is exact-value based (minimum four bytes, longest match wins). SSE `data` payloads are parsed as JSON, so decoded strings/keys and JSON escape spellings are covered; SSE field names such as `data:` are preserved. Non-JSON data values use exact-byte replacement. Redaction does not parse provider error shapes or search for credential-looking text. Configure provider credentials through `env:`/`file:` references as usual.
 
 ### LLM profile resolution precedence
 

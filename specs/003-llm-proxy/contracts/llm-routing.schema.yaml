@@ -55,11 +55,13 @@ $defs:
       auth:
         type: object
         additionalProperties: false
-        required:
-          - api_key
         properties:
           api_key:
             $ref: '#/$defs/SecretRef'
+          headers:
+            type: object
+            additionalProperties:
+              $ref: '#/$defs/SecretRef'
       timeout_ms:
         type: integer
         minimum: 100
@@ -120,4 +122,5 @@ x-validation-rules:
   - each model must map to at most one enabled route
   - route provider_id must reference an existing enabled provider
   - "secrets must be referenced via env: or file: only"
+  - "auth.headers values must be env: or file: secret references"
   - raw API keys in config are forbidden

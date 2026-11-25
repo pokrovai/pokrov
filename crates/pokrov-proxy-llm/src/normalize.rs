@@ -234,11 +234,26 @@ fn normalize_message(
         ));
     }
 
-    let content = object.get("content").ok_or_else(|| {
-        LLMProxyError::invalid_request(request_id, format!("messages[{index}].content is required"))
-    })?;
-
-    let content = normalize_content(request_id, index, content)?;
+    let content = match object.get("content") {
+        // OpenAI-compatible clients send assistant tool-call turns with
+        // `content: null` (and sometimes omit `content` entirely) because the
+        // turn contains only `tool_calls`/`reasoning_content`. The upstream
+        // payload is preserved as-is; only the normalized envelope needs an
+        // empty block list.
+        Some(Value::Null) if role == "assistant" && has_tool_calls(object) => {
+            MessageContent::Blocks(Vec::new())
+        }
+        Some(value) => normalize_content(request_id, index, value)?,
+        None if role == "assistant" && has_tool_calls(object) => {
+            MessageContent::Blocks(Vec::new())
+        }
+        None => {
+            return Err(LLMProxyError::invalid_request(
+                request_id,
+                format!("messages[{index}].content is required"),
+            ));
+        }
+    };
 
     let name = object
         .get("name")
@@ -248,6 +263,13 @@ fn normalize_message(
         .map(str::to_string);
 
     Ok(LLMMessage { role, content, name })
+}
+
+fn has_tool_calls(object: &serde_json::Map<String, Value>) -> bool {
+    object
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .is_some_and(|calls| !calls.is_empty())
 }
 
 fn normalize_content(
@@ -358,6 +380,42 @@ mod tests {
         let profile =
             resolve_profile_id(normalized.profile_hint.as_deref(), "strict", None, "custom");
         assert_eq!(profile, "minimal");
+    }
+
+    #[test]
+    fn accepts_assistant_tool_call_turn_with_null_content() {
+        let payload = json!({
+            "model": "gpt-4o-mini",
+            "messages": [
+                {"role": "user", "content": "hello"},
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "question", "arguments": "{}"}
+                    }]
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "answer"}
+            ]
+        });
+
+        let normalized = normalize_request("req-1", payload)
+            .expect("assistant tool-call turn with null content should normalize");
+        assert_eq!(normalized.messages.len(), 3);
+    }
+
+    #[test]
+    fn rejects_null_content_without_tool_calls() {
+        let payload = json!({
+            "model": "gpt-4o-mini",
+            "messages": [{"role": "assistant", "content": null}]
+        });
+
+        let error = normalize_request("req-1", payload)
+            .expect_err("null content without tool_calls must be rejected");
+        assert!(error.to_string().contains("messages[0].content must be a string or array"));
     }
 
     #[test]
