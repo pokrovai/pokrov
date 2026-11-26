@@ -212,6 +212,9 @@ With NER enabled:
 cargo run -p pokrov-runtime --features ner -- --config ./config/pokrov.example.yaml
 ```
 
+For a per-user macOS LaunchAgent (no `sudo`) and the optional menu bar icon,
+see [`config/README.md`](config/README.md#macos-launchagent-service-no-root).
+
 ### WARNING: Debug Payload Trace
 
 `observability.llm_payload_trace` is a sensitive debug mechanism that writes outbound
