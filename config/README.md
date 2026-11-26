@@ -174,7 +174,7 @@ logs stay. Run `help` for the full command list.
 `scripts/pokrov-tray.sh` installs an optional menu bar icon that polls the
 service health endpoint and offers start, stop, and restart controls. It needs
 no `sudo` and no extra Rust dependencies; it compiles a small Objective-C AppKit
-helper with `/usr/bin/clang` from `scripts/PokrovMenuBar.m`.
+helper with `/usr/bin/clang` from `macos/PokrovMenuBar/PokrovMenuBar.m`.
 
 ```bash
 ./scripts/pokrov-tray.sh install

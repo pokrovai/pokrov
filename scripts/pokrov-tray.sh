@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Installs and controls the optional Pokrov menu bar helper as a per-user
 # macOS LaunchAgent. No sudo and no extra Rust dependencies are required; the
-# helper is compiled from scripts/PokrovMenuBar.m with the system Objective-C
+# helper is compiled from macos/PokrovMenuBar/PokrovMenuBar.m with the system Objective-C
 # toolchain and talks to the ai.pokrov.runtime service through launchctl.
 
 # An exported CDPATH makes `cd` print the selected directory, which would
@@ -77,7 +77,7 @@ init_paths() {
     die "cannot resolve the directory containing $SCRIPT_PATH"
   fi
   SCRIPT_DIR="$script_dir"
-  SOURCE_PATH="$SCRIPT_DIR/PokrovMenuBar.m"
+  SOURCE_PATH="$(cd -- "$SCRIPT_DIR/.." && pwd -P)/macos/PokrovMenuBar/PokrovMenuBar.m"
   require_safe_path "Objective-C source" "$SOURCE_PATH"
 
   TRAY_UID="$(id -u)"
