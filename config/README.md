@@ -133,6 +133,42 @@ curl -sS -X POST http://127.0.0.1:8080/v1/chat/completions \
   }' | jq
 ```
 
+### macOS LaunchAgent service (no root)
+
+On macOS, `scripts/pokrov-service.sh` installs Pokrov as a per-user LaunchAgent
+that starts at login and restarts after a crash. No `sudo` is required.
+
+```bash
+./scripts/pokrov-service.sh install              # default env/pokrov.local.yaml
+./scripts/pokrov-service.sh install ./my.yaml    # relative to the current directory
+./scripts/pokrov-service.sh status
+./scripts/pokrov-service.sh start
+./scripts/pokrov-service.sh restart
+./scripts/pokrov-service.sh logs -f
+./scripts/pokrov-service.sh stop
+./scripts/pokrov-service.sh uninstall
+```
+
+`install` builds `pokrov-runtime` in release mode with the `ner` feature
+(override with `POKROV_SERVICE_FEATURES`; set it to an empty value to omit
+`--features`), stops a foreground runtime started by `run-pokrov-local.sh` for
+the same config, and copies the binary to
+`~/Library/Application Support/Pokrov/pokrov-runtime`. The LaunchAgent is
+`~/Library/LaunchAgents/ai.pokrov.runtime.plist`; logs go to
+`~/Library/Logs/Pokrov/pokrov-runtime.out.log` and
+`~/Library/Logs/Pokrov/pokrov-runtime.err.log`.
+
+The agent runs with the repository root as its working directory, so relative
+`file:` references and NER model paths in the config resolve from there. launchd
+does not inherit variables exported in your shell, so `env:` references that
+depend on them will not resolve in the service; prefer `file:` references for
+secrets. The config file is referenced in place and is never copied or modified.
+
+`start`, `stop`, and `restart` control the agent, `status` reports the launchd
+state, and `logs [-f] [-n N]` tails both logs (50 lines by default).
+`uninstall` removes the LaunchAgent and the installed binary; the config and
+logs stay. Run `help` for the full command list.
+
 ## LLM Routing Section
 
 - `llm.providers[*].id` must be unique and referenced by `llm.routes[*].provider_id`.
