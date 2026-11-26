@@ -2,9 +2,11 @@
 set -euo pipefail
 
 # Installs and controls the optional Pokrov menu bar helper as a per-user
-# macOS LaunchAgent. No sudo and no extra Rust dependencies are required; the
-# helper is compiled from macos/PokrovMenuBar/PokrovMenuBar.m with the system Objective-C
-# toolchain and talks to the ai.pokrov.runtime service through launchctl.
+# macOS LaunchAgent. No sudo and no extra Rust dependencies are required. By
+# default the helper is compiled from macos/PokrovMenuBar/PokrovMenuBar.m with
+# the system Objective-C toolchain; prebuilt app bundles or executables from a
+# GitHub Release can be installed instead, without clang. The helper talks to
+# the ai.pokrov.runtime service through launchctl.
 
 # An exported CDPATH makes `cd` print the selected directory, which would
 # corrupt the captured script directories below.
@@ -19,6 +21,7 @@ SCRIPT_PATH="$0"
 HOME_DIR=""
 SCRIPT_DIR=""
 SOURCE_PATH=""
+INFO_PLIST_SOURCE=""
 CLANG=""
 LAUNCH_AGENTS_DIR=""
 PLIST=""
@@ -77,8 +80,12 @@ init_paths() {
     die "cannot resolve the directory containing $SCRIPT_PATH"
   fi
   SCRIPT_DIR="$script_dir"
-  SOURCE_PATH="$(cd -- "$SCRIPT_DIR/.." && pwd -P)/macos/PokrovMenuBar/PokrovMenuBar.m"
+  local repo_dir
+  repo_dir="$(cd -- "$SCRIPT_DIR/.." && pwd -P)"
+  SOURCE_PATH="$repo_dir/macos/PokrovMenuBar/PokrovMenuBar.m"
+  INFO_PLIST_SOURCE="$repo_dir/macos/PokrovMenuBar/Info.plist"
   require_safe_path "Objective-C source" "$SOURCE_PATH"
+  require_safe_path "Info.plist template" "$INFO_PLIST_SOURCE"
 
   TRAY_UID="$(id -u)"
 }
@@ -247,77 +254,74 @@ compile_menu_bar() {
   fi
 }
 
-write_info_plist() {
+copy_info_plist() {
   local destination="$1"
   require_safe_path "Info.plist" "$destination"
-  if ! cat > "$destination" <<'EOF'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>CFBundleDevelopmentRegion</key>
-	<string>en</string>
-	<key>CFBundleDisplayName</key>
-	<string>Pokrov Menu Bar</string>
-	<key>CFBundleExecutable</key>
-	<string>PokrovMenuBar</string>
-	<key>CFBundleIdentifier</key>
-	<string>ai.pokrov.menubar</string>
-	<key>CFBundleInfoDictionaryVersion</key>
-	<string>6.0</string>
-	<key>CFBundleName</key>
-	<string>PokrovMenuBar</string>
-	<key>CFBundlePackageType</key>
-	<string>APPL</string>
-	<key>CFBundleShortVersionString</key>
-	<string>1.0</string>
-	<key>CFBundleVersion</key>
-	<string>1</string>
-	<key>LSUIElement</key>
-	<true/>
-	<key>NSAppTransportSecurity</key>
-	<dict>
-		<key>NSAllowsLocalNetworking</key>
-		<true/>
-	</dict>
-	<key>NSHighResolutionCapable</key>
-	<true/>
-</dict>
-</plist>
-EOF
-  then
-    die "failed to write Info.plist: $destination"
+  if [[ ! -f "$INFO_PLIST_SOURCE" ]]; then
+    die "Info.plist template not found: $INFO_PLIST_SOURCE"
+  fi
+  if ! cp "$INFO_PLIST_SOURCE" "$destination"; then
+    die "failed to copy Info.plist template to $destination"
   fi
   if ! chmod 644 "$destination"; then
     die "failed to set Info.plist permissions: $destination"
   fi
   if [[ -x /usr/bin/plutil ]] && ! /usr/bin/plutil -lint "$destination" >/dev/null; then
-    die "generated Info.plist failed plutil validation: $destination"
+    die "Info.plist failed plutil validation: $destination"
   fi
 }
 
-build_app_bundle() {
-  local binary="$1"
-  local contents
+strip_quarantine() {
+  local target="$1"
+  # Downloaded archives are quarantined, and launchd refuses to start a
+  # quarantined executable. Best effort: xattr may be unavailable or the
+  # attribute may already be absent.
+  if [[ -x /usr/bin/xattr ]]; then
+    /usr/bin/xattr -dr com.apple.quarantine "$target" >/dev/null 2>&1 || true
+  fi
+}
 
+validate_executable() {
+  local path="$1"
+  local name="$2"
+  require_safe_path "$name" "$path"
+  if [[ ! -f "$path" ]]; then
+    die "$name not found: $path"
+  fi
+  if [[ ! -x "$path" ]]; then
+    die "$name is not executable: $path"
+  fi
+}
+
+validate_app_bundle() {
+  local app="$1"
+  local executable="$app/Contents/MacOS/$EXECUTABLE_NAME"
+  local info_plist="$app/Contents/Info.plist"
+
+  require_safe_path "app bundle" "$app"
+  if [[ ! -d "$app" ]]; then
+    die "app bundle not found: $app"
+  fi
+  if [[ ! -f "$executable" ]]; then
+    die "app bundle is missing Contents/MacOS/$EXECUTABLE_NAME: $app"
+  fi
+  if [[ ! -x "$executable" ]]; then
+    die "app bundle executable is not executable: $executable"
+  fi
+  if [[ ! -f "$info_plist" ]]; then
+    die "app bundle is missing Contents/Info.plist: $app"
+  fi
+  if ! /usr/bin/plutil -lint "$info_plist" >/dev/null 2>&1; then
+    die "app bundle Info.plist failed plutil validation: $info_plist"
+  fi
+}
+
+new_staging_app() {
   STAGING_APP="$(mktemp -d "$APP_SUPPORT_DIR/.$APP_NAME.XXXXXX")" \
     || die "failed to create a staging app bundle in $APP_SUPPORT_DIR"
-  contents="$STAGING_APP/Contents"
-  if ! mkdir -p "$contents/MacOS"; then
-    die "failed to create the app bundle layout"
-  fi
-  if ! chmod 755 "$STAGING_APP" "$contents" "$contents/MacOS"; then
-    die "failed to set app bundle directory permissions"
-  fi
+}
 
-  write_info_plist "$contents/Info.plist"
-  if ! install -m 755 "$binary" "$contents/MacOS/$EXECUTABLE_NAME"; then
-    die "failed to install the menu bar executable into the app bundle"
-  fi
-  if [[ ! -x "$contents/MacOS/$EXECUTABLE_NAME" ]]; then
-    die "menu bar executable is missing from the staged app bundle"
-  fi
-
+install_staged_app() {
   if [[ -e "$APP_BUNDLE" || -L "$APP_BUNDLE" ]]; then
     BACKUP_APP="$(mktemp -d "$APP_SUPPORT_DIR/.$APP_NAME.backup.XXXXXX")" \
       || die "failed to create an app bundle backup path in $APP_SUPPORT_DIR"
@@ -342,6 +346,167 @@ build_app_bundle() {
   if [[ -n "$BACKUP_APP" ]]; then
     rm -rf "$BACKUP_APP" 2>/dev/null || true
     BACKUP_APP=""
+  fi
+}
+
+build_app_bundle() {
+  local binary="$1"
+  local contents
+
+  new_staging_app
+  contents="$STAGING_APP/Contents"
+  if ! mkdir -p "$contents/MacOS"; then
+    die "failed to create the app bundle layout"
+  fi
+  if ! chmod 755 "$STAGING_APP" "$contents" "$contents/MacOS"; then
+    die "failed to set app bundle directory permissions"
+  fi
+
+  copy_info_plist "$contents/Info.plist"
+  if ! install -m 755 "$binary" "$contents/MacOS/$EXECUTABLE_NAME"; then
+    die "failed to install the menu bar executable into the app bundle"
+  fi
+  if [[ ! -x "$contents/MacOS/$EXECUTABLE_NAME" ]]; then
+    die "menu bar executable is missing from the staged app bundle"
+  fi
+
+  install_staged_app
+}
+
+install_app_bundle() {
+  local source_app="$1"
+  local ditto_bin="/usr/bin/ditto"
+
+  new_staging_app
+  if [[ ! -x "$ditto_bin" ]]; then
+    ditto_bin="$(command -v ditto)" || die "ditto not found; it is required to copy app bundles"
+  fi
+  if ! "$ditto_bin" "$source_app" "$STAGING_APP"; then
+    die "failed to stage app bundle: $source_app"
+  fi
+  if ! chmod 755 "$STAGING_APP" "$STAGING_APP/Contents" "$STAGING_APP/Contents/MacOS"; then
+    die "failed to set app bundle directory permissions"
+  fi
+  strip_quarantine "$STAGING_APP"
+  install_staged_app
+}
+
+extract_archive() {
+  local archive="$1"
+  local destination="$2"
+
+  require_safe_path "archive" "$archive"
+  if [[ ! -f "$archive" ]]; then
+    die "archive not found: $archive"
+  fi
+  if ! mkdir -p "$destination"; then
+    die "failed to create the archive extraction directory: $destination"
+  fi
+
+  case "$archive" in
+    *.zip)
+      local ditto_bin="/usr/bin/ditto"
+      if [[ ! -x "$ditto_bin" ]]; then
+        ditto_bin="$(command -v ditto)" || die "ditto not found; it is required to extract .zip archives"
+      fi
+      if ! "$ditto_bin" -x -k "$archive" "$destination"; then
+        die "failed to extract zip archive: $archive"
+      fi
+      ;;
+    *.tar.gz)
+      if ! tar -xzf "$archive" -C "$destination"; then
+        die "failed to extract tar.gz archive: $archive"
+      fi
+      ;;
+    *)
+      die "unsupported archive type (expected .zip or .tar.gz): $archive"
+      ;;
+  esac
+}
+
+find_archive_app() {
+  local directory="$1"
+  local app=""
+  local count=0
+  local candidate
+
+  while IFS= read -r -d '' candidate; do
+    count=$((count + 1))
+    app="$candidate"
+  done < <(find "$directory" -type d -name "$APP_NAME" -prune -print0 2>/dev/null)
+
+  case "$count" in
+    0)
+      die "archive does not contain $APP_NAME"
+      ;;
+    1)
+      printf '%s\n' "$app"
+      ;;
+    *)
+      die "archive contains more than one $APP_NAME; expected exactly one"
+      ;;
+  esac
+}
+
+normalize_sha256() {
+  local hex="$1"
+  hex="$(printf '%s' "$hex" | tr '[:upper:]' '[:lower:]')"
+  case "$hex" in
+    ''|*[!0-9a-f]*)
+      die "invalid SHA-256 (expected 64 hex characters): $1"
+      ;;
+  esac
+  if [[ "${#hex}" -ne 64 ]]; then
+    die "invalid SHA-256 (expected 64 hex characters): $1"
+  fi
+  printf '%s\n' "$hex"
+}
+
+verify_sha256() {
+  local archive="$1"
+  local expected="$2"
+  local shasum_bin
+  local actual
+
+  if [[ -x /usr/bin/shasum ]]; then
+    shasum_bin="/usr/bin/shasum"
+  else
+    shasum_bin="$(command -v shasum)" || die "shasum not found; it is required for --sha256"
+  fi
+  actual="$("$shasum_bin" -a 256 "$archive" | awk '{print $1}')" \
+    || die "failed to compute SHA-256 for $archive"
+  actual="$(printf '%s' "$actual" | tr '[:upper:]' '[:lower:]')"
+  expected="$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$actual" != "$expected" ]]; then
+    die "SHA-256 mismatch for $archive: expected $expected, got $actual"
+  fi
+  printf 'sha256 verified: %s\n' "$archive"
+}
+
+download_archive() {
+  local url="$1"
+  local destination="$2"
+  local curl_bin
+
+  case "$url" in
+    *$'\n'*|*$'\r'*)
+      die "--url contains a newline or carriage return; refusing"
+      ;;
+    https://?*)
+      ;;
+    *)
+      die "--url must use HTTPS: $url"
+      ;;
+  esac
+  if [[ -x /usr/bin/curl ]]; then
+    curl_bin="/usr/bin/curl"
+  else
+    curl_bin="$(command -v curl)" || die "curl not found; it is required for --url"
+  fi
+  printf 'downloading menu bar archive: %s\n' "$url"
+  if ! "$curl_bin" --fail --location --proto '=https' --proto-redir '=https' \
+    --silent --show-error --output "$destination" "$url"; then
+    die "failed to download menu bar archive: $url"
   fi
 }
 
@@ -458,22 +623,86 @@ tray_health_url() {
 }
 
 cmd_install() {
-  if [[ $# -gt 1 ]]; then
-    usage_error "install [health-url]"
-  fi
-  if [[ $# -eq 1 && -z "$1" ]]; then
-    die "health URL is empty"
-  fi
-
+  local mode=""
+  local binary_path=""
+  local app_path=""
+  local archive_path=""
+  local download_url=""
+  local sha256=""
+  local explicit_health_url=""
+  local explicit_health_url_set=0
   local health_url
   local tmp_binary
-  local explicit_url=""
-  if [[ $# -eq 1 ]]; then
-    explicit_url="$1"
-  fi
-  health_url="$(resolve_health_url "$explicit_url")"
+  local extracted_app
+  local option
 
-  resolve_clang
+  while [[ $# -gt 0 ]]; do
+    option="$1"
+    case "$option" in
+      --binary|--app|--archive|--url)
+        if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
+          usage_error "install $option PATH [health-url]"
+        fi
+        if [[ -n "$mode" ]]; then
+          die "install accepts only one of --app, --binary, --archive, or --url"
+        fi
+        mode="${option#--}"
+        case "$option" in
+          --binary)
+            binary_path="$2"
+            ;;
+          --app)
+            app_path="$2"
+            ;;
+          --archive)
+            archive_path="$2"
+            ;;
+          --url)
+            download_url="$2"
+            ;;
+        esac
+        shift 2
+        ;;
+      --sha256)
+        if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
+          usage_error "install --sha256 HEX --archive PATH|--url URL"
+        fi
+        sha256="$(normalize_sha256 "$2")"
+        shift 2
+        ;;
+      --)
+        shift
+        while [[ $# -gt 0 ]]; do
+          if [[ "$explicit_health_url_set" -eq 1 ]]; then
+            usage_error "install [options] [health-url]"
+          fi
+          explicit_health_url="$1"
+          explicit_health_url_set=1
+          shift
+        done
+        ;;
+      -?*)
+        usage_error "install [--app PATH | --binary PATH | --archive PATH | --url URL] [--sha256 HEX] [health-url]"
+        ;;
+      *)
+        if [[ "$explicit_health_url_set" -eq 1 ]]; then
+          usage_error "install [--app PATH | --binary PATH | --archive PATH | --url URL] [--sha256 HEX] [health-url]"
+        fi
+        explicit_health_url="$1"
+        explicit_health_url_set=1
+        shift
+        ;;
+    esac
+  done
+
+  if [[ "$explicit_health_url_set" -eq 1 && -z "$explicit_health_url" ]]; then
+    die "health URL is empty"
+  fi
+  if [[ -n "$sha256" && "$mode" != "archive" && "$mode" != "url" ]]; then
+    die "--sha256 requires --archive or --url"
+  fi
+
+  health_url="$(resolve_health_url "$explicit_health_url")"
 
   printf 'health url: %s\n' "$health_url"
   if ! mkdir -p "$APP_SUPPORT_DIR" "$LOG_DIR" "$LAUNCH_AGENTS_DIR"; then
@@ -484,9 +713,45 @@ cmd_install() {
     || die "failed to create a temporary build directory"
   trap cleanup EXIT
 
-  tmp_binary="$TMP_DIR/$EXECUTABLE_NAME"
-  compile_menu_bar "$tmp_binary"
-  build_app_bundle "$tmp_binary"
+  case "$mode" in
+    "")
+      resolve_clang
+      tmp_binary="$TMP_DIR/$EXECUTABLE_NAME"
+      compile_menu_bar "$tmp_binary"
+      build_app_bundle "$tmp_binary"
+      ;;
+    binary)
+      validate_executable "$binary_path" "menu bar binary"
+      build_app_bundle "$binary_path"
+      ;;
+    app)
+      validate_app_bundle "$app_path"
+      install_app_bundle "$app_path"
+      ;;
+    archive|url)
+      if [[ "$mode" == "url" ]]; then
+        case "${download_url%%\?*}" in
+          *.zip)
+            archive_path="$TMP_DIR/pokrov-menu-bar.zip"
+            ;;
+          *.tar.gz)
+            archive_path="$TMP_DIR/pokrov-menu-bar.tar.gz"
+            ;;
+          *)
+            die "--url must point to a .zip or .tar.gz archive: $download_url"
+            ;;
+        esac
+        download_archive "$download_url" "$archive_path"
+      fi
+      if [[ -n "$sha256" ]]; then
+        verify_sha256 "$archive_path" "$sha256"
+      fi
+      extract_archive "$archive_path" "$TMP_DIR/extracted"
+      extracted_app="$(find_archive_app "$TMP_DIR/extracted")"
+      validate_app_bundle "$extracted_app"
+      install_app_bundle "$extracted_app"
+      ;;
+  esac
 
   if bootout_agent; then
     printf 'unloaded existing menu bar LaunchAgent: %s\n' "$LABEL"
@@ -693,7 +958,9 @@ shows service health and can start, stop, and restart ai.pokrov.runtime.
 No sudo is required.
 
 Commands:
-  install [health-url]  Compile the helper, install the app and LaunchAgent, start it
+  install [options] [health-url]
+                        Install the helper, app bundle, and LaunchAgent, then start it;
+                        without options it compiles the helper with clang
   uninstall             Stop the helper and remove the app and plist (logs are kept)
   start                 Load and start the menu bar helper
   stop                  Stop and unload the menu bar helper (idempotent)
@@ -701,6 +968,28 @@ Commands:
   status                Show install and launchd state
   logs [-f] [-n N]      Tail logs (50 lines by default); -f follows
   help                  Show this help
+
+Install options:
+  --binary PATH         Install an existing PokrovMenuBar executable; no clang needed
+  --app PATH            Install an existing PokrovMenuBar.app bundle; no clang needed
+  --archive PATH        Install PokrovMenuBar.app from a .zip or .tar.gz archive
+  --url URL             Download a .zip or .tar.gz over HTTPS, then install it
+  --sha256 HEX          Verify the --archive/--url file against this SHA-256
+
+  Install options are mutually exclusive. --sha256 is valid only with
+  --archive or --url, and a digest mismatch aborts the install. A prebuilt app
+  keeps its own Info.plist; --binary builds a bundle around the executable.
+  Prebuilt installs do not run clang and strip com.apple.quarantine from the
+  staged app so launchd can start it.
+
+Examples:
+  $SCRIPT_PATH install
+  $SCRIPT_PATH install http://127.0.0.1:18080/health
+  $SCRIPT_PATH install --archive ~/Downloads/pokrov-menu-bar-v1.0.0-macos-arm64.zip
+  $SCRIPT_PATH install --url https://example.com/pokrov-menu-bar.zip --sha256 HEX
+  $SCRIPT_PATH install --app /Applications/PokrovMenuBar.app
+  $SCRIPT_PATH install --binary ./PokrovMenuBar
+
 
 Health URL:
   Defaults to http://127.0.0.1:<server.port>/health, derived from the installed
@@ -717,9 +1006,11 @@ LaunchAgent:
 Environment:
   POKROV_TRAY_URL  Health URL used when install has no explicit argument.
 
-The helper is compiled with /usr/bin/clang. It polls the health URL every two
-seconds: green means HTTP 200, orange means another HTTP status, and red means
-the service is unreachable.
+The helper is compiled with /usr/bin/clang unless --app, --binary, --archive,
+or --url supplies a prebuilt bundle. It polls the health URL every two seconds:
+green means HTTP 200, orange means another HTTP status, and red means the
+service is unreachable. Prebuilt GitHub Release bundles are ad-hoc signed, not
+notarized; install strips the quarantine attribute from the staged app.
 EOF
 }
 

@@ -87,6 +87,43 @@ jobs:
           path: dist/*.tar.gz*
           if-no-files-found: error
 
+  # Prebuilt menu bar helper so target Macs do not need clang or the Xcode
+  # command line tools. The ad-hoc signature keeps the bundle launchable; the
+  # installer strips the download quarantine attribute before loading it.
+  menubar:
+    needs: verify
+    runs-on: macos-15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+      - name: Build app bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="dist/PokrovMenuBar.app"
+          mkdir -p "$app/Contents/MacOS"
+          clang -fobjc-arc -O -framework Cocoa \
+            macos/PokrovMenuBar/PokrovMenuBar.m \
+            -o "$app/Contents/MacOS/PokrovMenuBar"
+          cp macos/PokrovMenuBar/Info.plist "$app/Contents/Info.plist"
+          plutil -lint "$app/Contents/Info.plist"
+          codesign --force --sign - "$app"
+      - name: Package artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg="pokrov-menu-bar-${RELEASE_TAG}-macos-$(uname -m)"
+          ditto -c -k --keepParent "dist/PokrovMenuBar.app" "dist/$pkg.zip"
+          (cd dist && shasum -a 256 "$pkg.zip" > "$pkg.zip.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-macos-menubar
+          path: dist/*.zip*
+          if-no-files-found: error
+
   # Pushes ghcr.io/<owner>/pokrov:<semver> and :latest; multi-arch build runs
   # the NER model download under QEMU for arm64, so this job is the slow one.
   docker:
@@ -125,7 +162,7 @@ jobs:
           cache-to: type=gha,mode=max
 
   release:
-    needs: binaries
+    needs: [binaries, menubar]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

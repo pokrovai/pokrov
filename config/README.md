@@ -173,8 +173,12 @@ logs stay. Run `help` for the full command list.
 
 `scripts/pokrov-tray.sh` installs an optional menu bar icon that polls the
 service health endpoint and offers start, stop, and restart controls. It needs
-no `sudo` and no extra Rust dependencies; it compiles a small Objective-C AppKit
-helper with `/usr/bin/clang` from `macos/PokrovMenuBar/PokrovMenuBar.m`.
+no `sudo` and no extra Rust dependencies. By default it compiles a small
+Objective-C AppKit helper with `/usr/bin/clang` from
+`macos/PokrovMenuBar/PokrovMenuBar.m`; prebuilt app bundles from GitHub Releases
+need no compiler.
+
+Source-build install:
 
 ```bash
 ./scripts/pokrov-tray.sh install
@@ -183,6 +187,43 @@ helper with `/usr/bin/clang` from `macos/PokrovMenuBar/PokrovMenuBar.m`.
 ./scripts/pokrov-tray.sh logs -f
 ./scripts/pokrov-tray.sh uninstall
 ```
+
+GitHub Release install (no clang or Xcode on the target Mac):
+
+```bash
+tag=vX.Y.Z
+arch=$(uname -m)
+gh release download "$tag" --repo pokrovai/pokrov --pattern "pokrov-menu-bar-${tag}-macos-${arch}.zip*"
+shasum -a 256 -c "pokrov-menu-bar-${tag}-macos-${arch}.zip.sha256"
+./scripts/pokrov-tray.sh install --archive "pokrov-menu-bar-${tag}-macos-${arch}.zip"
+```
+
+Install directly from a release URL, with SHA-256 verification:
+
+```bash
+tag=vX.Y.Z
+arch=$(uname -m)
+asset="pokrov-menu-bar-${tag}-macos-${arch}.zip"
+gh release download "$tag" --repo pokrovai/pokrov --pattern "${asset}.sha256"
+sha=$(awk '{print $1}' "${asset}.sha256")
+./scripts/pokrov-tray.sh install \
+  --url "https://github.com/pokrovai/pokrov/releases/download/${tag}/${asset}" \
+  --sha256 "$sha"
+```
+
+Install an existing app bundle or executable:
+
+```bash
+./scripts/pokrov-tray.sh install --app /Applications/PokrovMenuBar.app
+./scripts/pokrov-tray.sh install --binary ./PokrovMenuBar
+```
+
+`--app`, `--binary`, `--archive`, and `--url` are mutually exclusive. `--app`
+keeps the bundle's own `Info.plist`; `--binary` wraps the executable in a fresh
+bundle using `macos/PokrovMenuBar/Info.plist`. `--sha256` is valid only with
+`--archive` or `--url`, and a mismatch aborts the install. Prebuilt installs
+need no clang/Xcode; `install` strips `com.apple.quarantine` from the staged app
+so launchd can start it. Release bundles are ad-hoc signed, not notarized.
 
 The icon is green when `GET <health-url>` returns HTTP 200, orange for any other
 HTTP status, and red when the service is unreachable. The menu opens the health
