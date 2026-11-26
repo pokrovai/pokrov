@@ -169,6 +169,34 @@ state, and `logs [-f] [-n N]` tails both logs (50 lines by default).
 `uninstall` removes the LaunchAgent and the installed binary; the config and
 logs stay. Run `help` for the full command list.
 
+### macOS menu bar icon (optional)
+
+`scripts/pokrov-tray.sh` installs an optional menu bar icon that polls the
+service health endpoint and offers start, stop, and restart controls. It needs
+no `sudo` and no extra Rust dependencies; it compiles a small Objective-C AppKit
+helper with `/usr/bin/clang` from `scripts/PokrovMenuBar.m`.
+
+```bash
+./scripts/pokrov-tray.sh install
+./scripts/pokrov-tray.sh install http://127.0.0.1:18080/health
+./scripts/pokrov-tray.sh status
+./scripts/pokrov-tray.sh logs -f
+./scripts/pokrov-tray.sh uninstall
+```
+
+The icon is green when `GET <health-url>` returns HTTP 200, orange for any other
+HTTP status, and red when the service is unreachable. The menu opens the health
+URL, starts/stops/restarts the `ai.pokrov.runtime` service, opens
+`~/Library/Logs/Pokrov`, and quits the helper without relaunching it.
+
+The default health URL is derived from the installed service plist and its
+config (`server.port`, fallback `18080`); override it with the `install`
+argument or `POKROV_TRAY_URL`. The app is installed at
+`~/Library/Application Support/Pokrov/PokrovMenuBar.app` and the LaunchAgent at
+`~/Library/LaunchAgents/ai.pokrov.menubar.plist`. Logs go to
+`~/Library/Logs/Pokrov/menubar.out.log` and `menubar.err.log`. `uninstall`
+removes the app and LaunchAgent and keeps the logs.
+
 ## LLM Routing Section
 
 - `llm.providers[*].id` must be unique and referenced by `llm.routes[*].provider_id`.
