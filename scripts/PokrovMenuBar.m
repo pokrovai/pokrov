@@ -9,6 +9,7 @@
 
 static NSString *const PokrovDefaultHealthURL = @"http://127.0.0.1:18080/health";
 static NSString *const PokrovServiceLabel = @"ai.pokrov.runtime";
+static NSString *const PokrovStatusItemAutosaveName = @"ai.pokrov.menubar";
 static const NSTimeInterval PokrovRefreshInterval = 2.0;
 static const NSTimeInterval PokrovRequestTimeout = 1.5;
 
@@ -50,14 +51,20 @@ static NSColor *PokrovHealthColor(PokrovHealthState state) {
 
 static NSImage *PokrovHealthImage(PokrovHealthState state) {
     NSColor *color = PokrovHealthColor(state);
-    NSImage *image = [NSImage imageWithSize:NSMakeSize(14.0, 14.0)
-                                    flipped:NO
-                             drawingHandler:^BOOL(NSRect dstRect) {
-        NSRect circleRect = NSInsetRect(dstRect, 2.0, 2.0);
-        [color setFill];
-        [[NSBezierPath bezierPathWithOvalInRect:circleRect] fill];
-        return YES;
-    }];
+    NSImage *image = [[NSImage alloc] initWithSize:NSMakeSize(18.0, 18.0)];
+    [image lockFocus];
+    [color setFill];
+    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(1.0, 1.0, 16.0, 16.0)] fill];
+
+    NSDictionary<NSAttributedStringKey, id> *attributes = @{
+        NSFontAttributeName: [NSFont boldSystemFontOfSize:11.0],
+        NSForegroundColorAttributeName: [NSColor whiteColor],
+    };
+    NSSize textSize = [@"P" sizeWithAttributes:attributes];
+    [@"P" drawAtPoint:NSMakePoint((18.0 - textSize.width) / 2.0,
+                                  (18.0 - textSize.height) / 2.0)
+       withAttributes:attributes];
+    [image unlockFocus];
     image.template = NO;
     return image;
 }
@@ -163,7 +170,20 @@ static NSURL *PokrovValidatedURL(NSString *text) {
 }
 
 - (void)configureStatusItem {
+    // macOS 26 places a new item at the left edge of the status area. On a
+    // notched display that slot can be under the notch, where the item is
+    // created but never drawn. Seed a preferred position only when the user
+    // has not chosen one: 0 means the rightmost slot.
+    NSString *preferredPositionKey = [NSString stringWithFormat:
+            @"NSStatusItem Preferred Position %@", PokrovStatusItemAutosaveName];
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    if ([defaults objectForKey:preferredPositionKey] == nil) {
+        [defaults setInteger:0 forKey:preferredPositionKey];
+        [defaults synchronize];
+    }
+
     self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSSquareStatusItemLength];
+    self.statusItem.autosaveName = PokrovStatusItemAutosaveName;
 
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Pokrov"];
 
