@@ -698,7 +698,7 @@ llm:
 | `upstream_path` | `string?` | `null` | Override upstream endpoint path. Must start with `/`. Normalized to remove trailing slashes and double slashes. |
 | `auth.api_key` | `string` | `""` | Optional provider API key reference: `env:VAR_NAME` or `file:/path`. Leave empty for local/no-auth upstreams; Pokrov skips the upstream `Authorization` header when no key is configured. A configured reference that cannot be resolved keeps the provider's routes selectable but marks the provider unavailable; selected requests return `503 upstream_unavailable` with no fallback. |
 | `auth.headers` | `map<string,string>` | `{}` | Static extra HTTP headers sent on every upstream LLM request (JSON and SSE). Each value must be an `env:VAR_NAME` or `file:/path` secret reference. Reserved/hop-by-hop names (`authorization`, `proxy-authorization`, `proxy-authenticate`, `host`, `content-length`, `content-type`, `connection`, `transfer-encoding`, `upgrade`, `te`, `trailer`, `proxy-connection`, `keep-alive`) are rejected, as are case-insensitive duplicate names. Duplicate exact keys are rejected while parsing the config. If any configured header reference cannot be resolved, or a resolved name/value is not a valid HTTP header, the provider is marked unavailable; a partial header set is never sent. |
-| `timeout_ms` | `u64` | `30000` | Upstream request timeout (ms). |
+| `timeout_ms` | `u64` | `30000` | Total upstream request deadline (ms), including the full streaming body. Range: `100..=600000`. |
 | `retry_budget` | `u8` | `0` | Number of retry attempts on upstream failure (5xx/network). `0` = no retries. |
 | `enabled` | `bool` | _required_ | Whether the provider is active. Disabled providers are skipped during route resolution. |
 

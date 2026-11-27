@@ -368,6 +368,29 @@ fn accepts_valid_llm_configuration() {
 }
 
 #[test]
+fn accepts_llm_provider_timeout_up_to_ten_minutes() {
+    let mut config = valid_config();
+    let mut llm = valid_llm_config();
+    llm.providers[0].timeout_ms = 360_000;
+    config.llm = Some(llm);
+
+    validate_runtime_config(&config, Path::new("config.yaml"))
+        .expect("long streaming deadline should be valid");
+}
+
+#[test]
+fn rejects_llm_provider_timeout_above_ten_minutes() {
+    let mut config = valid_config();
+    let mut llm = valid_llm_config();
+    llm.providers[0].timeout_ms = 600_001;
+    config.llm = Some(llm);
+
+    let error = validate_runtime_config(&config, Path::new("config.yaml"))
+        .expect_err("excessive provider timeout should fail validation");
+    assert!(error.to_string().contains("100..=600000"));
+}
+
+#[test]
 fn accepts_llm_provider_without_auth_api_key() {
     let mut config = valid_config();
     let mut llm = valid_llm_config();

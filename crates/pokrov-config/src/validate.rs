@@ -1028,10 +1028,10 @@ fn validate_llm_provider(
 
     validate_llm_provider_headers(&provider_path, &provider.auth.headers, issues);
 
-    if !(100..=120_000).contains(&provider.timeout_ms) {
+    if !(100..=600_000).contains(&provider.timeout_ms) {
         issues.push(ValidationIssue::new(
             format!("{provider_path}.timeout_ms"),
-            "must be in range 100..=120000",
+            "must be in range 100..=600000",
         ));
     }
 
