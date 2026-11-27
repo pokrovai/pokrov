@@ -82,6 +82,51 @@ mod tests {
     }
 
     #[test]
+    fn tool_contract_names_are_not_sanitized() {
+        let profile = strict_profile();
+        let custom = compile_custom_rules(&profile).expect("rules should compile");
+        let payload = json!({
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "task_status",
+                    "parameters": {"type": "object"}
+                }
+            }],
+            "tool_choice": {
+                "type": "function",
+                "function": {"name": "marketplace_inspect"}
+            },
+            "choices": [{
+                "message": {
+                    "tool_calls": [{
+                        "function": {"name": "ast_grep_search", "arguments": "{}"}
+                    }]
+                }
+            }]
+        });
+
+        let hits = detect_payload(&payload, &profile, &custom, &[]);
+
+        assert!(hits.is_empty(), "tool contract names must not produce hits: {hits:?}");
+    }
+
+    #[test]
+    fn disabled_project_rule_leaves_project_phrases_unmasked() {
+        let mut profile = strict_profile();
+        profile.disabled_builtin_rules = vec!["builtin.corporate.project_name".to_string()];
+        let custom = compile_custom_rules(&profile).expect("rules should compile");
+        let payload = json!({"content": "project task_status"});
+
+        let hits = detect_payload(&payload, &profile, &custom, &[]);
+
+        assert!(
+            hits.iter().all(|hit| hit.rule_id != "builtin.corporate.project_name"),
+            "disabled project phrase rule must not emit hits: {hits:?}"
+        );
+    }
+
+    #[test]
     fn disabled_builtin_rules_do_not_block_custom_domain_replacement() {
         let mut profile = strict_profile();
         profile.disabled_builtin_rules = vec![

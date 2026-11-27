@@ -162,6 +162,12 @@ pub fn detect_payload(
         if hit_limit_reached {
             return;
         }
+        // Tool schemas and function names are protocol contracts. Input schemas
+        // are restored verbatim after evaluation; output tool-call names must
+        // also survive because an unknown name cannot be rehydrated by callers.
+        if is_tool_contract_pointer(json_pointer) {
+            return;
+        }
         for rule in builtin_rules {
             if hit_limit_reached {
                 break;
@@ -506,6 +512,14 @@ impl CompiledFieldGate {
         self.json_pointer_suffixes.iter().any(|suffix| json_pointer.ends_with(suffix))
     }
 }
+fn is_tool_contract_pointer(json_pointer: &str) -> bool {
+    json_pointer == "/tools"
+        || json_pointer.starts_with("/tools/")
+        || json_pointer == "/tool_choice"
+        || json_pointer.starts_with("/tool_choice/")
+        || json_pointer.ends_with("/function/name")
+}
+
 #[cfg(test)]
 #[path = "runtime_rules_tests.rs"]
 mod tests;
