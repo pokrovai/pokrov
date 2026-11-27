@@ -6,7 +6,8 @@ set -euo pipefail
 # and --url install a prebuilt runtime without cargo.
 # The installed binary runs with the repository root as its working directory,
 # so relative file: references and model paths in the config resolve there.
-# launchd does not inherit the user's shell environment: prefer file: references.
+# launchd does not inherit the user's shell environment: prefer file: references,
+# or install with --env-file to source a local env file through a small wrapper.
 
 # An exported CDPATH makes `cd` print the selected directory, which would
 # corrupt the captured script and repository roots below.
@@ -14,6 +15,7 @@ unset CDPATH
 
 LABEL="ai.pokrov.runtime"
 BINARY_NAME="pokrov-runtime"
+WRAPPER_NAME="$BINARY_NAME-wrapper"
 
 SCRIPT_PATH="$0"
 CALLER_CWD="$PWD"
@@ -22,11 +24,14 @@ LAUNCH_AGENTS_DIR=""
 PLIST=""
 INSTALL_DIR=""
 INSTALLED_BINARY=""
+INSTALLED_WRAPPER=""
+WRAPPER_SOURCE=""
 LOG_DIR=""
 STDOUT_LOG=""
 STDERR_LOG=""
 REPO_ROOT=""
 CONFIG_PATH=""
+ENV_FILE=""
 RELEASE_BINARY=""
 RESOLVED_FILE=""
 TMP_DIR=""
@@ -70,6 +75,7 @@ init_paths() {
   PLIST="$LAUNCH_AGENTS_DIR/$LABEL.plist"
   INSTALL_DIR="$HOME_DIR/Library/Application Support/Pokrov"
   INSTALLED_BINARY="$INSTALL_DIR/$BINARY_NAME"
+  INSTALLED_WRAPPER="$INSTALL_DIR/$WRAPPER_NAME"
   LOG_DIR="$HOME_DIR/Library/Logs/Pokrov"
   STDOUT_LOG="$LOG_DIR/$BINARY_NAME.out.log"
   STDERR_LOG="$LOG_DIR/$BINARY_NAME.err.log"
@@ -82,6 +88,7 @@ init_paths() {
     die "cannot resolve the repository root from $script_dir"
   fi
   require_safe_path "repository root" "$REPO_ROOT"
+  WRAPPER_SOURCE="$REPO_ROOT/scripts/pokrov-service-run.sh"
 
   SERVICE_UID="$(id -u)"
 }
@@ -139,6 +146,54 @@ resolve_config() {
     CONFIG_PATH="$dir/$base"
   fi
   require_safe_path "config" "$CONFIG_PATH"
+}
+
+warn_env_file_permissions() {
+  local mode
+
+  # stat -f is macOS/BSD syntax; this installer runs on macOS only. The env
+  # file is sourced as shell, so group/world-writable or readable modes are
+  # a real credential risk even though the file stays outside the plist.
+  mode="$(/usr/bin/stat -f '%Lp' "$ENV_FILE" 2>/dev/null || true)"
+  if [[ -z "$mode" ]]; then
+    return 0
+  fi
+  if printf '%s' "$mode" | grep -Eq '[1-7][0-7]$'; then
+    printf 'warning: env file is accessible to group or others (mode %s): %s\n' "$mode" "$ENV_FILE" >&2
+    printf 'warning: recommend restricting it with: chmod 600 %s\n' "$ENV_FILE" >&2
+  fi
+}
+
+resolve_env_file() {
+  local raw="$1"
+  local dir
+  local base
+
+  require_safe_path "env file" "$raw"
+  if [[ "$raw" == /* ]]; then
+    ENV_FILE="$raw"
+  else
+    ENV_FILE="$CALLER_CWD/$raw"
+  fi
+  if [[ ! -f "$ENV_FILE" ]]; then
+    die "env file not found: $ENV_FILE (create it with mode 600; see config/pokrov.service.env.example)"
+  fi
+  if [[ ! -r "$ENV_FILE" ]]; then
+    die "env file is not readable: $ENV_FILE"
+  fi
+
+  dir="$(dirname "$ENV_FILE")"
+  base="$(basename "$ENV_FILE")"
+  if ! dir="$(cd -- "$dir" && pwd -P)"; then
+    die "cannot resolve the env file directory: $dir"
+  fi
+  if [[ "$dir" == "/" ]]; then
+    ENV_FILE="/$base"
+  else
+    ENV_FILE="$dir/$base"
+  fi
+  require_safe_path "env file" "$ENV_FILE"
+  warn_env_file_permissions
 }
 
 build_release() {
@@ -373,13 +428,34 @@ stage_prebuilt_release() {
   printf 'prebuilt binary: %s\n' "$RELEASE_BINARY"
 }
 
+require_wrapper_source() {
+  require_safe_path "wrapper source" "$WRAPPER_SOURCE"
+  if [[ ! -f "$WRAPPER_SOURCE" ]]; then
+    die "missing service wrapper: $WRAPPER_SOURCE"
+  fi
+  if [[ ! -x "$WRAPPER_SOURCE" ]]; then
+    die "service wrapper is not executable: $WRAPPER_SOURCE"
+  fi
+}
+
+install_wrapper() {
+  require_safe_path "installed wrapper" "$INSTALLED_WRAPPER"
+  require_wrapper_source
+  if ! install -m 700 "$WRAPPER_SOURCE" "$INSTALLED_WRAPPER"; then
+    die "failed to install wrapper at $INSTALLED_WRAPPER"
+  fi
+}
+
 write_plist() {
   local tmp
   local escaped_binary
   local escaped_config
+  local escaped_wrapper
+  local escaped_env
   local escaped_workdir
   local escaped_stdout
   local escaped_stderr
+  local program_arguments
 
   require_safe_path "installed binary" "$INSTALLED_BINARY"
   require_safe_path "config" "$CONFIG_PATH"
@@ -393,6 +469,20 @@ write_plist() {
   escaped_stdout="$(xml_escape "$STDOUT_LOG")"
   escaped_stderr="$(xml_escape "$STDERR_LOG")"
 
+  if [[ -n "$ENV_FILE" ]]; then
+    require_safe_path "installed wrapper" "$INSTALLED_WRAPPER"
+    require_safe_path "env file" "$ENV_FILE"
+    escaped_wrapper="$(xml_escape "$INSTALLED_WRAPPER")"
+    escaped_env="$(xml_escape "$ENV_FILE")"
+    # The wrapper sources the env file outside the plist; no EnvironmentVariables
+    # entry means credentials never appear in the LaunchAgent.
+    program_arguments="$(printf '\t\t<string>%s</string>\n\t\t<string>--binary</string>\n\t\t<string>%s</string>\n\t\t<string>--config</string>\n\t\t<string>%s</string>\n\t\t<string>--env-file</string>\n\t\t<string>%s</string>' \
+      "$escaped_wrapper" "$escaped_binary" "$escaped_config" "$escaped_env")"
+  else
+    program_arguments="$(printf '\t\t<string>%s</string>\n\t\t<string>--config</string>\n\t\t<string>%s</string>' \
+      "$escaped_binary" "$escaped_config")"
+  fi
+
   tmp="$(mktemp "$LAUNCH_AGENTS_DIR/.$LABEL.plist.XXXXXX")" || die "failed to create a temporary plist in $LAUNCH_AGENTS_DIR"
   if ! cat > "$tmp" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -403,9 +493,7 @@ write_plist() {
 	<string>$LABEL</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>$escaped_binary</string>
-		<string>--config</string>
-		<string>$escaped_config</string>
+$program_arguments
 	</array>
 	<key>WorkingDirectory</key>
 	<string>$escaped_workdir</string>
@@ -463,6 +551,11 @@ require_installed() {
   if [[ ! -x "$INSTALLED_BINARY" ]]; then
     die "installed binary is missing: $INSTALLED_BINARY; run: $SCRIPT_PATH install [config]"
   fi
+  if grep -q '<string>--env-file</string>' "$PLIST" 2>/dev/null; then
+    if [[ ! -x "$INSTALLED_WRAPPER" ]]; then
+      die "installed wrapper is missing: $INSTALLED_WRAPPER; run: $SCRIPT_PATH install --env-file PATH [config]"
+    fi
+  fi
 }
 
 cmd_install() {
@@ -473,6 +566,8 @@ cmd_install() {
   local sha256=""
   local raw_config=""
   local config_set=0
+  local env_file_path=""
+  local env_file_set=0
   local option
 
   while [[ $# -gt 0 ]]; do
@@ -480,7 +575,7 @@ cmd_install() {
     case "$option" in
       --binary|--archive|--url)
         if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
-          usage_error "install [--binary PATH | --archive PATH | --url URL] [--sha256 HEX] [config]"
+          usage_error "install [--binary PATH | --archive PATH | --url URL] [--sha256 HEX] [--env-file PATH] [config]"
         fi
         if [[ -n "$mode" ]]; then
           die "install accepts only one of --binary, --archive, or --url"
@@ -506,11 +601,22 @@ cmd_install() {
         sha256="$(normalize_sha256 "$2")"
         shift 2
         ;;
+      --env-file)
+        if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
+          usage_error "install --env-file PATH [--binary PATH | --archive PATH | --url URL] [--sha256 HEX] [config]"
+        fi
+        if [[ "$env_file_set" -eq 1 ]]; then
+          die "install accepts at most one --env-file"
+        fi
+        env_file_path="$2"
+        env_file_set=1
+        shift 2
+        ;;
       --)
         shift
         while [[ $# -gt 0 ]]; do
           if [[ "$config_set" -eq 1 ]]; then
-            usage_error "install [--binary PATH | --archive PATH | --url URL] [--sha256 HEX] [config]"
+            usage_error "install [--binary PATH | --archive PATH | --url URL] [--sha256 HEX] [--env-file PATH] [config]"
           fi
           raw_config="$1"
           config_set=1
@@ -518,11 +624,11 @@ cmd_install() {
         done
         ;;
       -?*)
-        usage_error "install [--binary PATH | --archive PATH | --url URL] [--sha256 HEX] [config]"
+        usage_error "install [--binary PATH | --archive PATH | --url URL] [--sha256 HEX] [--env-file PATH] [config]"
         ;;
       *)
         if [[ "$config_set" -eq 1 ]]; then
-          usage_error "install [--binary PATH | --archive PATH | --url URL] [--sha256 HEX] [config]"
+          usage_error "install [--binary PATH | --archive PATH | --url URL] [--sha256 HEX] [--env-file PATH] [config]"
         fi
         raw_config="$1"
         config_set=1
@@ -539,11 +645,21 @@ cmd_install() {
   fi
   resolve_config "$raw_config"
 
+  # Resolve and validate the env file (and wrapper) before building, staging,
+  # bootout, or stopping anything, so a bad path cannot disturb the service.
+  if [[ "$env_file_set" -eq 1 ]]; then
+    resolve_env_file "$env_file_path"
+    require_wrapper_source
+  fi
+
   if [[ ! -x "$REPO_ROOT/scripts/run-pokrov-local.sh" ]]; then
     die "missing executable foreground runner: $REPO_ROOT/scripts/run-pokrov-local.sh"
   fi
 
   printf 'config: %s\n' "$CONFIG_PATH"
+  if [[ -n "$ENV_FILE" ]]; then
+    printf 'env file: %s\n' "$ENV_FILE"
+  fi
   case "$mode" in
     "")
       if ! cd -- "$REPO_ROOT"; then
@@ -579,6 +695,16 @@ cmd_install() {
   strip_quarantine "$INSTALLED_BINARY"
   printf 'installed binary: %s\n' "$INSTALLED_BINARY"
 
+  if [[ -n "$ENV_FILE" ]]; then
+    install_wrapper
+    printf 'installed wrapper: %s\n' "$INSTALLED_WRAPPER"
+  elif [[ -f "$INSTALLED_WRAPPER" ]]; then
+    if ! rm -f "$INSTALLED_WRAPPER"; then
+      die "failed to remove stale wrapper: $INSTALLED_WRAPPER"
+    fi
+    printf 'removed stale wrapper: %s\n' "$INSTALLED_WRAPPER"
+  fi
+
   write_plist
   printf 'wrote LaunchAgent: %s\n' "$PLIST"
 
@@ -612,8 +738,14 @@ cmd_uninstall() {
     fi
     printf 'removed binary: %s\n' "$INSTALLED_BINARY"
   fi
+  if [[ -f "$INSTALLED_WRAPPER" ]]; then
+    if ! rm -f "$INSTALLED_WRAPPER"; then
+      die "failed to remove wrapper: $INSTALLED_WRAPPER"
+    fi
+    printf 'removed wrapper: %s\n' "$INSTALLED_WRAPPER"
+  fi
 
-  printf 'kept config and logs; logs remain in: %s\n' "$LOG_DIR"
+  printf 'kept config, env file, and logs; logs remain in: %s\n' "$LOG_DIR"
 }
 
 cmd_start() {
@@ -670,6 +802,10 @@ cmd_restart() {
   fi
 }
 
+plist_env_file() {
+  sed -n '/<string>--env-file<\/string>/{n;s/^[[:space:]]*<string>\(.*\)<\/string>[[:space:]]*$/\1/p;q;}' "$PLIST"
+}
+
 cmd_status() {
   if [[ $# -ne 0 ]]; then
     usage_error "status"
@@ -685,6 +821,21 @@ cmd_status() {
       printf '  binary: %s\n' "$INSTALLED_BINARY"
     else
       printf '  binary: missing (%s)\n' "$INSTALLED_BINARY"
+    fi
+
+    local env_path
+    env_path="$(plist_env_file)"
+    if [[ -n "$env_path" ]]; then
+      if [[ -f "$INSTALLED_WRAPPER" ]]; then
+        printf '  wrapper: %s\n' "$INSTALLED_WRAPPER"
+      else
+        printf '  wrapper: missing (%s)\n' "$INSTALLED_WRAPPER"
+      fi
+      if [[ -f "$env_path" && -r "$env_path" ]]; then
+        printf '  env file: %s\n' "$env_path"
+      else
+        printf '  env file: missing or unreadable (%s)\n' "$env_path"
+      fi
     fi
 
     local print_output
@@ -775,7 +926,7 @@ Manage Pokrov as a per-user macOS LaunchAgent. No sudo is required.
 Commands:
   install [options] [config]
                      Build or install the runtime, install the LaunchAgent, start it
-  uninstall          Stop the LaunchAgent and remove the plist and binary
+  uninstall          Stop the LaunchAgent and remove the plist, binary, wrapper
   start              Load and start the service
   stop               Stop and unload the service (idempotent)
   restart            Restart the service
@@ -788,30 +939,38 @@ Install options:
   --archive PATH     Install $BINARY_NAME from a .tar.gz or .zip archive
   --url URL          Download a .tar.gz or .zip over HTTPS, then install it
   --sha256 HEX       Verify the --archive/--url file against this SHA-256
+  --env-file PATH    Source PATH at launch through an installed wrapper
 
   With no install options, install builds $BINARY_NAME from source with cargo.
-  Install options are mutually exclusive. --sha256 is valid only with
-  --archive or --url, and a digest mismatch aborts the install. A prebuilt
-  install does not copy or replace the config; a pokrov.example.yaml inside an
-  archive is ignored.
+  The --binary, --archive, and --url modes are mutually exclusive. --sha256 is
+  valid only with --archive or --url, and a digest mismatch aborts the install.
+  A prebuilt install does not copy or replace the config; a pokrov.example.yaml
+  inside an archive is ignored.
+
+  --env-file is optional and works with source and prebuilt installs. The file
+  is trusted local shell input, referenced in place, and sourced with
+  "set -a" before the runtime starts. Keep it mode 600. Only its path appears
+  in the plist; values are never printed.
 
 Config:
   install defaults to env/pokrov.local.yaml in the repository root.
-  A relative config path is resolved from the current directory.
+  A relative config or env file path is resolved from the current directory.
 
 Examples:
   $SCRIPT_PATH install
   $SCRIPT_PATH install ./my.yaml
+  $SCRIPT_PATH install --env-file env/pokrov.service.env env/pokrov.local.yaml
   $SCRIPT_PATH install --binary ./$BINARY_NAME env/pokrov.local.yaml
   $SCRIPT_PATH install --archive ./pokrov-v1.0.0-macos-arm64.tar.gz
   $SCRIPT_PATH install --url https://example.com/pokrov-v1.0.0-macos-arm64.tar.gz --sha256 HEX
 
 LaunchAgent:
-  label:  $LABEL
-  plist:  ~/Library/LaunchAgents/$LABEL.plist
-  binary: ~/Library/Application Support/Pokrov/$BINARY_NAME
-  logs:   ~/Library/Logs/Pokrov/$BINARY_NAME.out.log
-          ~/Library/Logs/Pokrov/$BINARY_NAME.err.log
+  label:   $LABEL
+  plist:   ~/Library/LaunchAgents/$LABEL.plist
+  binary:  ~/Library/Application Support/Pokrov/$BINARY_NAME
+  wrapper: ~/Library/Application Support/Pokrov/$WRAPPER_NAME (--env-file only)
+  logs:    ~/Library/Logs/Pokrov/$BINARY_NAME.out.log
+           ~/Library/Logs/Pokrov/$BINARY_NAME.err.log
 
 Environment:
   POKROV_SERVICE_FEATURES  Cargo features for the source build (default: ner;
@@ -821,7 +980,9 @@ Environment:
 
 The service runs with the repository root as its working directory, so relative
 file: references and model paths in the config resolve there. launchd does not
-inherit shell environment variables: prefer file: references over env:.
+inherit shell environment variables: prefer file: references over env:, or
+install with --env-file. Restart the service after changing the env file; the
+file is referenced in place and is never copied.
 EOF
 }
 

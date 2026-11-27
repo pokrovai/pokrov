@@ -198,15 +198,47 @@ inside the release archive is ignored. The installer strips
 `install` still builds `pokrov-runtime` from source.
 
 The agent runs with the repository root as its working directory, so relative
-`file:` references and NER model paths in the config resolve from there. launchd
-does not inherit variables exported in your shell, so `env:` references that
-depend on them will not resolve in the service; prefer `file:` references for
-secrets. The config file is referenced in place and is never copied or modified.
+`file:` references and NER model paths in the config resolve from there. The
+config file is referenced in place and is never copied or modified.
+
+launchd starts the runtime directly, not through your shell, so variables
+exported in the terminal do not reach the service, and `env:` references that
+depend on them fail to resolve at startup. Keep using `file:` references for
+secrets, or install with `--env-file`, which installs a small wrapper
+(`~/Library/Application Support/Pokrov/pokrov-runtime-wrapper`, mode 700) that
+sources a local shell file with `set -a` and then execs the runtime. Only the
+env file path is written to the plist; values never are. `--env-file` works
+with source and prebuilt installs.
+
+Put the env file under the gitignored `env/` directory and restrict it to your
+user; `config/pokrov.service.env.example` shows the shape with non-secret
+placeholders:
+
+```bash
+cat > env/pokrov.service.env <<'EOF'
+HTTPS_PROXY=http://user:pass@proxy.example:3128
+NO_PROXY=.corp.internal,api.example.com,10.0.0.0/8,192.168.1.2
+EOF
+chmod 600 env/pokrov.service.env
+./scripts/pokrov-service.sh install --env-file env/pokrov.service.env env/pokrov.local.yaml
+```
+
+The file is trusted local shell input, so `export KEY=VALUE` lines are
+allowed. It is referenced in place, like the config, and is never copied. A
+relative `--env-file` path is resolved from the current directory at install
+time and stored as an absolute path. `install` warns (but continues) when the
+file is readable or writable by group or others. Restart the service after
+changing the file:
+
+```bash
+./scripts/pokrov-service.sh restart
+```
 
 `start`, `stop`, and `restart` control the agent, `status` reports the launchd
 state, and `logs [-f] [-n N]` tails both logs (50 lines by default).
-`uninstall` removes the LaunchAgent and the installed binary; the config and
-logs stay. Run `help` for the full command list.
+`uninstall` removes the LaunchAgent, the installed binary, and the env-file
+wrapper; the config, env file, and logs stay. Run `help` for the full command
+list.
 
 ### macOS menu bar icon (optional)
 
