@@ -27,6 +27,8 @@ Complete reference for all YAML configuration fields in `pokrov.example.yaml`.
 - [Policy Actions](#policy-actions)
 - [Evaluation Modes](#evaluation-modes)
 - [Detection Categories](#detection-categories)
+- [Enabled flag defaults](#enabled-flag-defaults)
+- [Required fields and omitted blocks](#required-fields-and-omitted-blocks)
 
 ---
 
@@ -53,6 +55,57 @@ parse time; omitting it is a configuration error.
 | `rate_limit.enabled` | `false` | Set `true` to enable rate limiting. |
 | `server.tls.enabled` | `false` | Set `true` with certificate/key files. |
 | `observability.llm_payload_trace.enabled` | `false` | Debug-only; requires the `llm_payload_trace` build feature. |
+
+## Required fields and omitted blocks
+
+A field marked `_required_` in the section tables has no default; omitting it is
+a configuration error. A block may still be optional: omitting the block and
+omitting a field inside a present block are not the same thing.
+
+### Always required top-level blocks
+
+| Block | Required fields |
+|-------|-----------------|
+| `server` | `host`, `port` |
+| `logging` | `level`, `format` |
+| `shutdown` | `drain_timeout_ms`, `grace_period_ms` |
+
+### Optional top-level blocks
+
+| Block | Omission behavior |
+|-------|-------------------|
+| `security` | Defaults apply. `api_keys` is empty, so gateway auth may reject requests; do not omit when API-key auth is needed. |
+| `auth` | Defaults apply (`upstream_auth_mode: static`, `gateway_auth_mode: api_key`). |
+| `identity` | Defaults apply. |
+| `rate_limit` | Disabled (`enabled: false`). |
+| `sanitization` | **Enabled** with the built-in profiles (`enabled: true`); omitting it does not disable sanitization. |
+| `ner` | NER is disabled. If the block exists, `enabled` defaults to `true`. |
+| `prompt_injection` | Disabled (`enabled: false`). |
+| `llm` | LLM proxy configuration is absent; the LLM path is not configured. |
+| `mcp` | MCP mediation configuration is absent; MCP is not configured. |
+| `observability` | Payload tracing is disabled (`llm_payload_trace.enabled: false`). |
+| `response_envelope` | Default envelope behavior (`pokrov_metadata.mode: enabled`). |
+| `server.tls` | TLS is disabled (`enabled: false`). |
+
+### Required fields inside optional blocks
+
+- `llm:` when present requires `providers`, `routes`, and `defaults`.
+  - provider: `id`, `base_url`, `enabled` (required even though it is boolean);
+  - route: `model`, `provider_id`;
+  - defaults: `profile_id`, `output_sanitization`.
+- `mcp:` when present requires `defaults` and `servers`.
+  - defaults: `profile_id`;
+  - server: `id`, `endpoint`.
+- `sanitization.profiles.<name>` when present requires `categories`; a custom
+  rule requires `id`, `category`, `pattern`, and `action`; a deterministic
+  recognizer requires `id`, `category`, and `action`.
+- `ner:` when present uses default `enabled: true`, default model bindings, and
+  the NER profile defaults; omitting the whole block disables NER.
+
+`enabled: true` fields whose default is `true` can be omitted. `enabled` fields
+whose default is `false` can also be omitted unless the feature must be enabled.
+The exception is `llm.providers[].enabled`, which has no default and must always
+be written.
 
 ---
 
