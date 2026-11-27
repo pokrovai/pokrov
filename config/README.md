@@ -158,6 +158,45 @@ the same config, and copies the binary to
 `~/Library/Logs/Pokrov/pokrov-runtime.out.log` and
 `~/Library/Logs/Pokrov/pokrov-runtime.err.log`.
 
+Prebuilt runtime installs need no cargo or Rust toolchain. Install the
+`pokrov-runtime` binary from a GitHub Release instead:
+
+```bash
+tag=vX.Y.Z
+arch=$(uname -m)
+gh release download "$tag" --repo pokrovai/pokrov --pattern "pokrov-${tag}-macos-${arch}.tar.gz*"
+shasum -a 256 -c "pokrov-${tag}-macos-${arch}.tar.gz.sha256"
+./scripts/pokrov-service.sh install --archive "pokrov-${tag}-macos-${arch}.tar.gz" env/pokrov.local.yaml
+```
+
+Install directly from a release URL, with SHA-256 verification:
+
+```bash
+tag=vX.Y.Z
+arch=$(uname -m)
+asset="pokrov-${tag}-macos-${arch}.tar.gz"
+gh release download "$tag" --repo pokrovai/pokrov --pattern "${asset}.sha256"
+sha=$(awk '{print $1}' "${asset}.sha256")
+./scripts/pokrov-service.sh install \
+  --url "https://github.com/pokrovai/pokrov/releases/download/${tag}/${asset}" \
+  --sha256 "$sha"
+```
+
+Install an existing executable:
+
+```bash
+./scripts/pokrov-service.sh install --binary ./pokrov-runtime
+```
+
+`--binary`, `--archive`, and `--url` are mutually exclusive. `--archive` accepts
+a `.tar.gz` or `.zip`; `--url` must point to one of those over HTTPS. `--sha256`
+is valid only with `--archive` or `--url`, and a mismatch aborts the install.
+The config remains local and required: a prebuilt install resolves the supplied
+or default config path and never copies or replaces it. A `pokrov.example.yaml`
+inside the release archive is ignored. The installer strips
+`com.apple.quarantine` from the installed binary copy. Without install options,
+`install` still builds `pokrov-runtime` from source.
+
 The agent runs with the repository root as its working directory, so relative
 `file:` references and NER model paths in the config resolve from there. launchd
 does not inherit variables exported in your shell, so `env:` references that

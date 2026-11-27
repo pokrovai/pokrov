@@ -2,6 +2,8 @@
 set -euo pipefail
 
 # Installs and controls Pokrov as a per-user macOS LaunchAgent without sudo.
+# install builds pokrov-runtime from source by default; --binary, --archive,
+# and --url install a prebuilt runtime without cargo.
 # The installed binary runs with the repository root as its working directory,
 # so relative file: references and model paths in the config resolve there.
 # launchd does not inherit the user's shell environment: prefer file: references.
@@ -26,6 +28,8 @@ STDERR_LOG=""
 REPO_ROOT=""
 CONFIG_PATH=""
 RELEASE_BINARY=""
+RESOLVED_FILE=""
+TMP_DIR=""
 SERVICE_UID=""
 
 die() {
@@ -36,6 +40,12 @@ die() {
 usage_error() {
   printf 'usage: %s %s\n' "$SCRIPT_PATH" "$1" >&2
   exit 2
+}
+
+cleanup() {
+  if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
+    rm -rf "$TMP_DIR"
+  fi
 }
 
 require_safe_path() {
@@ -159,6 +169,210 @@ build_release() {
   fi
 }
 
+resolve_caller_file() {
+  local raw="$1"
+  local name="$2"
+
+  require_safe_path "$name" "$raw"
+  if [[ "$raw" == /* ]]; then
+    RESOLVED_FILE="$raw"
+  else
+    RESOLVED_FILE="$CALLER_CWD/$raw"
+  fi
+  if [[ ! -f "$RESOLVED_FILE" ]]; then
+    die "$name not found: $RESOLVED_FILE"
+  fi
+  require_safe_path "$name" "$RESOLVED_FILE"
+}
+
+validate_prebuilt_binary() {
+  local path="$1"
+
+  require_safe_path "prebuilt binary" "$path"
+  if [[ ! -f "$path" ]]; then
+    die "prebuilt binary not found: $path"
+  fi
+  if [[ ! -x "$path" ]]; then
+    die "prebuilt binary is not executable: $path"
+  fi
+}
+
+strip_quarantine() {
+  local target="$1"
+
+  # A binary downloaded with a browser or extracted from a quarantined archive
+  # can be refused by launchd. Strip the attribute from the installed copy only.
+  if [[ -x /usr/bin/xattr ]]; then
+    /usr/bin/xattr -dr com.apple.quarantine "$target" >/dev/null 2>&1 || true
+  fi
+}
+
+extract_archive() {
+  local archive="$1"
+  local destination="$2"
+
+  if ! mkdir -p "$destination"; then
+    die "failed to create the archive extraction directory: $destination"
+  fi
+
+  case "$archive" in
+    *.tar.gz)
+      if ! tar -xzf "$archive" -C "$destination"; then
+        die "failed to extract tar.gz archive: $archive"
+      fi
+      ;;
+    *.zip)
+      local ditto_bin="/usr/bin/ditto"
+      if [[ ! -x "$ditto_bin" ]]; then
+        ditto_bin="$(command -v ditto)" || die "ditto not found; it is required to extract .zip archives"
+      fi
+      if ! "$ditto_bin" -x -k "$archive" "$destination"; then
+        die "failed to extract zip archive: $archive"
+      fi
+      ;;
+    *)
+      die "unsupported archive type (expected .tar.gz or .zip): $archive"
+      ;;
+  esac
+}
+
+find_archive_binary() {
+  local directory="$1"
+  local binary=""
+  local count=0
+  local candidate
+
+  while IFS= read -r -d '' candidate; do
+    count=$((count + 1))
+    binary="$candidate"
+  done < <(find "$directory" -type f -name "$BINARY_NAME" -print0 2>/dev/null)
+
+  case "$count" in
+    0)
+      die "archive does not contain $BINARY_NAME"
+      ;;
+    1)
+      printf '%s\n' "$binary"
+      ;;
+    *)
+      die "archive contains more than one $BINARY_NAME; expected exactly one"
+      ;;
+  esac
+}
+
+normalize_sha256() {
+  local hex="$1"
+  hex="$(printf '%s' "$hex" | tr '[:upper:]' '[:lower:]')"
+  case "$hex" in
+    ''|*[!0-9a-f]*)
+      die "invalid SHA-256 (expected 64 hex characters): $1"
+      ;;
+  esac
+  if [[ "${#hex}" -ne 64 ]]; then
+    die "invalid SHA-256 (expected 64 hex characters): $1"
+  fi
+  printf '%s\n' "$hex"
+}
+
+verify_sha256() {
+  local archive="$1"
+  local expected="$2"
+  local shasum_bin
+  local actual
+
+  if [[ -x /usr/bin/shasum ]]; then
+    shasum_bin="/usr/bin/shasum"
+  else
+    shasum_bin="$(command -v shasum)" || die "shasum not found; it is required for --sha256"
+  fi
+  actual="$("$shasum_bin" -a 256 "$archive" | awk '{print $1}')" \
+    || die "failed to compute SHA-256 for $archive"
+  actual="$(printf '%s' "$actual" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$actual" != "$expected" ]]; then
+    die "SHA-256 mismatch for $archive: expected $expected, got $actual"
+  fi
+  printf 'sha256 verified: %s\n' "$archive"
+}
+
+download_archive() {
+  local url="$1"
+  local destination="$2"
+  local curl_bin
+
+  case "$url" in
+    *$'\n'*|*$'\r'*)
+      die "--url contains a newline or carriage return; refusing"
+      ;;
+    https://?*)
+      ;;
+    *)
+      die "--url must use HTTPS: $url"
+      ;;
+  esac
+  if [[ -x /usr/bin/curl ]]; then
+    curl_bin="/usr/bin/curl"
+  else
+    curl_bin="$(command -v curl)" || die "curl not found; it is required for --url"
+  fi
+  printf 'downloading runtime archive: %s\n' "$url"
+  if ! "$curl_bin" --fail --location --proto '=https' --proto-redir '=https' \
+    --silent --show-error --output "$destination" "$url"; then
+    die "failed to download runtime archive: $url"
+  fi
+}
+
+stage_prebuilt_release() {
+  local mode="$1"
+  local source="$2"
+  local sha256="$3"
+  local archive
+  local extracted
+
+  if [[ "$mode" == "binary" ]]; then
+    resolve_caller_file "$source" "binary"
+    validate_prebuilt_binary "$RESOLVED_FILE"
+    RELEASE_BINARY="$RESOLVED_FILE"
+  else
+    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pokrov-runtime.XXXXXX")" \
+      || die "failed to create a temporary extraction directory"
+    trap cleanup EXIT
+
+    case "$mode" in
+      archive)
+        resolve_caller_file "$source" "archive"
+        archive="$RESOLVED_FILE"
+        ;;
+      url)
+        case "${source%%\?*}" in
+          *.tar.gz)
+            archive="$TMP_DIR/pokrov-runtime.tar.gz"
+            ;;
+          *.zip)
+            archive="$TMP_DIR/pokrov-runtime.zip"
+            ;;
+          *)
+            die "--url must point to a .tar.gz or .zip archive: $source"
+            ;;
+        esac
+        download_archive "$source" "$archive"
+        ;;
+      *)
+        die "internal error: unknown install mode: $mode"
+        ;;
+    esac
+
+    if [[ -n "$sha256" ]]; then
+      verify_sha256 "$archive" "$sha256"
+    fi
+    extracted="$TMP_DIR/extracted"
+    extract_archive "$archive" "$extracted"
+    RELEASE_BINARY="$(find_archive_binary "$extracted")"
+    validate_prebuilt_binary "$RELEASE_BINARY"
+  fi
+
+  printf 'prebuilt binary: %s\n' "$RELEASE_BINARY"
+}
+
 write_plist() {
   local tmp
   local escaped_binary
@@ -252,15 +466,76 @@ require_installed() {
 }
 
 cmd_install() {
-  if [[ $# -gt 1 ]]; then
-    usage_error "install [config]"
-  fi
+  local mode=""
+  local binary_path=""
+  local archive_path=""
+  local download_url=""
+  local sha256=""
+  local raw_config=""
+  local config_set=0
+  local option
 
-  local raw_config
-  if [[ $# -eq 1 ]]; then
-    raw_config="$1"
-  else
+  while [[ $# -gt 0 ]]; do
+    option="$1"
+    case "$option" in
+      --binary|--archive|--url)
+        if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
+          usage_error "install [--binary PATH | --archive PATH | --url URL] [--sha256 HEX] [config]"
+        fi
+        if [[ -n "$mode" ]]; then
+          die "install accepts only one of --binary, --archive, or --url"
+        fi
+        mode="${option#--}"
+        case "$option" in
+          --binary)
+            binary_path="$2"
+            ;;
+          --archive)
+            archive_path="$2"
+            ;;
+          --url)
+            download_url="$2"
+            ;;
+        esac
+        shift 2
+        ;;
+      --sha256)
+        if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
+          usage_error "install --sha256 HEX [--archive PATH | --url URL]"
+        fi
+        sha256="$(normalize_sha256 "$2")"
+        shift 2
+        ;;
+      --)
+        shift
+        while [[ $# -gt 0 ]]; do
+          if [[ "$config_set" -eq 1 ]]; then
+            usage_error "install [--binary PATH | --archive PATH | --url URL] [--sha256 HEX] [config]"
+          fi
+          raw_config="$1"
+          config_set=1
+          shift
+        done
+        ;;
+      -?*)
+        usage_error "install [--binary PATH | --archive PATH | --url URL] [--sha256 HEX] [config]"
+        ;;
+      *)
+        if [[ "$config_set" -eq 1 ]]; then
+          usage_error "install [--binary PATH | --archive PATH | --url URL] [--sha256 HEX] [config]"
+        fi
+        raw_config="$1"
+        config_set=1
+        shift
+        ;;
+    esac
+  done
+
+  if [[ "$config_set" -eq 0 ]]; then
     raw_config="$REPO_ROOT/env/pokrov.local.yaml"
+  fi
+  if [[ -n "$sha256" && "$mode" != "archive" && "$mode" != "url" ]]; then
+    die "--sha256 requires --archive or --url"
   fi
   resolve_config "$raw_config"
 
@@ -269,10 +544,23 @@ cmd_install() {
   fi
 
   printf 'config: %s\n' "$CONFIG_PATH"
-  if ! cd -- "$REPO_ROOT"; then
-    die "cannot change to repository root: $REPO_ROOT"
-  fi
-  build_release
+  case "$mode" in
+    "")
+      if ! cd -- "$REPO_ROOT"; then
+        die "cannot change to repository root: $REPO_ROOT"
+      fi
+      build_release
+      ;;
+    binary)
+      stage_prebuilt_release "$mode" "$binary_path" ""
+      ;;
+    archive)
+      stage_prebuilt_release "$mode" "$archive_path" "$sha256"
+      ;;
+    url)
+      stage_prebuilt_release "$mode" "$download_url" "$sha256"
+      ;;
+  esac
 
   if agent_loaded; then
     printf 'unloading existing LaunchAgent: %s\n' "$LABEL"
@@ -288,6 +576,7 @@ cmd_install() {
   if ! install -m 755 "$RELEASE_BINARY" "$INSTALLED_BINARY"; then
     die "failed to install binary at $INSTALLED_BINARY"
   fi
+  strip_quarantine "$INSTALLED_BINARY"
   printf 'installed binary: %s\n' "$INSTALLED_BINARY"
 
   write_plist
@@ -484,7 +773,8 @@ Usage: $SCRIPT_PATH <command> [options]
 Manage Pokrov as a per-user macOS LaunchAgent. No sudo is required.
 
 Commands:
-  install [config]   Build release, install the binary and LaunchAgent, start it
+  install [options] [config]
+                     Build or install the runtime, install the LaunchAgent, start it
   uninstall          Stop the LaunchAgent and remove the plist and binary
   start              Load and start the service
   stop               Stop and unload the service (idempotent)
@@ -493,9 +783,28 @@ Commands:
   logs [-f] [-n N]   Tail logs (50 lines by default); -f follows
   help               Show this help
 
+Install options:
+  --binary PATH      Install an existing $BINARY_NAME executable; no cargo
+  --archive PATH     Install $BINARY_NAME from a .tar.gz or .zip archive
+  --url URL          Download a .tar.gz or .zip over HTTPS, then install it
+  --sha256 HEX       Verify the --archive/--url file against this SHA-256
+
+  With no install options, install builds $BINARY_NAME from source with cargo.
+  Install options are mutually exclusive. --sha256 is valid only with
+  --archive or --url, and a digest mismatch aborts the install. A prebuilt
+  install does not copy or replace the config; a pokrov.example.yaml inside an
+  archive is ignored.
+
 Config:
   install defaults to env/pokrov.local.yaml in the repository root.
   A relative config path is resolved from the current directory.
+
+Examples:
+  $SCRIPT_PATH install
+  $SCRIPT_PATH install ./my.yaml
+  $SCRIPT_PATH install --binary ./$BINARY_NAME env/pokrov.local.yaml
+  $SCRIPT_PATH install --archive ./pokrov-v1.0.0-macos-arm64.tar.gz
+  $SCRIPT_PATH install --url https://example.com/pokrov-v1.0.0-macos-arm64.tar.gz --sha256 HEX
 
 LaunchAgent:
   label:  $LABEL
@@ -505,9 +814,10 @@ LaunchAgent:
           ~/Library/Logs/Pokrov/$BINARY_NAME.err.log
 
 Environment:
-  POKROV_SERVICE_FEATURES  Cargo features for the release build (default: ner;
+  POKROV_SERVICE_FEATURES  Cargo features for the source build (default: ner;
                            set empty to build without --features)
-  CARGO_TARGET_DIR         Cargo target directory (default: <repo>/target)
+  CARGO_TARGET_DIR         Cargo target directory for the source build
+                           (default: <repo>/target)
 
 The service runs with the repository root as its working directory, so relative
 file: references and model paths in the config resolve there. launchd does not
