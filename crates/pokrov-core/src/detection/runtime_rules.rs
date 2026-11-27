@@ -271,12 +271,18 @@ fn builtin_rule_context<'a>(
     rule: &'a BuiltinRule,
     profile: &PolicyProfile,
 ) -> RuleMatchContext<'a> {
+    let action = rule.action_override.unwrap_or(profile.category_actions.action_for(rule.category));
+    // Built-ins have no per-rule template, so category-level `replace`/`pkv`
+    // selects the reversible token instead of the custom-rule `[REPLACED]`.
+    let replacement_template = rule.replacement_template.or_else(|| {
+        (action == PolicyAction::Replace).then_some(crate::rehydrate::REVERSIBLE_TEMPLATE)
+    });
     RuleMatchContext {
         rule_id: rule.rule_id,
         category: rule.category,
-        action: rule.action_override.unwrap_or(profile.category_actions.action_for(rule.category)),
+        action,
         priority: rule.priority,
-        replacement_template: rule.replacement_template,
+        replacement_template,
         matcher: &rule.matcher,
         validator: rule.validator,
         normalization: rule.normalization,

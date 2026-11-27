@@ -103,10 +103,10 @@ impl SanitizationEngine {
             }
 
             if token_deriver.is_none()
-                && profile
-                    .custom_rules
-                    .iter()
-                    .any(|rule| rule.replacement_template.as_deref() == Some(REVERSIBLE_TEMPLATE))
+                && (profile.category_actions.pii == PolicyAction::Replace
+                    || profile.custom_rules.iter().any(|rule| {
+                        rule.replacement_template.as_deref() == Some(REVERSIBLE_TEMPLATE)
+                    }))
             {
                 return Err(EvaluateError::InvalidProfile(format!(
                     "profile '{profile_id}' uses {REVERSIBLE_TEMPLATE} but sanitization.rehydration_key \
@@ -298,19 +298,23 @@ impl SanitizationEngine {
                         else {
                             continue;
                         };
+                        let action = category_actions.action_for(nh.category);
+                        let replacement_template = if action == PolicyAction::Replace {
+                            Some(REVERSIBLE_TEMPLATE.to_string())
+                        } else if nh.replacement_template_present {
+                            Some(String::new())
+                        } else {
+                            None
+                        };
                         hits.push(crate::types::DetectionHit {
                             rule_id: nh.rule_id.clone(),
                             category: nh.category,
                             json_pointer: pointer.clone(),
                             start,
                             end,
-                            action: category_actions.action_for(nh.category),
+                            action,
                             priority: nh.priority,
-                            replacement_template: if nh.replacement_template_present {
-                                Some(String::new())
-                            } else {
-                                None
-                            },
+                            replacement_template,
                         });
                     }
                 }

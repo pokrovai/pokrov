@@ -33,6 +33,9 @@ pub use foundation::{
 pub enum PolicyAction {
     Allow,
     Mask,
+    /// Reversible token replacement for rules that provide `[PKV_TOKEN]`, and
+    /// for built-in PII hits when selected as the category action.
+    #[serde(alias = "pkv")]
     Replace,
     Redact,
     Block,

@@ -352,7 +352,7 @@ sanitization:
       mode_default: dry_run
       categories:
         secrets: redact
-        pii: mask
+        pii: replace
         corporate_markers: mask
         custom: null
       mask_visible_suffix: 4
@@ -361,7 +361,6 @@ sanitization:
       disabled_builtin_rules:
         - builtin.pii.domain
         - builtin.pii.url
-        - builtin.pii.ipv4
       custom_rules: []
       deterministic_recognizers: []
       allow_empty_matches: false
@@ -380,7 +379,7 @@ sanitization:
 |-------|------|---------|-------------|
 | `mode_default` | `enum` | `enforce` | Default evaluation mode: `enforce` or `dry_run`. |
 | `categories.secrets` | `enum` | profile-dependent | Action for `secrets` detection category. |
-| `categories.pii` | `enum` | profile-dependent | Action for `pii` detection category. |
+| `categories.pii` | `enum` | profile-dependent | Action for `pii` detection category. `replace` (alias `pkv`) makes built-in PII hits reversible tokens. |
 | `categories.corporate_markers` | `enum` | profile-dependent | Action for `corporate_markers` detection category. |
 | `categories.custom` | `enum?` | `null` | Action for `custom` detection category. Defaults to `corporate_markers` action if not set. |
 | `mask_visible_suffix` | `u8` | `4` | Number of trailing characters visible when action is `mask`. Max `8`. |
@@ -399,11 +398,11 @@ sanitization:
 | `strict` | `block` | `redact` | `mask` | `true` |
 | `custom` | `redact` | `mask` | `mask` | `false` |
 
-`disabled_builtin_rules` suppresses individual built-in detectors without
-changing category actions. For example, disabling `builtin.pii.domain`,
-`builtin.pii.url`, and `builtin.pii.ipv4` stops blanket URL/domain/IP masking
-while leaving phone, email, and secret detectors active; a custom rule can then
-tokenize only the internal domains that must be hidden.
+`categories.pii: replace` (or the `pkv` alias) makes every enabled built-in
+PII detector reversible: email, phone, IPv4, and similar hits emit `__PKV_*`
+tokens and are restored in client responses. Use `disabled_builtin_rules` to
+exclude detectors whose matches must stay untouched, for example
+`builtin.pii.domain` and `builtin.pii.url` when tooling needs intact URLs.
 
 Tokenizing a hostname inside a URL preserves the scheme, port, and path, but
 the upstream model sees an opaque, unresolvable host. It can copy or emit that

@@ -347,11 +347,13 @@ fn validate_rehydration_key(config: &RuntimeConfig, issues: &mut Vec<ValidationI
 }
 
 fn profile_uses_reversible_marker(profile: &SanitizationProfile) -> bool {
-    profile.custom_rules.iter().any(|rule| {
-        rule.replacement.as_deref() == Some(pokrov_core::rehydrate::REVERSIBLE_TEMPLATE)
-    }) || profile.deterministic_recognizers.iter().any(|recognizer| {
-        recognizer.replacement.as_deref() == Some(pokrov_core::rehydrate::REVERSIBLE_TEMPLATE)
-    })
+    profile.categories.pii == pokrov_core::types::PolicyAction::Replace
+        || profile.custom_rules.iter().any(|rule| {
+            rule.replacement.as_deref() == Some(pokrov_core::rehydrate::REVERSIBLE_TEMPLATE)
+        })
+        || profile.deterministic_recognizers.iter().any(|recognizer| {
+            recognizer.replacement.as_deref() == Some(pokrov_core::rehydrate::REVERSIBLE_TEMPLATE)
+        })
 }
 
 fn validate_profile(
@@ -491,10 +493,10 @@ fn validate_categories(
             continue;
         };
 
-        if action == pokrov_core::types::PolicyAction::Replace {
+        if action == pokrov_core::types::PolicyAction::Replace && category != "pii" {
             issues.push(ValidationIssue::new(
                 format!("sanitization.profiles.{profile_id}.categories.{category}"),
-                "replace action is allowed only for explicit custom rules",
+                "replace action is allowed only for custom rules or the pii category",
             ));
         }
     }

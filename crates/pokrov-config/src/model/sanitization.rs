@@ -480,7 +480,7 @@ sanitization:
       mode_default: dry_run
       categories:
         secrets: redact
-        pii: mask
+        pii: pkv
         corporate_markers: mask
       mask_visible_suffix: 4
 "#;
@@ -495,6 +495,12 @@ sanitization:
             .expect("strict profile must exist in evaluator config");
         assert_eq!(strict.category_actions.custom, PolicyAction::Block);
         assert_eq!(strict.disabled_builtin_rules, vec!["builtin.pii.url".to_string()]);
+
+        let custom = evaluator
+            .profiles
+            .get("custom")
+            .expect("custom profile must exist in evaluator config");
+        assert_eq!(custom.category_actions.pii, PolicyAction::Replace);
     }
 
     #[test]
