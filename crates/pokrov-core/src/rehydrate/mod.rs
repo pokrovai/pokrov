@@ -15,6 +15,11 @@ use crate::{traversal::map_string_leaves, types::EvaluateResult};
 /// fragment in the request-scoped `RehydrationMap`.
 pub const REVERSIBLE_TEMPLATE: &str = "[PKV_TOKEN]";
 
+/// Constant shown by evaluation/dry-run paths when no request-scoped map can
+/// own a minted token. It marks the reversible rule without emitting a token
+/// that could not be restored.
+pub const REVERSIBLE_PLACEHOLDER: &str = REVERSIBLE_TEMPLATE;
+
 const TOKEN_PREFIX: &str = "__PKV_";
 const TOKEN_SUFFIX: &str = "__";
 const TOKEN_HEX_LEN: usize = 64;

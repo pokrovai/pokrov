@@ -342,10 +342,10 @@ impl SanitizationEngine {
     }
 
     /// Evaluates one payload through the current sanitization pipeline.
-    /// `[PKV_TOKEN]` marker rules degrade to `[REPLACED]` on this path: no
-    /// request-scoped map survives the call, so a minted token would be an
-    /// unrestorable orphan. Use `evaluate_with_rehydration` on paths that
-    /// restore responses.
+    /// `[PKV_TOKEN]` marker rules render the constant `[PKV_TOKEN]` on this
+    /// path: no request-scoped map survives the call, so a minted token would
+    /// be an unrestorable orphan. Use `evaluate_with_rehydration` on paths
+    /// that restore responses.
     pub fn evaluate(&self, request: EvaluateRequest) -> Result<EvaluateResult, EvaluateError> {
         let artifacts = self.evaluate_internal(&request, false)?;
         Ok(EvaluateResult {
@@ -539,8 +539,8 @@ impl SanitizationEngine {
 
         let mut rehydration_map = RehydrationMap::new();
         // Tokens are minted only when a request-scoped map outlives the call:
-        // dry-run and map-discarding paths must degrade `[PKV_TOKEN]` to the
-        // visible `[REPLACED]` fallback instead of emitting orphan tokens.
+        // dry-run and map-discarding paths render the constant `[PKV_TOKEN]`
+        // marker instead of emitting orphan tokens.
         let rehydration_context = if mint_tokens {
             self.token_deriver
                 .as_ref()

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::{
-    rehydrate::{RehydrationContext, REVERSIBLE_TEMPLATE},
+    rehydrate::{RehydrationContext, REVERSIBLE_PLACEHOLDER, REVERSIBLE_TEMPLATE},
     traversal::map_string_leaves,
     types::{PolicyAction, ResolvedSpan, TransformResult},
 };
@@ -117,9 +117,9 @@ fn transform_fragment(
         PolicyAction::Replace => match replacement_template {
             Some(REVERSIBLE_TEMPLATE) => match rehydration {
                 Some(context) => context.map.token_for(context.deriver, fragment),
-                // Sentinel without a deriver degrades visibly instead of
-                // leaking the literal template into upstream payloads.
-                None => "[REPLACED]".to_string(),
+                // Evaluation/dry-run has no request-scoped map. Show a stable
+                // PKV marker instead of minting a token that cannot be restored.
+                None => REVERSIBLE_PLACEHOLDER.to_string(),
             },
             Some("[ID_HASH]") => stable_hash_replacement(fragment),
             Some(template) => template.to_string(),
@@ -284,7 +284,7 @@ mod tests {
     }
 
     #[test]
-    fn reversible_template_without_context_degrades_to_replaced_marker() {
+    fn reversible_template_without_context_uses_pkv_placeholder() {
         use crate::rehydrate::REVERSIBLE_TEMPLATE;
 
         let payload = json!({"pkg": "acme-corp"});
@@ -308,6 +308,6 @@ mod tests {
             .and_then(|value| value.get("pkg"))
             .and_then(|value| value.as_str())
             .expect("pkg should exist");
-        assert_eq!(text, "[REPLACED]");
+        assert_eq!(text, "[PKV_TOKEN]");
     }
 }

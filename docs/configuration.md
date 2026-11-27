@@ -353,6 +353,10 @@ Notes:
   never persisted, logged, or serialized.
 - Startup validation fails closed: a profile using `[PKV_TOKEN]` without a
   resolvable `rehydration_key` is a config error.
+- `/v1/sanitize/evaluate` and dry-run paths have no request-scoped token map,
+  so they render the constant `[PKV_TOKEN]` for reversible rules instead of
+  minting an unrestorable `__PKV_...__` token. Actual proxy paths mint and
+  restore real tokens.
 - A fragment the client never sent is never restored: values first observed
   in upstream output stay governed by the output policy.
 - Restoration is literal-only: only an exact known token byte sequence is

@@ -467,9 +467,9 @@ fn engine_fails_closed_when_marker_rule_has_no_key() {
 }
 
 #[test]
-fn evaluate_without_map_degrades_marker_to_replaced() {
+fn evaluate_without_map_renders_pkv_placeholder() {
     // `evaluate` drops the rehydration map, so minting a token there would
-    // produce an unrestorable orphan; the marker must degrade visibly instead.
+    // produce an unrestorable orphan; a constant reversible marker is shown.
     let engine = SanitizationEngine::new(EvaluatorConfig {
         default_profile: "strict".to_string(),
         rehydration_key: Some("unit-rehydration-key".to_string()),
@@ -495,7 +495,7 @@ fn evaluate_without_map_degrades_marker_to_replaced() {
         result.transform.sanitized_payload.as_ref().expect("payload transformed"),
     )
     .expect("payload serializes");
-    assert!(text.contains("[REPLACED]"), "orphan-safe fallback must be visible: {text}");
+    assert!(text.contains("[PKV_TOKEN]"), "reversible placeholder must be visible: {text}");
     assert!(!text.contains("__PKV_"));
     assert!(!text.contains("acme-corp"));
 }
