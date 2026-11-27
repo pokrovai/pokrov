@@ -101,8 +101,8 @@ const FILE_EXTENSIONS: &[&str] = &[
     "exe", "fish", "gif", "go", "gz", "h", "hpp", "htm", "html", "ico", "ini", "java", "jpeg",
     "jpg", "js", "json", "jsonl", "jsx", "kt", "kts", "less", "lock", "log", "m", "md", "mm",
     "mod", "o", "pdf", "php", "plist", "png", "ps1", "py", "rb", "rs", "scss", "service", "sh",
-    "so", "sql", "svg", "swift", "tar", "timer", "toml", "ts", "tsv", "tsx", "txt", "wasm",
-    "webp", "xml", "xz", "yaml", "yml", "zip", "zsh",
+    "so", "sql", "svg", "swift", "tar", "timer", "toml", "ts", "tsv", "tsx", "txt", "wasm", "webp",
+    "xml", "xz", "yaml", "yml", "zip", "zsh",
 ];
 
 fn is_file_like_domain(candidate: &str) -> bool {
@@ -165,6 +165,9 @@ pub fn detect_payload(
         for rule in builtin_rules {
             if hit_limit_reached {
                 break;
+            }
+            if profile.disabled_builtin_rules.iter().any(|id| id == rule.rule_id) {
+                continue;
             }
             emit_rule_matches(
                 json_pointer,

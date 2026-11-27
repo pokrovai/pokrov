@@ -275,6 +275,7 @@ fn trace_engine() -> SanitizationEngine {
             deterministic: None,
         }],
         custom_rules_enabled: true,
+        disabled_builtin_rules: Vec::new(),
         ner_enabled: false,
     };
     SanitizationEngine::new(EvaluatorConfig {

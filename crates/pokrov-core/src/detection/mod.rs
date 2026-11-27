@@ -29,6 +29,7 @@ mod tests {
             mask_visible_suffix: 4,
             max_hits_per_request: 4096,
             custom_rules_enabled: true,
+            disabled_builtin_rules: Vec::new(),
             custom_rules: vec![CustomRule {
                 rule_id: "custom.project_andromeda".to_string(),
                 category: DetectionCategory::CorporateMarkers,
@@ -77,6 +78,38 @@ mod tests {
         assert!(
             domain_hits.iter().any(|hit| hit.rule_id == "builtin.pii.domain"),
             "real domain names must still be detected"
+        );
+    }
+
+    #[test]
+    fn disabled_builtin_rules_do_not_block_custom_domain_replacement() {
+        let mut profile = strict_profile();
+        profile.disabled_builtin_rules =
+            vec!["builtin.pii.domain".to_string(), "builtin.pii.url".to_string()];
+        profile.custom_rules.push(CustomRule {
+            rule_id: "custom.sbt_domain".to_string(),
+            category: DetectionCategory::Pii,
+            pattern: r"(?i)\b(?:[a-z0-9-]+\.)+sbt\b".to_string(),
+            action: PolicyAction::Replace,
+            priority: 995,
+            replacement_template: Some("[PKV_TOKEN]".to_string()),
+            enabled: true,
+            deterministic: None,
+        });
+        let custom = compile_custom_rules(&profile).expect("rules should compile");
+        let payload = json!({
+            "content": "https://portal.works.prod.sbt/ssd/tools/sc/syndevt"
+        });
+
+        let hits = detect_payload(&payload, &profile, &custom, &[]);
+
+        assert!(
+            hits.iter().all(|hit| !hit.rule_id.starts_with("builtin.pii.")),
+            "disabled PII built-ins must not emit hits: {hits:?}"
+        );
+        assert!(
+            hits.iter().any(|hit| hit.rule_id == "custom.sbt_domain"),
+            "the targeted domain replacement must still run"
         );
     }
 

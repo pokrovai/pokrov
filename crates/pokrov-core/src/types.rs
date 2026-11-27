@@ -187,6 +187,10 @@ pub struct PolicyProfile {
     pub max_hits_per_request: u32,
     pub custom_rules: Vec<CustomRule>,
     pub custom_rules_enabled: bool,
+    /// Built-in detector IDs suppressed for this profile. The built-ins stay
+    /// compiled but emit no hits; custom rules are unaffected.
+    #[serde(default)]
+    pub disabled_builtin_rules: Vec<String>,
     #[serde(default)]
     pub ner_enabled: bool,
 }

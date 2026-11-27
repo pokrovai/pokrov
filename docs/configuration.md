@@ -358,6 +358,9 @@ sanitization:
       mask_visible_suffix: 4
       max_hits_per_request: 4096
       ner_enabled: false
+      disabled_builtin_rules:
+        - builtin.pii.domain
+        - builtin.pii.url
       custom_rules: []
       deterministic_recognizers: []
       allow_empty_matches: false
@@ -384,6 +387,7 @@ sanitization:
 | `ner_enabled` | `bool` | profile-dependent | Enable NER-based entity detection for this profile. Requires `ner.enabled: true` at top level. |
 | `allow_empty_matches` | `bool` | `false` | Allow custom rules that can match empty strings. |
 | `custom_rules` | `array` | `[]` | User-defined regex rules. |
+| `disabled_builtin_rules` | `array` | `[]` | Built-in detector IDs suppressed for this profile, e.g. `builtin.pii.url` or `builtin.pii.domain`. Custom rules are unaffected. |
 | `deterministic_recognizers` | `array` | `[]` | Deterministic recognizers with validators and context. |
 
 ### Built-in profile defaults
@@ -393,6 +397,12 @@ sanitization:
 | `minimal` | `mask` | `allow` | `allow` | `false` |
 | `strict` | `block` | `redact` | `mask` | `true` |
 | `custom` | `redact` | `mask` | `mask` | `false` |
+
+`disabled_builtin_rules` suppresses individual built-in detectors without
+changing category actions. For example, disabling `builtin.pii.domain` and
+`builtin.pii.url` stops blanket URL masking while leaving phone, email, and
+secret detectors active; a custom rule can then tokenize only the internal
+domains that must be hidden.
 
 ### custom_rules
 

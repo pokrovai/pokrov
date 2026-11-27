@@ -33,6 +33,7 @@ fn engine() -> SanitizationEngine {
         mask_visible_suffix: 4,
         max_hits_per_request: 4096,
         custom_rules_enabled: true,
+        disabled_builtin_rules: Vec::new(),
         custom_rules: vec![CustomRule {
             rule_id: "custom.project_andromeda".to_string(),
             category: DetectionCategory::CorporateMarkers,
@@ -58,6 +59,7 @@ fn engine() -> SanitizationEngine {
         mask_visible_suffix: 4,
         max_hits_per_request: 4096,
         custom_rules_enabled: false,
+        disabled_builtin_rules: Vec::new(),
         custom_rules: Vec::new(),
         ner_enabled: false,
     };
@@ -74,6 +76,7 @@ fn engine() -> SanitizationEngine {
         mask_visible_suffix: 3,
         max_hits_per_request: 4096,
         custom_rules_enabled: true,
+        disabled_builtin_rules: Vec::new(),
         custom_rules: Vec::new(),
         ner_enabled: false,
     };
@@ -167,6 +170,7 @@ fn conflicting_partial_transforms_stay_deterministic_across_rule_order() {
             mask_visible_suffix: 4,
             max_hits_per_request: 4096,
             custom_rules_enabled: true,
+            disabled_builtin_rules: Vec::new(),
             custom_rules,
             ner_enabled: false,
         })
@@ -281,6 +285,7 @@ fn foundation_trace_plan_changes_when_mask_suffix_changes() {
             mask_visible_suffix,
             max_hits_per_request: 4096,
             custom_rules_enabled: true,
+            disabled_builtin_rules: Vec::new(),
             custom_rules: vec![CustomRule {
                 rule_id: "custom.mask_secret".to_string(),
                 category: DetectionCategory::Custom,
@@ -385,6 +390,7 @@ fn deterministic_candidates_total_counts_only_deterministic_hits() {
         mask_visible_suffix: 4,
         max_hits_per_request: 4096,
         custom_rules_enabled: true,
+        disabled_builtin_rules: Vec::new(),
         custom_rules: vec![CustomRule {
             rule_id: "deterministic.payment_card.pattern.pan".to_string(),
             category: DetectionCategory::Secrets,
@@ -450,9 +456,62 @@ fn allow_all_profile(custom_rules: Vec<CustomRule>) -> PolicyProfile {
         mask_visible_suffix: 4,
         max_hits_per_request: 4096,
         custom_rules_enabled: true,
+        disabled_builtin_rules: Vec::new(),
         custom_rules,
         ner_enabled: false,
     }
+}
+
+#[test]
+fn internal_sbt_domain_round_trips_without_masking_the_url() {
+    let domain_rule = CustomRule {
+        rule_id: "custom.sbt_domain".to_string(),
+        category: DetectionCategory::Pii,
+        pattern: r"(?i)\b(?:[a-z0-9-]+\.)+sbt\b".to_string(),
+        action: PolicyAction::Replace,
+        priority: 995,
+        replacement_template: Some(crate::rehydrate::REVERSIBLE_TEMPLATE.to_string()),
+        enabled: true,
+        deterministic: None,
+    };
+    let mut profile = allow_all_profile(vec![domain_rule]);
+    profile.disabled_builtin_rules =
+        vec!["builtin.pii.domain".to_string(), "builtin.pii.url".to_string()];
+    let engine = SanitizationEngine::new(EvaluatorConfig {
+        default_profile: "strict".to_string(),
+        rehydration_key: Some("unit-rehydration-key".to_string()),
+        profiles: BTreeMap::from([("strict".to_string(), profile)]),
+    })
+    .expect("engine should build with key material");
+
+    let original_url = "https://portal.works.prod.sbt/ssd/tools/sc/syndevt";
+    let outcome = engine
+        .evaluate_with_rehydration(EvaluateRequest {
+            request_id: "r-sbt".to_string(),
+            profile_id: "strict".to_string(),
+            mode: EvaluationMode::Enforce,
+            payload: json!({"content": original_url}),
+            path_class: PathClass::Direct,
+            effective_language: "en".to_string(),
+            entity_scope_filters: Vec::new(),
+            recognizer_family_filters: Vec::new(),
+            allowlist_additions: Vec::new(),
+        })
+        .expect("evaluation passes");
+
+    let sanitized = outcome.result.transform.sanitized_payload.expect("transformed");
+    let sanitized_url = sanitized["content"].as_str().expect("string leaf");
+    assert!(sanitized_url.starts_with("https://"), "sanitized URL: {sanitized_url:?}");
+    assert!(sanitized_url.ends_with("/ssd/tools/sc/syndevt"));
+    assert!(!sanitized_url.contains("portal.works.prod.sbt"));
+    assert!(sanitized_url.contains("__PKV_"));
+
+    let upstream_echo = json!({"choices": [{"content": sanitized_url}]});
+    let (restored, report) = crate::rehydrate::rehydrate_value(upstream_echo, &outcome.rehydration);
+
+    assert_eq!(restored["choices"][0]["content"], original_url);
+    assert_eq!(report.restored, 1);
+    assert_eq!(report.unrestored, 0);
 }
 
 #[test]
