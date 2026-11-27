@@ -361,6 +361,7 @@ sanitization:
       disabled_builtin_rules:
         - builtin.pii.domain
         - builtin.pii.url
+        - builtin.pii.ipv4
       custom_rules: []
       deterministic_recognizers: []
       allow_empty_matches: false
@@ -399,10 +400,17 @@ sanitization:
 | `custom` | `redact` | `mask` | `mask` | `false` |
 
 `disabled_builtin_rules` suppresses individual built-in detectors without
-changing category actions. For example, disabling `builtin.pii.domain` and
-`builtin.pii.url` stops blanket URL masking while leaving phone, email, and
-secret detectors active; a custom rule can then tokenize only the internal
-domains that must be hidden.
+changing category actions. For example, disabling `builtin.pii.domain`,
+`builtin.pii.url`, and `builtin.pii.ipv4` stops blanket URL/domain/IP masking
+while leaving phone, email, and secret detectors active; a custom rule can then
+tokenize only the internal domains that must be hidden.
+
+Tokenizing a hostname inside a URL preserves the scheme, port, and path, but
+the upstream model sees an opaque, unresolvable host. It can copy or emit that
+URL, and the client response restores the real host, but it cannot resolve the
+host or reason about its real service identity. Hiding the host and preserving
+its semantics are mutually exclusive; scope the rule to the domains that must
+be hidden.
 
 ### custom_rules
 

@@ -463,11 +463,11 @@ fn allow_all_profile(custom_rules: Vec<CustomRule>) -> PolicyProfile {
 }
 
 #[test]
-fn internal_sbt_domain_round_trips_without_masking_the_url() {
+fn internal_domain_round_trips_without_masking_the_url() {
     let domain_rule = CustomRule {
-        rule_id: "custom.sbt_domain".to_string(),
+        rule_id: "custom.internal_domain".to_string(),
         category: DetectionCategory::Pii,
-        pattern: r"(?i)\b(?:[a-z0-9-]+\.)+sbt\b".to_string(),
+        pattern: r"(?i)\b(?:[a-z0-9-]+\.)+internal\b".to_string(),
         action: PolicyAction::Replace,
         priority: 995,
         replacement_template: Some(crate::rehydrate::REVERSIBLE_TEMPLATE.to_string()),
@@ -475,8 +475,11 @@ fn internal_sbt_domain_round_trips_without_masking_the_url() {
         deterministic: None,
     };
     let mut profile = allow_all_profile(vec![domain_rule]);
-    profile.disabled_builtin_rules =
-        vec!["builtin.pii.domain".to_string(), "builtin.pii.url".to_string()];
+    profile.disabled_builtin_rules = vec![
+        "builtin.pii.domain".to_string(),
+        "builtin.pii.url".to_string(),
+        "builtin.pii.ipv4".to_string(),
+    ];
     let engine = SanitizationEngine::new(EvaluatorConfig {
         default_profile: "strict".to_string(),
         rehydration_key: Some("unit-rehydration-key".to_string()),
@@ -484,10 +487,10 @@ fn internal_sbt_domain_round_trips_without_masking_the_url() {
     })
     .expect("engine should build with key material");
 
-    let original_url = "https://portal.works.prod.sbt/ssd/tools/sc/syndevt";
+    let original_url = "https://portal.example.internal/ssd/tools/sc/syndevt";
     let outcome = engine
         .evaluate_with_rehydration(EvaluateRequest {
-            request_id: "r-sbt".to_string(),
+            request_id: "r-domain".to_string(),
             profile_id: "strict".to_string(),
             mode: EvaluationMode::Enforce,
             payload: json!({"content": original_url}),
@@ -503,7 +506,7 @@ fn internal_sbt_domain_round_trips_without_masking_the_url() {
     let sanitized_url = sanitized["content"].as_str().expect("string leaf");
     assert!(sanitized_url.starts_with("https://"), "sanitized URL: {sanitized_url:?}");
     assert!(sanitized_url.ends_with("/ssd/tools/sc/syndevt"));
-    assert!(!sanitized_url.contains("portal.works.prod.sbt"));
+    assert!(!sanitized_url.contains("portal.example.internal"));
     assert!(sanitized_url.contains("__PKV_"));
 
     let upstream_echo = json!({"choices": [{"content": sanitized_url}]});

@@ -84,12 +84,15 @@ mod tests {
     #[test]
     fn disabled_builtin_rules_do_not_block_custom_domain_replacement() {
         let mut profile = strict_profile();
-        profile.disabled_builtin_rules =
-            vec!["builtin.pii.domain".to_string(), "builtin.pii.url".to_string()];
+        profile.disabled_builtin_rules = vec![
+            "builtin.pii.domain".to_string(),
+            "builtin.pii.url".to_string(),
+            "builtin.pii.ipv4".to_string(),
+        ];
         profile.custom_rules.push(CustomRule {
-            rule_id: "custom.sbt_domain".to_string(),
+            rule_id: "custom.internal_domain".to_string(),
             category: DetectionCategory::Pii,
-            pattern: r"(?i)\b(?:[a-z0-9-]+\.)+sbt\b".to_string(),
+            pattern: r"(?i)\b(?:[a-z0-9-]+\.)+internal\b".to_string(),
             action: PolicyAction::Replace,
             priority: 995,
             replacement_template: Some("[PKV_TOKEN]".to_string()),
@@ -98,7 +101,7 @@ mod tests {
         });
         let custom = compile_custom_rules(&profile).expect("rules should compile");
         let payload = json!({
-            "content": "https://portal.works.prod.sbt/ssd/tools/sc/syndevt"
+            "content": "https://portal.example.internal/ssd/tools/sc/syndevt 203.0.113.10"
         });
 
         let hits = detect_payload(&payload, &profile, &custom, &[]);
@@ -108,7 +111,7 @@ mod tests {
             "disabled PII built-ins must not emit hits: {hits:?}"
         );
         assert!(
-            hits.iter().any(|hit| hit.rule_id == "custom.sbt_domain"),
+            hits.iter().any(|hit| hit.rule_id == "custom.internal_domain"),
             "the targeted domain replacement must still run"
         );
     }
