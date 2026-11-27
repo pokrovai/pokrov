@@ -6,6 +6,7 @@ Complete reference for all YAML configuration fields in `pokrov.example.yaml`.
 
 - [server](#server)
 - [logging](#logging)
+- [observability](#observability)
 - [shutdown](#shutdown)
 - [security](#security)
 - [auth](#auth)
@@ -26,6 +27,32 @@ Complete reference for all YAML configuration fields in `pokrov.example.yaml`.
 - [Policy Actions](#policy-actions)
 - [Evaluation Modes](#evaluation-modes)
 - [Detection Categories](#detection-categories)
+
+---
+
+## Enabled flag defaults
+
+Quick reference for boolean switches. A flag without a default is required at
+parse time; omitting it is a configuration error.
+
+| Field | Default | Notes |
+|-------|---------|-------|
+| `llm.providers[].enabled` | **required** | Must be `true` or `false`. |
+| `llm.routes[].enabled` | `true` | Set `false` to disable a route. |
+| `sanitization.enabled` | `true` | Set `false` to disable the sanitization engine. |
+| `sanitization.profiles.<name>.ner_enabled` | `false` | Built-in `strict` profile defaults to `true`. |
+| `sanitization.profiles.<name>.custom_rules[].enabled` | `true` | Set `false` to disable a rule. |
+| `sanitization.profiles.<name>.deterministic_recognizers[].enabled` | `true` | Set `false` to disable a recognizer. |
+| `ner.enabled` | `true` if `ner:` exists | Omitting the whole `ner:` section disables NER. |
+| `mcp.servers[].enabled` | `true` | Set `false` to disable a server. |
+| `mcp.servers[].tools.<tool>.enabled` | `true` | Set `false` to block a tool. |
+| `mcp.defaults.output_sanitization` | `true` | Set `false` to disable MCP output sanitization. |
+| `mcp.defaults.sanitize_arguments` | `false` | Set `true` to sanitize MCP arguments. |
+| `prompt_injection.enabled` | `false` | Set `true` to enable the stage. |
+| `prompt_injection.sources.mcp_tool_output` | `true` | Other sources default to `false`. |
+| `rate_limit.enabled` | `false` | Set `true` to enable rate limiting. |
+| `server.tls.enabled` | `false` | Set `true` with certificate/key files. |
+| `observability.llm_payload_trace.enabled` | `false` | Debug-only; requires the `llm_payload_trace` build feature. |
 
 ---
 
@@ -76,6 +103,22 @@ implementation diagnostics can carry provider-controlled frame and GOAWAY data,
 so `h2` debug/trace events stay suppressed even when a target-specific
 `RUST_LOG` directive enables a submodule. Use Pokrov's own `llm_proxy` events
 for request-level upstream diagnostics instead.
+
+---
+
+## observability
+
+```yaml
+observability:
+  llm_payload_trace:
+    enabled: false
+    output_path: /tmp/pokrov-llm-payload-trace.ndjson
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `llm_payload_trace.enabled` | `bool` | `false` | Write outbound LLM payloads to a local debug trace. Requires the `llm_payload_trace` build feature; release builds refuse startup when enabled. |
+| `llm_payload_trace.output_path` | `string` | `/tmp/pokrov-llm-payload-trace.ndjson` | Trace file path. Treat the trace as sensitive: it contains payload data with Pokrov-owned secrets replaced by `[REDACTED]`. |
 
 ---
 
