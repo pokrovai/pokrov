@@ -93,6 +93,25 @@ mod runtime_builtins;
 use runtime_builtins::BUILTIN_RULES;
 const REGEX_SIZE_LIMIT_BYTES: usize = 1024 * 1024;
 
+// The generic domain detector otherwise treats file names such as
+// `architecture.md` or `preflight.go` as domains when a path/listing context
+// contains a positive term like `repo`. Keep file-like leaves untouched.
+const FILE_EXTENSIONS: &[&str] = &[
+    "bash", "c", "cc", "cfg", "class", "conf", "cpp", "cs", "css", "csv", "dll", "dylib", "env",
+    "exe", "fish", "gif", "go", "gz", "h", "hpp", "htm", "html", "ico", "ini", "java", "jpeg",
+    "jpg", "js", "json", "jsonl", "jsx", "kt", "kts", "less", "lock", "log", "m", "md", "mm",
+    "mod", "o", "pdf", "php", "plist", "png", "ps1", "py", "rb", "rs", "scss", "service", "sh",
+    "so", "sql", "svg", "swift", "tar", "timer", "toml", "ts", "tsv", "tsx", "txt", "wasm",
+    "webp", "xml", "xz", "yaml", "yml", "zip", "zsh",
+];
+
+fn is_file_like_domain(candidate: &str) -> bool {
+    let Some((_, extension)) = candidate.rsplit_once('.') else {
+        return false;
+    };
+    FILE_EXTENSIONS.iter().any(|known| extension.eq_ignore_ascii_case(known))
+}
+
 pub fn compile_custom_rules(
     profile: &PolicyProfile,
 ) -> Result<Vec<CompiledCustomRule>, EvaluateError> {
@@ -195,6 +214,9 @@ fn emit_rule_matches(
     }
     for matched in rule.matcher.find_iter(text) {
         if is_allowlisted_exact(allowlist, matched.as_str()) {
+            continue;
+        }
+        if rule.rule_id == "builtin.pii.domain" && is_file_like_domain(matched.as_str()) {
             continue;
         }
         let candidate = needs_normalized_candidate(rule)

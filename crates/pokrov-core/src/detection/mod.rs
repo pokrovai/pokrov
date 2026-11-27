@@ -59,6 +59,28 @@ mod tests {
     }
 
     #[test]
+    fn domain_detector_ignores_file_names_but_keeps_domains() {
+        let profile = strict_profile();
+        let custom = compile_custom_rules(&profile).expect("rules should compile");
+
+        let files = json!({
+            "content": "repo architecture.md preflight.go project.go src/main.go README.md logs/app.log"
+        });
+        let file_hits = detect_payload(&files, &profile, &custom, &[]);
+        assert!(
+            !file_hits.iter().any(|hit| hit.rule_id == "builtin.pii.domain"),
+            "file names must not be classified as domains: {file_hits:?}"
+        );
+
+        let domain = json!({"content": "host api.example.com"});
+        let domain_hits = detect_payload(&domain, &profile, &custom, &[]);
+        assert!(
+            domain_hits.iter().any(|hit| hit.rule_id == "builtin.pii.domain"),
+            "real domain names must still be detected"
+        );
+    }
+
+    #[test]
     fn detects_high_confidence_bearer_style_secret_tokens() {
         let profile = strict_profile();
         let custom = compile_custom_rules(&profile).expect("rules should compile");
