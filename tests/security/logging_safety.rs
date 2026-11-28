@@ -5,8 +5,14 @@ use std::{
 
 use tracing_subscriber::fmt::MakeWriter;
 
+use crate::llm_proxy_test_support::ensure_global_log_capture_installed;
+
 #[test]
 fn structured_logging_remains_metadata_only() {
+    // A process-wide test subscriber must exist before per-test scoped
+    // subscribers are installed; concurrent global-subscriber initialization
+    // can otherwise drop the first callsite interest and lose these events.
+    ensure_global_log_capture_installed();
     let captured = Arc::new(Mutex::new(Vec::new()));
     let writer = SharedWriter { buf: captured.clone() };
     let secret = "plain-api-key-should-never-appear";
@@ -64,6 +70,9 @@ fn structured_logging_remains_metadata_only() {
 
 #[test]
 fn http2_diagnostics_are_suppressed_when_a_submodule_filter_is_enabled() {
+    // Install the process-wide test subscriber first so this scoped subscriber
+    // cannot race a concurrent global initialization and lose callsite interest.
+    ensure_global_log_capture_installed();
     let captured = Arc::new(Mutex::new(Vec::new()));
     let writer = SharedWriter { buf: captured.clone() };
 
