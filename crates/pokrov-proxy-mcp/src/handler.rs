@@ -725,10 +725,10 @@ mod tests {
     }
 
     #[test]
-    fn output_native_marker_degrades_to_replaced_instead_of_orphan_token() {
+    fn output_native_marker_renders_stable_placeholder_instead_of_orphan_token() {
         // A sensitive value first observed in tool output has no map entry on
-        // the response path, so the destructive fallback must win over an
-        // unrestorable [PKV_TOKEN].
+        // the response path, so the stable [PKV_TOKEN] marker must win over a
+        // minted __PKV_ token that could never be restored.
         let mut config = McpConfig {
             defaults: McpDefaultsConfig {
                 profile_id: "strict".to_string(),
@@ -801,7 +801,7 @@ mod tests {
 
         let serialized =
             serde_json::to_string(&result.safe_output).expect("payload should serialize");
-        assert!(serialized.contains("[REPLACED]"));
+        assert!(serialized.contains("[PKV_TOKEN]"));
         assert!(!serialized.contains("__PKV_"));
         assert!(!serialized.contains("acme-corp"));
     }
