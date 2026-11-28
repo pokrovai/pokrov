@@ -184,7 +184,17 @@ mod ner_approval_tests {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/bert-base-NER")
     }
 
-    fn engine_with_ner(timeout_ms: u64) -> SanitizationEngine {
+    fn model_files_available() -> bool {
+        let model_dir = model_dir();
+        model_dir.join("model.onnx").is_file() && model_dir.join("tokenizer.json").is_file()
+    }
+
+    fn engine_with_ner(timeout_ms: u64) -> Option<SanitizationEngine> {
+        // CI checkouts do not ship the large ONNX model files. Skip only when
+        // the model pair is absent so local runs still exercise real NER.
+        if !model_files_available() {
+            return None;
+        }
         let model_dir = model_dir();
         let ner_engine = NerEngine::new(NerConfig {
             models: vec![NerModelBinding {
@@ -232,19 +242,24 @@ mod ner_approval_tests {
             ner_enabled: true,
         };
 
-        SanitizationEngine::new(EvaluatorConfig {
-            default_profile: "strict".to_string(),
-            rehydration_key: None,
-            profiles: BTreeMap::from([("strict".to_string(), profile)]),
-        })
-        .expect("engine should build")
-        .with_ner(adapter)
-        .with_ner_llm_skip_filter(false)
+        Some(
+            SanitizationEngine::new(EvaluatorConfig {
+                default_profile: "strict".to_string(),
+                rehydration_key: None,
+                profiles: BTreeMap::from([("strict".to_string(), profile)]),
+            })
+            .expect("engine should build")
+            .with_ner(adapter)
+            .with_ner_llm_skip_filter(false),
+        )
     }
 
     #[test]
     fn startup_approval_rejects_ner_hits_inside_content() {
-        let engine = engine_with_ner(5_000);
+        let Some(engine) = engine_with_ner(5_000) else {
+            eprintln!("skipping startup_approval_rejects_ner_hits_inside_content: NER model files are absent");
+            return;
+        };
         assert_eq!(
             engine
                 .approve_startup_instruction("strict", "system", "Alice Johnson")
@@ -255,7 +270,10 @@ mod ner_approval_tests {
 
     #[test]
     fn startup_approval_rejects_degraded_evaluation() {
-        let engine = engine_with_ner(0);
+        let Some(engine) = engine_with_ner(0) else {
+            eprintln!("skipping startup_approval_rejects_degraded_evaluation: NER model files are absent");
+            return;
+        };
         assert_eq!(
             engine
                 .approve_startup_instruction("strict", "developer", "clean operator material")
