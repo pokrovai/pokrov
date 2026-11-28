@@ -126,8 +126,9 @@ jobs:
           path: dist/*.zip*
           if-no-files-found: error
 
-  # Pushes ghcr.io/<owner>/pokrov:<semver> and :latest; multi-arch build runs
-  # the NER model download under QEMU for arm64, so this job is the slow one.
+  # Pushes ghcr.io/<owner>/pokrov:<semver> and :latest on linux/amd64 only.
+  # The image still performs the NER model download and Rust build inside
+  # Docker, so it remains the slow job; arm64 is intentionally not published.
   docker:
     needs: verify
     runs-on: ubuntu-24.04
@@ -138,7 +139,6 @@ jobs:
       - uses: actions/checkout@v5
         with:
           ref: ${{ inputs.tag || github.sha }}
-      - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
@@ -156,7 +156,7 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
+          platforms: linux/amd64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
