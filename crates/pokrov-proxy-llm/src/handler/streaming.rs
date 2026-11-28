@@ -2,14 +2,12 @@ use std::{ops::Range, sync::Arc, time::Instant};
 
 use futures_util::StreamExt;
 use pokrov_config::UpstreamAuthMode;
-use pokrov_core::{
-    rehydrate::{RehydrateReport, RehydrationMap},
-    types::PolicyAction,
-};
+use pokrov_core::{rehydrate::RehydrationMap, types::PolicyAction};
 use serde_json::Value;
 
 use crate::{
     errors::LLMProxyError,
+    guards::GuardPlacement,
     redaction::{redact_sse_body, redact_sse_stream, SecretScrubber},
     stream::{
         convert_chat_sse_to_responses_sse, rehydrate_chat_sse_stream, rehydrate_sse_stream,
@@ -46,8 +44,16 @@ struct BufferedPolicyOutcome {
 /// through.
 mod passthrough;
 
+/// Buffered body reading and response-trace finalization.
+mod buffered;
+
+use self::buffered::read_stream_body_with_limit;
+
 #[cfg(all(test, feature = "llm_payload_trace"))]
 mod trace_tests;
+
+#[cfg(all(test, feature = "llm_payload_trace"))]
+mod prompt_guard_trace_tests;
 
 impl LLMProxyHandler {
     #[allow(clippy::too_many_arguments)]
@@ -60,6 +66,7 @@ impl LLMProxyHandler {
         model: String,
         route: RouteResolution,
         sanitized_payload: Value,
+        guard_placement: Option<GuardPlacement>,
         mut final_action: PolicyAction,
         mut total_hits: u32,
         _sanitized_input: bool,
@@ -72,7 +79,13 @@ impl LLMProxyHandler {
         let tokenized_spans_total = rehydration_map.spans_total();
         let upstream = self
             .upstream
-            .execute_stream(&request_id, &route, &sanitized_payload, upstream_credential.as_deref())
+            .execute_stream(
+                &request_id,
+                &route,
+                &sanitized_payload,
+                guard_placement,
+                upstream_credential.as_deref(),
+            )
             .await;
 
         let UpstreamStreamResponse { status, body: upstream_body } = match upstream {
@@ -89,6 +102,7 @@ impl LLMProxyHandler {
                         stream: true,
                         final_action,
                         total_hits,
+                        block_reason: None,
                         upstream_status: error.upstream_status(),
                         auth_mode: mode_as_str(auth_mode),
                         credential_origin,
@@ -128,6 +142,7 @@ impl LLMProxyHandler {
                             stream: true,
                             final_action,
                             total_hits,
+                            block_reason: None,
                             upstream_status: Some(status.as_u16()),
                             auth_mode: mode_as_str(auth_mode),
                             credential_origin,
@@ -203,6 +218,7 @@ impl LLMProxyHandler {
                                 stream: true,
                                 final_action,
                                 total_hits,
+                                block_reason: None,
                                 upstream_status: Some(status.as_u16()),
                                 auth_mode: mode_as_str(auth_mode),
                                 credential_origin,
@@ -231,6 +247,7 @@ impl LLMProxyHandler {
                                 stream: true,
                                 final_action,
                                 total_hits,
+                                block_reason: None,
                                 upstream_status: Some(status.as_u16()),
                                 auth_mode: mode_as_str(auth_mode),
                                 credential_origin,
@@ -255,8 +272,11 @@ impl LLMProxyHandler {
 
             // Trace-only scrubber is built here, not on the live path, so a
             // stream that never emits a response trace does not pay for it.
-            let log_scrubber =
-                SecretScrubber::from_route(&route, upstream_credential.as_deref());
+            // Guarded routes suppress the buffered response trace entirely.
+            let log_scrubber = route
+                .guard_plan
+                .is_none()
+                .then(|| SecretScrubber::from_route(&route, upstream_credential.as_deref()));
 
             // Restoration runs strictly after output policy evaluation, endpoint
             // conversion, and payload tracing so restored originals are never
@@ -269,7 +289,7 @@ impl LLMProxyHandler {
                     &route,
                     endpoint,
                     stream_body,
-                    &log_scrubber,
+                    log_scrubber.as_ref(),
                     move |body| {
                         rehydrate_chat_sse_stream(
                             ChatPolicyBody {
@@ -288,7 +308,7 @@ impl LLMProxyHandler {
                     &route,
                     endpoint,
                     stream_body,
-                    &log_scrubber,
+                    log_scrubber.as_ref(),
                     |body| rehydrate_sse_stream(&body, &rehydration_map),
                 )
             };
@@ -310,6 +330,7 @@ impl LLMProxyHandler {
                 final_action,
                 rule_hits_total: total_hits,
                 blocked: false,
+                block_reason: None,
                 upstream_status: Some(status.as_u16()),
                 duration_ms: started.elapsed().as_millis() as u64,
                 estimated_token_units,
@@ -389,42 +410,6 @@ impl LLMProxyHandler {
             self.rehydrating_byte_stream(source_stream, rehydration_map, audit);
         Ok(LLMProxyResponse { request_id, status, body: LLMProxyBody::SseStream(restored_stream) })
     }
-
-    /// Emits the configured response payload trace for a post-policy buffered
-    /// SSE body, then runs the endpoint's restoration pass. Trace emission
-    /// stays ahead of restoration so restored originals never reach a
-    /// diagnostic sink.
-    fn finalize_buffered_sse<F>(
-        &self,
-        request_id: &str,
-        route: &RouteResolution,
-        endpoint: &str,
-        body: String,
-        scrubber: &SecretScrubber,
-        restore: F,
-    ) -> (String, RehydrateReport)
-    where
-        F: FnOnce(String) -> (String, RehydrateReport),
-    {
-        #[cfg(feature = "llm_payload_trace")]
-        {
-            // Trace a decoded-event copy so JSON-escaped credentials are
-            // caught by the same SSE redactor; the client body is untouched.
-            let trace_body = redact_sse_body(&body, scrubber).into_owned();
-            self.upstream.emit_response_trace(
-                request_id,
-                route,
-                endpoint,
-                &Value::String(trace_body),
-                scrubber,
-            );
-        }
-
-        #[cfg(not(feature = "llm_payload_trace"))]
-        let _ = (request_id, route, endpoint, scrubber);
-
-        restore(body)
-    }
 }
 
 /// Wraps the rehydrated chat-SSE stream with conversion to `/v1/responses`
@@ -490,50 +475,3 @@ fn converting_responses_stream(stream: SseBodyStream, request_id: String) -> Sse
     .boxed()
 }
 
-async fn read_stream_body_with_limit(
-    request_id: &str,
-    provider_id: &str,
-    upstream_body: reqwest::Response,
-    max_buffer_bytes: usize,
-    redact_details: bool,
-) -> Result<String, LLMProxyError> {
-    let mut bytes = Vec::new();
-    let mut stream = upstream_body.bytes_stream();
-
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| {
-            let message = if redact_details {
-                "failed to read upstream stream body".to_string()
-            } else {
-                format!("failed to read stream body chunk: {error}")
-            };
-            LLMProxyError::upstream_error(
-                request_id,
-                Some(provider_id.to_string()),
-                message,
-            )
-        })?;
-        let next_len = bytes.len().saturating_add(chunk.len());
-
-        if next_len > max_buffer_bytes {
-            return Err(LLMProxyError::upstream_error(
-                request_id,
-                Some(provider_id.to_string()),
-                format!(
-                    "sanitized stream buffer exceeded configured limit of {max_buffer_bytes} bytes"
-                ),
-            ));
-        }
-
-        bytes.extend_from_slice(&chunk);
-    }
-
-    String::from_utf8(bytes).map_err(|error| {
-        let message = if redact_details {
-            "failed to decode upstream stream body".to_string()
-        } else {
-            format!("failed to decode stream body as utf-8: {error}")
-        };
-        LLMProxyError::upstream_error(request_id, Some(provider_id.to_string()), message)
-    })
-}

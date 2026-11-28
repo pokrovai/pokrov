@@ -813,6 +813,8 @@ llm:
 | `auth.headers` | `map<string,string>` | `{}` | Static extra HTTP headers sent on every upstream LLM request (JSON and SSE). Each value must be an `env:VAR_NAME` or `file:/path` secret reference. Reserved/hop-by-hop names (`authorization`, `proxy-authorization`, `proxy-authenticate`, `host`, `content-length`, `content-type`, `connection`, `transfer-encoding`, `upgrade`, `te`, `trailer`, `proxy-connection`, `keep-alive`) are rejected, as are case-insensitive duplicate names. Duplicate exact keys are rejected while parsing the config. If any configured header reference cannot be resolved, or a resolved name/value is not a valid HTTP header, the provider is marked unavailable; a partial header set is never sent. |
 | `timeout_ms` | `u64` | `30000` | Total upstream request deadline (ms), including the full streaming body. Range: `100..=600000`. |
 | `retry_budget` | `u8` | `0` | Number of retry attempts on upstream failure (5xx/network). `0` = no retries. |
+| `guards` | `array?` | inherit | Ordered guard IDs (up to 16 before deduplication). A present list replaces the inherited value; `[]` disables composition for routes that inherit it. References must be declared definitions or `preserve-pkv`. |
+| `guard_carrier` | `enum?` | inherit (`none`) | `none`, `system`, `developer`, `single-system` or `single-developer`. A route declaration overrides it. Missing carrier at both scopes resolves to `none`. |
 | `enabled` | `bool` | _required_ | Whether the provider is active. Disabled providers are skipped during route resolution. |
 
 ### Route fields
@@ -823,6 +825,8 @@ llm:
 | `provider_id` | `string` | _required_ | Provider to route requests to. Must reference a valid `providers[].id`. |
 | `aliases` | `array` | `[]` | Alternative model IDs that map to this route. Normalized to lowercase for comparison. Max 128 chars per alias. Must be empty for wildcard routes. |
 | `output_sanitization` | `bool?` | `null` | Override default output sanitization for this route. `null` = use `llm.defaults.output_sanitization`. |
+| `guards` | `array?` | inherit | Ordered guard IDs; a present list replaces provider and default lists. `[]` explicitly disables composition on this route. Overridden and inactive lists are still validated. |
+| `guard_carrier` | `enum?` | inherit (`none`) | Overrides the provider carrier. It also selects the synthesized `/v1/responses` instruction baseline role even when the effective guard list is empty. |
 | `enabled` | `bool` | `true` | Whether the route is active. Only one enabled route per canonical model ID or wildcard pattern. |
 
 ### LLM defaults
@@ -831,7 +835,144 @@ llm:
 |-------|------|---------|-------------|
 | `profile_id` | `string` | _required_ | Default sanitization profile for LLM input/output. |
 | `output_sanitization` | `bool` | `true` | Whether to sanitize LLM responses. |
+| `guards` | `array?` | `null` (no guards) | Order of precedence: route list, then provider list, then this list. `[]` is equivalent to omitting the key at defaults; it does not override a narrower provider or route list. |
 | `stream_sanitization_max_buffer_bytes` | `usize` | `1048576` | Max buffer size (bytes) for SSE stream sanitization. Range: `1024..=16777216` (1KB-16MB). |
+
+### Admission, client roles and Responses instructions
+
+This behavior is always on. It is a client-compatibility and fail-closed correction, not a guard toggle and not part of `llm.prompt_guards`.
+
+- Admission order on both LLM endpoints is: JSON decode -> gateway authentication -> rate limit -> route/policy processing. Semantic validation of `messages`, `input` and `instructions` happens after the quota decision.
+- `/v1/chat/completions` accepts the explicit client roles `system`, `developer`, `user`, `assistant` and `tool`. `developer` is untrusted client content and is evaluated exactly like `system`; the proxy never remaps it.
+- `/v1/responses` accepts optional root `instructions`. A nonempty string retains every byte (including whitespace), is sanitized exactly once as client content and is sent as one leading message in the baseline role selected by the resolved route guard carrier (`system` for `none`, `system` and `single-system`; `developer` for `developer` and `single-developer`). The carrier applies even when the route selects no guards; `guards: []` disables composition only. No wire `instructions` field is forwarded. Absent, `null` and `""` add no message and no units.
+- Only a nonempty root instruction string adds client rate-limit units: `max(1, scalar_count / 4)`, with the result saturating-add to the existing `input` estimate. Nested `instructions` fields and non-string instruction values add no units. `input` validation is independent, so an unsupported `input` shape still returns the existing `unsupported_request_subset` marker. A number, boolean, array or object used as `instructions` returns `400 invalid_request` without that marker.
+- A request with a nonempty synthesized instruction or an explicit client `developer` message requires a complete input policy evaluation. If the input evaluator is not configured, or a qualifying deterministic/custom match is discarded at `sanitization.profiles.<id>.max_hits_per_request`, the proxy returns the generic `403 policy_blocked` envelope before guard composition, payload tracing or any upstream attempt. The terminal audit records `final_action=block`, the actual retained hit count (zero without an evaluator), no upstream status and a bounded private `block_reason` of `input_policy_unavailable` or `detection_hit_limit`.
+- A completed scan that retains exactly `max_hits_per_request` matches is not truncation and follows normal policy. Requests without a nonempty instruction or explicit `developer` message keep the previous cap behavior, including when a retained nonblocking hit consumes the budget before a later blocking match is discarded.
+
+#### Instruction-field NER and hit-cap limits
+
+- With `ner.skip_llm_tools_and_system: true` (the default), NER excludes `system` and `developer` instruction content, including the synthesized `/v1/responses` instruction. Deterministic and custom rules still evaluate that content. Set the flag to `false` when NER coverage of client instruction content is required. Before this feature, top-level `instructions` were dropped and explicit `developer` was rejected, so instruction content is a new client-controlled egress path under the default.
+- Truncation at `sanitization.profiles.<id>.max_hits_per_request` fails closed only for requests carrying nonempty Responses `instructions` or an explicit `developer` message. For legacy content the cap remains a detection limit, not an egress-completeness guarantee; this is pre-existing behavior intentionally preserved by FR-002, not a guard feature.
+
+### Prompt guards
+
+Prompt guards are opt-in, route-scoped static instructions. They are advisory text delivered with the sanitized request, not a security control: the model can ignore them, and the upstream provider or model may retain, log or echo everything sent. Keep secrets and customer data out of guard text and IDs, and restrict who can edit the runtime configuration.
+
+A route is guard-free unless a nonempty list resolves for it. The active `config/pokrov.example.yaml` keeps every guard key commented out.
+
+#### Runnable examples
+
+1. A compatible route with its own static definitions:
+
+```yaml
+llm:
+  prompt_guards:
+    definitions:
+      - id: repo-conventions
+        precedence: client-first
+        text: "Follow the repository conventions when they apply."
+  providers:
+    - id: openai
+      base_url: https://api.openai.com/v1
+      auth:
+        api_key: env:OPENAI_API_KEY
+      enabled: true
+  routes:
+    - model: gpt-4o-mini
+      provider_id: openai
+      guard_carrier: system
+      guards: [preserve-pkv, repo-conventions]
+      enabled: true
+  defaults:
+    profile_id: strict
+    output_sanitization: true
+```
+
+The `system` carrier prepends one separate guard message. `preserve-pkv` is the fixed built-in (always `client-first`); `repo-conventions` is custom `client-first`. Guards are off by default and only this route selects them.
+
+2. An inherited list and carrier:
+
+```yaml
+llm:
+  providers:
+    - id: openai
+      base_url: https://api.openai.com/v1
+      auth:
+        api_key: env:OPENAI_API_KEY
+      guard_carrier: single-system
+      enabled: true
+  routes:
+    - model: gpt-4o-mini
+      provider_id: openai
+      enabled: true
+  defaults:
+    profile_id: strict
+    guards: [preserve-pkv]
+```
+
+The route has no list or carrier, so it inherits `[preserve-pkv]` from `llm.defaults.guards` and `single-system` from the provider. A route list would replace the default list; a route carrier would override the provider carrier. Lists are deduplicated at first occurrence and stable-partitioned into `operator-first` then `client-first`. A single-slot carrier merges only into a byte-exact, canonical leading instruction; any uncertain client shape is sent unchanged as `incompatible_client_shape`.
+
+3. Explicitly empty and default-off:
+
+```yaml
+llm:
+  providers:
+    - id: openai
+      base_url: https://api.openai.com/v1
+      auth:
+        api_key: env:OPENAI_API_KEY
+      guard_carrier: developer
+      enabled: true
+  routes:
+    - model: gpt-4o-mini
+      provider_id: openai
+      guards: []
+      enabled: true
+  defaults:
+    profile_id: strict
+    guards: [preserve-pkv]
+```
+
+`guards: []` disables composition on this route even though defaults select `preserve-pkv`; clearing `llm.defaults.guards` alone would not override a provider or route list. The route still inherits `guard_carrier: developer`, so a synthesized `/v1/responses` instruction is sent in the `developer` baseline role. An empty list disables guard bytes, not the carrier baseline or the always-on instruction correction.
+
+#### Configuration keys
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `llm.prompt_guards` | `map?` | absent | Optional container; only `definitions` is accepted. Presence alone activates nothing. |
+| `llm.prompt_guards.definitions` | `array` | `[]` | Up to 64 definitions with exactly string `id`, `precedence` (`operator-first` or `client-first`) and literal `text`. `preserve-pkv` is built in and must not be redefined. |
+| `llm.defaults.guards`, `llm.providers[].guards`, `llm.routes[].guards` | `array?` | inherit; defaults `[]` | Up to 16 IDs before deduplication. Missing inherits; a present list replaces; `[]` explicitly disables composition at that scope. |
+| `llm.providers[].guard_carrier`, `llm.routes[].guard_carrier` | `enum?` | inherit; `none` | `none`, `system`, `developer`, `single-system` or `single-developer`. Route overrides provider. |
+
+Guard IDs are 1-64 ASCII lowercase letters, digits, `_` or `-`, starting with a letter or digit. Definition text is literal, nonblank, at most 4096 UTF-8 bytes, rejects ASCII controls other than LF/CR/tab, and must not contain the case-sensitive `[[PKV-GUARD:` prefix anywhere. Unknown references, built-in shadowing, duplicate definition IDs and `guard_rejection`/`builtin_precedence` keys fail configuration loading. Validation covers overridden lists, inactive providers/routes and unused definitions.
+
+#### Startup admission and readiness
+
+- Before readiness, every custom definition (even unused) and every distinct static literal, assembled block and fixed merge portion that can be emitted is evaluated as LLM instruction content in the applicable wire role under every selectable configured profile. Both instruction roles are checked for an unbound definition; configured detectors and instruction-field NER apply, with enforcement semantics and no token minting.
+- Startup checks the guard text and framing, not the fixed role used to evaluate them. For example, a rule matching only the synthetic role `system` does not reject otherwise clean text; if the same rule matches the guard body, even an `allow` hit rejects it. A missing or failing evaluator, degradation, changed text or inability to prove a complete content scan also rejects it. Transformed guard text is never substituted. Policy rejection reports `operator instruction failed policy validation` at a safe location, before readiness and without contacting a provider.
+- Valid guard configuration adds no external readiness dependency. `/health` and `/ready` stay local.
+- Built-in precedence is fixed: `preserve-pkv` is always `client-first`. Custom definitions choose a group; the compiled plan states the intended order (`operator-first` guards, then client instructions, then `client-first` guards) in trusted framing.
+
+#### Cost, caching and visibility
+
+- Guard text is operator context, not client input. It adds no client rate-limit units; the provider may still bill for the additional prompt tokens, so the total provider cost is outside the client quota.
+- Static operator text is placed ahead of client content, which can help provider prompt caching when the prefix stays stable. No caching behavior is guaranteed.
+- The upstream provider and model see all delivered guard text and client instructions. Do not rely on guards for secrecy, injection resistance or mandatory compliance.
+
+#### Observability and failure diagnosis
+
+- Each actual upstream attempt emits one metadata-only `guard_dispatch` audit event per effective deduplicated guard, and increments `pokrov_prompt_guard_dispatches_total` once per event. Retries reuse the same prepared body and placement, so the zero-based `attempt` index advances while each guard is still counted per attempt.
+- Only three outcome/reason pairs exist: `sent/none`, `omitted/unsupported_carrier` and `omitted/incompatible_client_shape`. `sent` means the guard was present in the attempted body, not that it was accepted or obeyed. Provider rejection never rewrites `sent` as `omitted`.
+- Correlate events by `request_id`; compare counter deltas by outcome/reason. Events carry no guard text, client content, tokens, credentials or provider excerpts, and the counter has no identifying labels.
+- Routes with a nonempty guard plan suppress request, JSON-response and buffered-SSE payload tracing for the whole exchange, including retries and omitted placements. Guard-free routes keep their existing debug tracing.
+- Invalid or unapproved guard material fails startup; a local policy block or pre-dispatch route/credential failure produces no guard event or increment.
+
+#### Canary, restart and rollback
+
+1. Canary one explicitly compatible route with `guards: [preserve-pkv]` and `guard_carrier: system`, without custom text. Confirm startup approval, the captured static wording, per-attempt events/counter deltas and host latency before widening the selection.
+2. Configuration is read at startup. There is no hot reload and no client-, provider- or model-selected guard list; restart through the existing config-load path to apply changes.
+3. To disable a route's guards, set `guards: []` on that route and restart. Clearing `llm.defaults.guards` alone does not override a provider or route list.
+4. To roll back, restore both the previous binary and the previous YAML: older binaries may ignore or reject newer keys. Disabling guards, clearing a list or rolling back does not retract material already sent to a provider, and no guard setting makes the always-on Responses instruction correction optional. See [release-notes-guards.md](../specs/016-prompt-guards/release-notes-guards.md).
 
 ### Provider availability, catalog, and readiness
 

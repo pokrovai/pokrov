@@ -1,4 +1,5 @@
 mod auth;
+mod guards;
 mod llm;
 mod mcp;
 mod prompt_injection;
@@ -14,6 +15,9 @@ pub use ner::{NerConfig, NerExecutionMode, NerFailMode, NerMergeStrategy, NerPro
 pub use auth::{
     AuthConfig, GatewayAuthMode, IdentityConfig, IdentitySource, InternalMtlsAuthConfig,
     MeshAuthConfig, UpstreamAuthMode,
+};
+pub use guards::{
+    GuardCarrier, GuardIdList, GuardPrecedence, PromptGuardConfig, PromptGuardDefinition,
 };
 pub use llm::{
     LlmConfig, LlmDefaultsConfig, LlmProviderAuthConfig, LlmProviderConfig, LlmRouteConfig,

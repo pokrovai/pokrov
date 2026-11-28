@@ -20,3 +20,5 @@ jobs:
       run: cargo build --verbose
     - name: Run tests
       run: cargo test --verbose
+    - name: Run prompt guard trace tests
+      run: cargo test --locked -p pokrov-proxy-llm --features llm_payload_trace --lib prompt_guard_trace_suppresses_guarded_exchanges

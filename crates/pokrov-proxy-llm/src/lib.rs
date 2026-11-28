@@ -1,5 +1,6 @@
 pub mod audit;
 pub mod errors;
+pub mod guards;
 pub mod handler;
 pub mod normalize;
 pub(crate) mod redaction;

@@ -52,7 +52,7 @@ mod tests {
             "content": "contact user@example.com for Project Andromeda, token sk-test-12345678"
         });
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
 
         assert!(hits.iter().any(|hit| hit.category == DetectionCategory::Pii));
         assert!(hits.iter().any(|hit| hit.category == DetectionCategory::Secrets));
@@ -67,14 +67,14 @@ mod tests {
         let files = json!({
             "content": "repo architecture.md preflight.go project.go src/main.go README.md logs/app.log"
         });
-        let file_hits = detect_payload(&files, &profile, &custom, &[]);
+        let file_hits = detect_payload(&files, &profile, &custom, &[]).hits;
         assert!(
             !file_hits.iter().any(|hit| hit.rule_id == "builtin.pii.domain"),
             "file names must not be classified as domains: {file_hits:?}"
         );
 
         let domain = json!({"content": "host api.example.com"});
-        let domain_hits = detect_payload(&domain, &profile, &custom, &[]);
+        let domain_hits = detect_payload(&domain, &profile, &custom, &[]).hits;
         assert!(
             domain_hits.iter().any(|hit| hit.rule_id == "builtin.pii.domain"),
             "real domain names must still be detected"
@@ -88,7 +88,7 @@ mod tests {
         let custom = compile_custom_rules(&profile).expect("rules should compile");
         let payload = json!({"content": "project task_status"});
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
 
         assert!(
             hits.iter().all(|hit| hit.rule_id != "builtin.corporate.project_name"),
@@ -119,7 +119,7 @@ mod tests {
             "content": "https://portal.example.internal/ssd/tools/sc/syndevt 203.0.113.10"
         });
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
 
         assert!(
             hits.iter().all(|hit| !hit.rule_id.starts_with("builtin.pii.")),
@@ -139,7 +139,7 @@ mod tests {
             "content": "Authorization: Bearer ghp_1234567890abcdef1234567890abcdef1234"
         });
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
 
         assert!(
             hits.iter().any(|hit| hit.rule_id == "builtin.secrets.bearer_token"),
@@ -159,7 +159,7 @@ mod tests {
             "content": "Authorization: Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
         });
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
 
         assert!(
             hits.iter().any(|hit| hit.rule_id == "builtin.secrets.basic_token"),
@@ -179,7 +179,7 @@ mod tests {
             "content": "Use temporary key sk-live-prod-1234567890abcdef1234567890 for smoke test"
         });
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
 
         assert!(
             hits.iter().any(|hit| hit.rule_id == "builtin.secrets.sk_api_key"),
@@ -199,7 +199,7 @@ mod tests {
             "content": "token=ghp_1234567890abcdef1234567890abcdef1234"
         });
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
 
         assert!(
             hits.iter().any(|hit| hit.rule_id == "builtin.secrets.secret_assignment"),
@@ -219,7 +219,7 @@ mod tests {
             "content": "temporary credential ghp_1234567890abcdef1234567890abcdef1234 leaked in logs"
         });
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
 
         assert!(
             hits.iter().any(|hit| hit.rule_id == "builtin.secrets.github_pat"),
@@ -235,7 +235,7 @@ mod tests {
             "content": "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0In0.sgnature1234567890"
         });
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
 
         assert!(
             hits.iter().any(|hit| hit.rule_id == "builtin.secrets.bearer_token"),
@@ -251,7 +251,7 @@ mod tests {
             "content": "Report is available at https://financialreports.com/revenue/q2"
         });
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
 
         assert!(
             hits.iter().any(|hit| hit.rule_id == "builtin.pii.url"),
@@ -267,7 +267,7 @@ mod tests {
             "content": "Service domain api.internal-example.com is used as an endpoint"
         });
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
 
         assert!(
             hits.iter().any(|hit| hit.rule_id == "builtin.pii.domain"),
@@ -283,7 +283,7 @@ mod tests {
             "content": "internal-example.com"
         });
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
 
         assert!(
             !hits.iter().any(|hit| hit.rule_id == "builtin.pii.domain"),
@@ -299,7 +299,7 @@ mod tests {
             "content": "ingress source IP 215.114.180.213 exceeded threshold"
         });
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
 
         assert!(
             hits.iter().any(|hit| hit.rule_id == "builtin.pii.ipv4"),
@@ -315,7 +315,7 @@ mod tests {
             "content": "invalid diagnostic IP 999.114.180.213 should not be treated as real ipv4"
         });
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
 
         assert!(
             !hits.iter().any(|hit| hit.rule_id == "builtin.pii.ipv4"),
@@ -331,7 +331,7 @@ mod tests {
             "content": "Her phone number is 707-859-9753."
         });
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
 
         assert!(
             hits.iter().any(|hit| hit.rule_id == "builtin.pii.phone"),
@@ -355,7 +355,7 @@ mod tests {
             let payload = json!({
                 "content": format!("contact {}", sample)
             });
-            let hits = detect_payload(&payload, &profile, &custom, &[]);
+            let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
             assert!(
                 hits.iter().any(|hit| hit.rule_id == "builtin.pii.phone"),
                 "expected russian phone format to be detected: {sample}"
@@ -371,7 +371,7 @@ mod tests {
             "content": "Build id 707-859-975 is used in staging"
         });
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
 
         assert!(
             !hits.iter().any(|hit| hit.rule_id == "builtin.pii.phone"),
@@ -387,7 +387,7 @@ mod tests {
             "content": "raw sequence 8-900-123-45-59 should stay as numeric text without lexical signal"
         });
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
 
         assert!(
             !hits.iter().any(|hit| hit.rule_id == "builtin.pii.phone"),
@@ -405,7 +405,7 @@ mod tests {
             }
         });
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
 
         assert!(
             hits.iter().any(|hit| hit.rule_id == "builtin.pii.phone_field"),
@@ -425,7 +425,7 @@ mod tests {
             }
         });
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
 
         assert!(
             hits.iter().filter(|hit| hit.rule_id == "builtin.pii.name_field").count() >= 3,
@@ -450,7 +450,7 @@ mod tests {
             }
         });
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
         let pointers = hits
             .iter()
             .filter(|hit| hit.rule_id == "builtin.pii.name_field")
@@ -476,7 +476,7 @@ mod tests {
             }
         });
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
 
         assert!(
             !hits.iter().any(|hit| hit.rule_id == "builtin.pii.name_field"),
@@ -520,7 +520,7 @@ mod tests {
             }
         });
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
         let identity_hits = hits
             .iter()
             .filter(|hit| hit.rule_id == "builtin.pii.person_identity_field")
@@ -558,7 +558,7 @@ mod tests {
             }
         });
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
 
         assert!(hits.iter().any(|hit| hit.rule_id == "builtin.pii.customer_id_field"));
         assert!(hits.iter().any(|hit| hit.rule_id == "builtin.pii.account_number_field"));
@@ -577,7 +577,7 @@ mod tests {
             }
         });
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
 
         assert!(!hits.iter().any(|hit| hit.rule_id == "builtin.pii.customer_id_field"));
         assert!(!hits.iter().any(|hit| hit.rule_id == "builtin.pii.account_number_field"));
@@ -592,7 +592,7 @@ mod tests {
             "content": "medical record number MRN-602675 was referenced in ticket"
         });
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
 
         assert!(hits.iter().any(|hit| hit.rule_id == "builtin.pii.medical_record_number"));
     }
@@ -605,7 +605,7 @@ mod tests {
             "content": "Vehicle checkpoint confirms plate FTR 832 for cargo route"
         });
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
 
         assert!(hits.iter().any(|hit| hit.rule_id == "builtin.pii.license_plate"));
     }
@@ -618,7 +618,7 @@ mod tests {
             "content": "build tag XY123 should not be treated as plate"
         });
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
 
         assert!(!hits.iter().any(|hit| hit.rule_id == "builtin.pii.license_plate"));
     }
@@ -631,7 +631,7 @@ mod tests {
             "content": "I live at 87 Avenida De La Estrella and work remotely"
         });
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
 
         assert!(hits.iter().any(|hit| hit.rule_id == "builtin.pii.en_address_like_high_risk"));
     }
@@ -644,7 +644,7 @@ mod tests {
             "content": "Commute to clinic at S Broadway 61915 for the on-call shift"
         });
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
 
         assert!(
             hits.iter().any(|hit| hit.rule_id == "builtin.pii.en_address_like_high_risk"),
@@ -660,7 +660,7 @@ mod tests {
             "content": "Build matrix has 87 modules and 123 tasks"
         });
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
 
         assert!(!hits.iter().any(|hit| hit.rule_id == "builtin.pii.en_address_like_high_risk"));
     }
@@ -673,7 +673,7 @@ mod tests {
             "content": "signed by Ivan Petrov and approved for release"
         });
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
 
         assert!(hits.iter().any(|hit| hit.rule_id == "builtin.pii.identity_context_name"));
     }
@@ -686,7 +686,7 @@ mod tests {
             "content": "I am Ivan Petrov, contact: Daria Ivanova for approvals"
         });
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
 
         assert!(
             hits.iter().any(|hit| hit.rule_id == "builtin.pii.identity_context_name"),
@@ -702,7 +702,7 @@ mod tests {
             "content": "author: main.rs and module signed_by_parser should stay untouched"
         });
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
 
         assert!(!hits.iter().any(|hit| hit.rule_id == "builtin.pii.identity_context_name"));
     }
@@ -780,7 +780,7 @@ mod tests {
         let custom = compile_custom_rules(&profile).expect("rules should compile");
 
         for case in cases {
-            let hits = detect_payload(&case.payload, &profile, &custom, &[]);
+            let hits = detect_payload(&case.payload, &profile, &custom, &[]).hits;
             let matched = case
                 .expected_rule
                 .is_some_and(|rule_id| hits.iter().any(|hit| hit.rule_id == rule_id));
@@ -799,7 +799,7 @@ mod tests {
         let custom = compile_custom_rules(&profile).expect("rules should compile");
         let payload = json!({"content": "project andromeda sk-test-00000000"});
 
-        let mut hits = detect_payload(&payload, &profile, &custom, &[]);
+        let mut hits = detect_payload(&payload, &profile, &custom, &[]).hits;
         hits.sort_by(|left, right| {
             left.start
                 .cmp(&right.start)
@@ -826,7 +826,7 @@ mod tests {
         let custom = compile_custom_rules(&profile).expect("rules should compile");
         let payload = json!({"content": "token sk-test-00000000"});
 
-        let hits = detect_payload(&payload, &profile, &custom, &["sk-test-00000000".to_string()]);
+        let hits = detect_payload(&payload, &profile, &custom, &["sk-test-00000000".to_string()]).hits;
 
         assert!(hits.is_empty());
     }
@@ -862,7 +862,7 @@ mod tests {
         let custom = compile_custom_rules(&profile).expect("rules should compile");
         let payload = json!({"content": "demo card 4111 1111 1111 1111"});
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
         let deterministic_hit = hits
             .iter()
             .find(|hit| hit.rule_id == "deterministic.payment_card.pattern.pan")
@@ -894,7 +894,7 @@ mod tests {
         let custom = compile_custom_rules(&profile).expect("rules should compile");
         let payload = json!({"content": "card 4111 1111 1111 1112"});
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
         assert!(
             !hits.iter().any(|hit| hit.rule_id == "deterministic.payment_card.pattern.pan"),
             "deterministic luhn rule must reject invalid candidate"
@@ -926,7 +926,7 @@ mod tests {
         let custom = compile_custom_rules(&profile).expect("rules should compile");
         let payload = json!({"content": "card 4111 1111 1111 1111"});
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
         assert!(
             !hits.iter().any(|hit| hit.rule_id == "deterministic.payment_card.pattern.pan"),
             "profile-level deterministic allowlist must suppress matching candidate"
@@ -958,7 +958,7 @@ mod tests {
         let custom = compile_custom_rules(&profile).expect("rules should compile");
         let payload = json!({"content": "card 4111 1111 1111 1111"});
 
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
         assert!(
             !hits.iter().any(|hit| hit.rule_id == "deterministic.payment_card.pattern.pan"),
             "allowlist suppression must follow rule normalization mode"
@@ -982,7 +982,7 @@ mod tests {
 
         let custom = compile_custom_rules(&profile).expect("rules should compile");
         let payload = json!({"content": "xxxx"});
-        let hits = detect_payload(&payload, &profile, &custom, &[]);
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
 
         assert_eq!(hits.len(), 2);
     }

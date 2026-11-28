@@ -1,6 +1,6 @@
 use std::{env, fs, time::Duration};
 
-use http::StatusCode;
+use pokrov_metrics::hooks::SharedRuntimeMetricsHooks;
 use serde_json::Value;
 use tokio::time::sleep;
 
@@ -10,25 +10,38 @@ use crate::trace::LlmPayloadTraceSink;
 use crate::redaction::SecretScrubber;
 use crate::{
     errors::LLMProxyError,
+    guards::GuardPlacement,
     types::{RouteMatchKind, RouteResolution, UpstreamJsonResponse, UpstreamStreamResponse},
 };
 
+mod guard_dispatch;
+mod retry;
+
+use self::retry::{
+    classify_transport_error, compute_retry_delay, format_error_sources, map_upstream_status_error,
+    map_upstream_transport_error, should_retry_status, to_status_code,
+};
+
 /// True when ordinary diagnostics must omit provider-controlled details:
-/// wildcard routes forward a client-supplied model, and configured auth
-/// headers can be echoed back by the provider.
+/// wildcard routes forward a client-supplied model, routes with configured
+/// secret-backed headers can have those values echoed back, and guarded
+/// exchanges must keep guard-bearing payloads out of diagnostics entirely.
 pub(crate) fn route_redacts_details(route: &RouteResolution) -> bool {
-    route.match_kind == RouteMatchKind::Wildcard || !route.upstream_headers.is_empty()
+    route.match_kind == RouteMatchKind::Wildcard
+        || !route.upstream_headers.is_empty()
+        || route.guard_plan.is_some()
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct UpstreamClient {
     client: reqwest::Client,
+    metrics: SharedRuntimeMetricsHooks,
     #[cfg(feature = "llm_payload_trace")]
     payload_trace_sink: Option<LlmPayloadTraceSink>,
 }
 
 impl UpstreamClient {
-    pub fn new() -> Result<Self, LLMProxyError> {
+    pub fn new(metrics: SharedRuntimeMetricsHooks) -> Result<Self, LLMProxyError> {
         let builder = reqwest::Client::builder()
             .pool_max_idle_per_host(16)
             .redirect(reqwest::redirect::Policy::none());
@@ -49,6 +62,7 @@ impl UpstreamClient {
 
         Ok(Self {
             client,
+            metrics,
             #[cfg(feature = "llm_payload_trace")]
             payload_trace_sink: None,
         })
@@ -68,12 +82,17 @@ impl UpstreamClient {
         request_id: &str,
         route: &RouteResolution,
         payload: &Value,
+        guard_placement: Option<GuardPlacement>,
         upstream_credential: Option<&str>,
     ) -> Result<UpstreamJsonResponse, LLMProxyError> {
         let endpoint = build_endpoint(&route.base_url, &route.effective_upstream_path);
         let bearer = upstream_credential.or(route.api_key.as_deref());
+        // The trace scrubber and request-payload trace exist only for
+        // guard-free exchanges; a guarded route suppresses the whole
+        // exchange, including retries and omitted placements.
         #[cfg(feature = "llm_payload_trace")]
-        let scrubber = SecretScrubber::from_route(route, bearer);
+        let scrubber =
+            route.guard_plan.is_none().then(|| SecretScrubber::from_route(route, bearer));
         // Wildcard routes carry a client-supplied model and arbitrary provider
         // error text, and routes that send configured secret-backed headers can
         // have those values echoed back in provider diagnostics. Ordinary
@@ -82,7 +101,9 @@ impl UpstreamClient {
 
         for attempt in 0..=route.retry_budget {
             #[cfg(feature = "llm_payload_trace")]
-            self.emit_payload_trace(request_id, route, &endpoint, attempt, payload, &scrubber);
+            if let Some(scrubber) = scrubber.as_ref() {
+                self.emit_payload_trace(request_id, route, &endpoint, attempt, payload, scrubber);
+            }
 
             let mut request = self.client.post(&endpoint);
             if let Some(token) = bearer {
@@ -93,6 +114,10 @@ impl UpstreamClient {
             }
             let response =
                 request.timeout(Duration::from_millis(route.timeout_ms)).json(payload).send().await;
+
+            // The attempt exists once `send` resolves, so account for exactly
+            // this submission before inspecting the response.
+            self.emit_guard_dispatch(request_id, route, attempt, guard_placement);
 
             match response {
                 Ok(response) => {
@@ -289,12 +314,15 @@ impl UpstreamClient {
         request_id: &str,
         route: &RouteResolution,
         payload: &Value,
+        guard_placement: Option<GuardPlacement>,
         upstream_credential: Option<&str>,
     ) -> Result<UpstreamStreamResponse, LLMProxyError> {
         let endpoint = build_endpoint(&route.base_url, &route.effective_upstream_path);
         let bearer = upstream_credential.or(route.api_key.as_deref());
+        // See `execute_json`: guarded routes never pay for trace-only state.
         #[cfg(feature = "llm_payload_trace")]
-        let scrubber = SecretScrubber::from_route(route, bearer);
+        let scrubber =
+            route.guard_plan.is_none().then(|| SecretScrubber::from_route(route, bearer));
         // Wildcard routes carry a client-supplied model and arbitrary provider
         // error text, and routes that send configured secret-backed headers can
         // have those values echoed back in provider diagnostics. Ordinary
@@ -303,7 +331,9 @@ impl UpstreamClient {
 
         for attempt in 0..=route.retry_budget {
             #[cfg(feature = "llm_payload_trace")]
-            self.emit_payload_trace(request_id, route, &endpoint, attempt, payload, &scrubber);
+            if let Some(scrubber) = scrubber.as_ref() {
+                self.emit_payload_trace(request_id, route, &endpoint, attempt, payload, scrubber);
+            }
 
             let mut request = self.client.post(&endpoint);
             if let Some(token) = bearer {
@@ -314,6 +344,10 @@ impl UpstreamClient {
             }
             let response =
                 request.timeout(Duration::from_millis(route.timeout_ms)).json(payload).send().await;
+
+            // The attempt exists once `send` resolves, so account for exactly
+            // this submission before inspecting the response.
+            self.emit_guard_dispatch(request_id, route, attempt, guard_placement);
 
             match response {
                 Ok(response) => {
@@ -635,122 +669,6 @@ fn apply_static_upstream_headers(
     request
 }
 
-fn should_retry_status(status: reqwest::StatusCode) -> bool {
-    matches!(status, reqwest::StatusCode::TOO_MANY_REQUESTS) || status.is_server_error()
-}
-
-fn compute_retry_delay(
-    status: reqwest::StatusCode,
-    headers: &reqwest::header::HeaderMap,
-    attempt: u8,
-) -> Duration {
-    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        if let Some(delay) = parse_retry_after(headers) {
-            return delay;
-        }
-    }
-
-    let multiplier = 1u64 << u32::from(attempt.min(5));
-    Duration::from_millis(100 * multiplier)
-}
-
-fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
-    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
-    let seconds = raw.parse::<u64>().ok()?;
-    Some(Duration::from_secs(seconds.min(30)))
-}
-
-fn map_upstream_status_error(
-    request_id: &str,
-    provider_id: String,
-    status: reqwest::StatusCode,
-) -> LLMProxyError {
-    if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
-        return LLMProxyError::upstream_unavailable_with_status(
-            request_id,
-            Some(provider_id),
-            Some(status.as_u16()),
-            "upstream provider is unavailable",
-        );
-    }
-
-    LLMProxyError::upstream_error_with_status(
-        request_id,
-        Some(provider_id),
-        Some(status.as_u16()),
-        format!("upstream returned status {}", status.as_u16()),
-    )
-}
-
-fn map_upstream_transport_error(
-    request_id: &str,
-    provider_id: String,
-    error: reqwest::Error,
-    redact_details: bool,
-) -> LLMProxyError {
-    if error.is_timeout() || error.is_connect() {
-        return LLMProxyError::upstream_unavailable(
-            request_id,
-            Some(provider_id),
-            "upstream request timed out or connection failed",
-        );
-    }
-
-    if redact_details {
-        return LLMProxyError::upstream_error(
-            request_id,
-            Some(provider_id),
-            "upstream request failed",
-        );
-    }
-
-    LLMProxyError::upstream_error(
-        request_id,
-        Some(provider_id),
-        format!("upstream request failed: {error}"),
-    )
-}
-
-fn to_status_code(status: reqwest::StatusCode) -> StatusCode {
-    StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY)
-}
-
-fn classify_transport_error(error: &reqwest::Error) -> &'static str {
-    if error.is_timeout() {
-        return "timeout";
-    }
-    if error.is_connect() {
-        return "connect";
-    }
-    if error.is_request() {
-        return "request";
-    }
-    if error.is_body() {
-        return "body";
-    }
-    if error.is_decode() {
-        return "decode";
-    }
-    "unknown"
-}
-
-fn format_error_sources(error: &reqwest::Error) -> String {
-    use std::error::Error as _;
-
-    let mut chain = Vec::new();
-    let mut current = error.source();
-    while let Some(source) = current {
-        chain.push(source.to_string());
-        current = source.source();
-    }
-
-    if chain.is_empty() {
-        "none".to_string()
-    } else {
-        chain.join(" | caused_by: ")
-    }
-}
-
 #[derive(Debug, Clone, Default)]
 struct UpstreamErrorSummary {
     content_type: Option<String>,
@@ -875,15 +793,17 @@ mod tests {
         time::Duration,
     };
 
-    use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
+    use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
     use tracing::{
         field::{Field, Visit},
         span::{Attributes, Id, Record},
         Event, Metadata, Subscriber,
     };
 
-    use super::{compute_retry_delay, UpstreamClient};
+    use super::UpstreamClient;
     use crate::types::{RouteMatchKind, RouteResolution};
+    use pokrov_config::model::GuardCarrier;
+    use pokrov_metrics::hooks::NoopRuntimeMetricsHooks;
 
     #[derive(Clone, Default)]
     struct CapturedLogs(Arc<Mutex<String>>);
@@ -985,6 +905,8 @@ mod tests {
             timeout_ms: 1_000,
             retry_budget: 0,
             output_sanitization: false,
+            guard_carrier: GuardCarrier::None,
+            guard_plan: None,
             stream_sanitization_max_buffer_bytes: 1024,
         }
     }
@@ -1017,6 +939,8 @@ mod tests {
             timeout_ms: 1_000,
             retry_budget: 0,
             output_sanitization: false,
+            guard_carrier: GuardCarrier::None,
+            guard_plan: None,
             stream_sanitization_max_buffer_bytes: 1024,
         }
     }
@@ -1075,7 +999,8 @@ mod tests {
         let logs = CapturedLogs::default();
         let subscriber = CaptureSubscriber { logs: logs.clone() };
         let guard = tracing::subscriber::set_default(subscriber);
-        let client = UpstreamClient::new().expect("upstream client should build");
+        let client = UpstreamClient::new(Arc::new(NoopRuntimeMetricsHooks))
+            .expect("upstream client should build");
         let route = wildcard_route(&base_url);
 
         let error = client
@@ -1083,6 +1008,7 @@ mod tests {
                 "req-wildcard-redaction",
                 &route,
                 &serde_json::json!({"model": "zai/glm-5.4", "messages": []}),
+                None,
                 None,
             )
             .await
@@ -1122,7 +1048,8 @@ mod tests {
         let logs = CapturedLogs::default();
         let subscriber = CaptureSubscriber { logs: logs.clone() };
         let guard = tracing::subscriber::set_default(subscriber);
-        let client = UpstreamClient::new().expect("upstream client should build");
+        let client = UpstreamClient::new(Arc::new(NoopRuntimeMetricsHooks))
+            .expect("upstream client should build");
         let route = exact_route_with_header(&base_url, header_name, secret);
 
         let error = client
@@ -1130,6 +1057,7 @@ mod tests {
                 "req-exact-header-redaction",
                 &route,
                 &serde_json::json!({"model": "gpt-4o-mini", "messages": []}),
+                None,
                 None,
             )
             .await
@@ -1159,7 +1087,8 @@ mod tests {
         let logs = CapturedLogs::default();
         let subscriber = CaptureSubscriber { logs: logs.clone() };
         let guard = tracing::subscriber::set_default(subscriber);
-        let client = UpstreamClient::new().expect("upstream client should build");
+        let client = UpstreamClient::new(Arc::new(NoopRuntimeMetricsHooks))
+            .expect("upstream client should build");
         let route = exact_route_with_header(&base_url, header_name, secret);
 
         let error = client
@@ -1167,6 +1096,7 @@ mod tests {
                 "req-exact-header-stream-redaction",
                 &route,
                 &serde_json::json!({"model": "gpt-4o-mini", "stream": true, "messages": []}),
+                None,
                 None,
             )
             .await
@@ -1186,22 +1116,5 @@ mod tests {
             !logs.contains("upstream_request_id"),
             "redacted logs must omit the echoed request id: {logs}"
         );
-    }
-
-    #[test]
-    fn retry_after_header_controls_429_delay() {
-        let mut headers = HeaderMap::new();
-        headers.insert(RETRY_AFTER, HeaderValue::from_static("2"));
-
-        let delay = compute_retry_delay(reqwest::StatusCode::TOO_MANY_REQUESTS, &headers, 0);
-        assert_eq!(delay, std::time::Duration::from_secs(2));
-    }
-
-    #[test]
-    fn backoff_is_applied_when_retry_after_is_missing() {
-        let headers = HeaderMap::new();
-
-        let delay = compute_retry_delay(reqwest::StatusCode::TOO_MANY_REQUESTS, &headers, 1);
-        assert_eq!(delay, std::time::Duration::from_millis(200));
     }
 }

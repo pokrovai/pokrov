@@ -9,11 +9,19 @@ use serde::{
     Deserialize, Deserializer, Serialize,
 };
 
+use super::guards::{
+    present_guard_carrier, present_guard_list, present_prompt_guards, GuardCarrier, GuardIdList,
+    PromptGuardConfig,
+};
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct LlmConfig {
     pub providers: Vec<LlmProviderConfig>,
     pub routes: Vec<LlmRouteConfig>,
     pub defaults: LlmDefaultsConfig,
+    /// Optional operator-authored definitions; presence alone activates nothing.
+    #[serde(default, deserialize_with = "present_prompt_guards")]
+    pub prompt_guards: Option<PromptGuardConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -30,6 +38,12 @@ pub struct LlmProviderConfig {
     pub timeout_ms: u64,
     #[serde(default = "default_llm_retry_budget")]
     pub retry_budget: u8,
+    /// Ordered activation list inherited by routes without their own list.
+    #[serde(default, deserialize_with = "present_guard_list")]
+    pub guards: Option<GuardIdList>,
+    /// Provider-level carrier overridden by a route declaration.
+    #[serde(default, deserialize_with = "present_guard_carrier")]
+    pub guard_carrier: Option<GuardCarrier>,
     pub enabled: bool,
 }
 
@@ -127,6 +141,12 @@ pub struct LlmRouteConfig {
     pub aliases: Vec<String>,
     #[serde(default)]
     pub output_sanitization: Option<bool>,
+    /// Ordered activation list; a present list replaces inherited scopes.
+    #[serde(default, deserialize_with = "present_guard_list")]
+    pub guards: Option<GuardIdList>,
+    /// Route-level carrier overriding the provider carrier.
+    #[serde(default, deserialize_with = "present_guard_carrier")]
+    pub guard_carrier: Option<GuardCarrier>,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -135,6 +155,9 @@ pub struct LlmRouteConfig {
 pub struct LlmDefaultsConfig {
     pub profile_id: String,
     pub output_sanitization: bool,
+    /// Ordered activation list used when neither the route nor its provider sets one.
+    #[serde(default, deserialize_with = "present_guard_list")]
+    pub guards: Option<GuardIdList>,
     #[serde(default = "default_stream_sanitization_max_buffer_bytes")]
     pub stream_sanitization_max_buffer_bytes: usize,
 }

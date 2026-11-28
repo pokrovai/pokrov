@@ -37,6 +37,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run tests
         run: cargo test --workspace --locked
+      - name: Run prompt guard trace tests
+        run: cargo test --locked -p pokrov-proxy-llm --features llm_payload_trace --lib prompt_guard_trace_suppresses_guarded_exchanges
 
   # Static onnxruntime link keeps the binary self-contained; `--features ner`
   # only enables the lazy init path, so parity with the Docker image is free.

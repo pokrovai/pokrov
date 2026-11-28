@@ -17,6 +17,7 @@ pub(super) struct TerminalEvent<'a> {
     pub(super) final_action: PolicyAction,
     pub(super) rule_hits_total: u32,
     pub(super) blocked: bool,
+    pub(super) block_reason: Option<&'static str>,
     pub(super) upstream_status: Option<u16>,
     pub(super) duration_ms: u64,
     pub(super) estimated_token_units: u32,

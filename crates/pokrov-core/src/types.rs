@@ -243,6 +243,17 @@ pub struct DetectionHit {
     pub replacement_template: Option<String>,
 }
 
+/// Retained hits from one detection scan plus its cap completeness.
+///
+/// `hit_limit_reached` is true only when a qualifying deterministic/custom
+/// match was discarded because the profile's shared cap was already full. An
+/// exact-cap scan with no discarded match is complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectionScan {
+    pub hits: Vec<DetectionHit>,
+    pub hit_limit_reached: bool,
+}
+
 /// Non-overlapping span after deterministic overlap resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedSpan {

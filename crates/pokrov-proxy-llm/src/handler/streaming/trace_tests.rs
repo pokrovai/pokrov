@@ -18,8 +18,8 @@ use std::{
 use futures_util::StreamExt;
 use pokrov_config::{
     model::{
-        LlmConfig, LlmDefaultsConfig, LlmProviderAuthConfig, LlmProviderConfig, LlmRouteConfig,
-        ResponseMetadataMode,
+        GuardCarrier, LlmConfig, LlmDefaultsConfig, LlmProviderAuthConfig, LlmProviderConfig,
+        LlmRouteConfig, ResponseMetadataMode,
     },
     UpstreamAuthMode,
 };
@@ -75,6 +75,8 @@ fn route() -> RouteResolution {
         timeout_ms: 30_000,
         retry_budget: 0,
         output_sanitization: true,
+        guard_carrier: GuardCarrier::None,
+        guard_plan: None,
         stream_sanitization_max_buffer_bytes: 1024 * 1024,
     }
 }
@@ -87,8 +89,10 @@ fn handler_with_trace(path: &Path) -> LLMProxyHandler {
             defaults: LlmDefaultsConfig {
                 profile_id: "strict".to_string(),
                 output_sanitization: true,
+                guards: None,
                 stream_sanitization_max_buffer_bytes: 1024 * 1024,
             },
+            prompt_guards: None,
         },
         &BTreeMap::new(),
         &BTreeMap::new(),
@@ -184,12 +188,13 @@ async fn buffered_finalizer_traces_pre_restore_body_and_restores_client_body() {
         event(&format!("{}\"}}", &token[split..])),
     );
 
+    let scrubber = SecretScrubber::default();
     let (client_body, report) = handler.finalize_buffered_sse(
         "req-trace",
         &route(),
         CHAT_ENDPOINT,
         pre_restore.clone(),
-        &SecretScrubber::default(),
+        Some(&scrubber),
         move |body| {
             rehydrate_chat_sse_stream(
                 ChatPolicyBody {
@@ -296,6 +301,8 @@ fn live_handler_with_trace(path: &Path, provider_base: &str) -> LLMProxyHandler 
             auth: LlmProviderAuthConfig::default(),
             timeout_ms: 30_000,
             retry_budget: 0,
+            guards: None,
+            guard_carrier: None,
             enabled: true,
         }],
         routes: vec![LlmRouteConfig {
@@ -303,13 +310,17 @@ fn live_handler_with_trace(path: &Path, provider_base: &str) -> LLMProxyHandler 
             provider_id: "live".to_string(),
             aliases: Vec::new(),
             output_sanitization: Some(false),
+            guards: None,
+            guard_carrier: None,
             enabled: true,
         }],
         defaults: LlmDefaultsConfig {
             profile_id: "custom".to_string(),
             output_sanitization: false,
+            guards: None,
             stream_sanitization_max_buffer_bytes: 1024 * 1024,
         },
+        prompt_guards: None,
     };
     let routes = ProviderRouteTable::from_config(&config, &BTreeMap::new(), &BTreeMap::new())
         .expect("live route table should build");
@@ -422,6 +433,8 @@ fn echo_auth_handler_with_trace(
             auth: LlmProviderAuthConfig::default(),
             timeout_ms: 30_000,
             retry_budget: 0,
+            guards: None,
+            guard_carrier: None,
             enabled: true,
         }],
         routes: vec![LlmRouteConfig {
@@ -429,13 +442,17 @@ fn echo_auth_handler_with_trace(
             provider_id: "echo".to_string(),
             aliases: Vec::new(),
             output_sanitization: Some(false),
+            guards: None,
+            guard_carrier: None,
             enabled: true,
         }],
         defaults: LlmDefaultsConfig {
             profile_id: "custom".to_string(),
             output_sanitization: false,
+            guards: None,
             stream_sanitization_max_buffer_bytes: 1024 * 1024,
         },
+        prompt_guards: None,
     };
 
     let mut resolved_keys = BTreeMap::new();

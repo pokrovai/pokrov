@@ -3,6 +3,8 @@ use std::{io::Write, time::Duration};
 use reqwest::StatusCode;
 use tempfile::NamedTempFile;
 
+use crate::llm_proxy_test_support::ensure_global_log_capture_installed;
+
 #[tokio::test]
 async fn runtime_starts_with_valid_config_and_serves_probes() {
     let config_path = write_temp_config(
@@ -281,6 +283,7 @@ security:
 "#
     ));
 
+    ensure_global_log_capture_installed();
     let startup = tokio::time::timeout(
         Duration::from_secs(2),
         pokrov_runtime::bootstrap::run(pokrov_runtime::bootstrap::BootstrapArgs {
@@ -387,6 +390,7 @@ llm:
 "#
     ));
 
+    ensure_global_log_capture_installed();
     let startup = tokio::time::timeout(
         Duration::from_secs(2),
         pokrov_runtime::bootstrap::run(pokrov_runtime::bootstrap::BootstrapArgs {

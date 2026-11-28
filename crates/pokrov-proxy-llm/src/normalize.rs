@@ -7,6 +7,13 @@ use crate::{
     types::{ContentBlock, LLMMessage, LLMRequestEnvelope, MessageContent, ALLOWED_ROLES},
 };
 
+mod responses;
+
+pub use responses::normalize_responses_payload;
+pub(crate) use responses::{
+    materialize_synthesized_instruction_role, normalize_responses_with_provenance,
+};
+
 pub fn normalize_request(
     request_id: &str,
     payload: Value,
@@ -44,41 +51,6 @@ pub fn normalize_request(
         metadata_tags,
         original_payload: payload,
     })
-}
-
-pub fn normalize_responses_payload(
-    request_id: &str,
-    payload: Value,
-) -> Result<Value, LLMProxyError> {
-    let object = payload.as_object().ok_or_else(|| {
-        LLMProxyError::invalid_request(request_id, "request body must be a JSON object")
-    })?;
-
-    let model = object
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            LLMProxyError::invalid_request(request_id, "field 'model' must be a non-empty string")
-        })?;
-    let stream = object.get("stream").and_then(Value::as_bool).unwrap_or(false);
-    let input = object
-        .get("input")
-        .ok_or_else(|| LLMProxyError::invalid_request(request_id, "field 'input' is required"))?;
-    let messages = normalize_responses_input(request_id, input)?;
-
-    let mut mapped = serde_json::Map::from_iter([
-        ("model".to_string(), Value::String(model.to_string())),
-        ("stream".to_string(), Value::Bool(stream)),
-        ("messages".to_string(), Value::Array(messages)),
-    ]);
-
-    if let Some(metadata) = object.get("metadata").and_then(Value::as_object) {
-        mapped.insert("metadata".to_string(), Value::Object(metadata.clone()));
-    }
-
-    Ok(Value::Object(mapped))
 }
 
 pub fn resolve_profile_id(
@@ -131,80 +103,6 @@ fn normalize_messages(request_id: &str, value: &Value) -> Result<Vec<LLMMessage>
         .collect()
 }
 
-fn normalize_responses_input(request_id: &str, input: &Value) -> Result<Vec<Value>, LLMProxyError> {
-    match input {
-        Value::String(text) => Ok(vec![serde_json::json!({
-            "role": "user",
-            "content": text,
-        })]),
-        Value::Object(message) => {
-            normalize_responses_message_object(request_id, message).map(|item| vec![item])
-        }
-        Value::Array(items) => {
-            if items.is_empty() {
-                return Err(LLMProxyError::invalid_request(
-                    request_id,
-                    "field 'input' must contain at least one item",
-                ));
-            }
-
-            items
-                .iter()
-                .enumerate()
-                .map(|(idx, item)| match item {
-                    Value::String(text) => Ok(serde_json::json!({
-                        "role": "user",
-                        "content": text,
-                    })),
-                    Value::Object(message) => {
-                        normalize_responses_message_object(request_id, message)
-                    }
-                    _ => Err(LLMProxyError::invalid_request(
-                        request_id,
-                        format!("input[{idx}] is not supported in minimal responses subset"),
-                    )),
-                })
-                .collect()
-        }
-        _ => Err(LLMProxyError::invalid_request(
-            request_id,
-            "field 'input' is not supported in minimal responses subset",
-        )),
-    }
-}
-
-fn normalize_responses_message_object(
-    request_id: &str,
-    message: &serde_json::Map<String, Value>,
-) -> Result<Value, LLMProxyError> {
-    let role = message
-        .get("role")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            LLMProxyError::invalid_request(request_id, "input message requires non-empty 'role'")
-        })?;
-    let content = message.get("content").ok_or_else(|| {
-        LLMProxyError::invalid_request(request_id, "input message requires 'content'")
-    })?;
-
-    match content {
-        Value::String(_) | Value::Array(_) => {}
-        _ => {
-            return Err(LLMProxyError::invalid_request(
-                request_id,
-                "input message 'content' must be a string or array",
-            ));
-        }
-    }
-
-    Ok(serde_json::json!({
-        "role": role,
-        "content": content,
-    }))
-}
-
 fn normalize_message(
     request_id: &str,
     index: usize,
@@ -230,7 +128,7 @@ fn normalize_message(
     if !ALLOWED_ROLES.contains(&role.as_str()) {
         return Err(LLMProxyError::invalid_request(
             request_id,
-            format!("messages[{index}].role must be one of system|user|assistant|tool"),
+            format!("messages[{index}].role must be one of system|developer|user|assistant|tool"),
         ));
     }
 

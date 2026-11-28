@@ -1,192 +1,191 @@
-# Pokrov Prompt Guards Implementation Plan
+# Implementation Plan: Prompt Guards
 
-**Goal:** Preserve client `/v1/responses` instructions on every route, and let operators independently enable advisory LLM prompt guards without weakening sanitization or exposing guard policy through the client API.  
-**Architecture:** Normalize and sanitize client content first. Compile operator guard lists into immutable route plans at startup. Compose once at the shared outbound chat boundary. Let the transport audit each dispatch and make the narrowly permitted compatibility fallback.  
-**Tech stack:** Rust 2021, Serde YAML/JSON, Tokio, reqwest, Axum, and the existing Cargo unit, contract, and integration test targets.  
-**Spec:** `specs/016-prompt-guards/spec.md`
+**Feature**: `016-prompt-guards`  
+**Specification**: [spec.md](./spec.md)  
+**Status**: Approved (2026-11-27); implementation and release evidence complete through T073, with T062, T063 and T073 measured on the recorded baseline instance.
 
-## Repository and reference check
+## Summary
 
-| Spec reference or assumption | Finding and consequence |
+Ship the Responses `instructions` correction independently with a `system` baseline. Then ship opt-in route guards as a single usable feature: validate configuration, compile route-local guard selections, approve static material at bootstrap, compose after client policy, and audit each ordinary dispatch. Never change the prepared payload in response to an upstream result.
+
+## Technical Context
+
+- **Language and dependencies:** Rust stable 1.85+ (edition 2021 workspace); existing Serde YAML/JSON, Tokio, Axum, reqwest, tracing and Prometheus. No new crate, external dependency or Cargo feature. Test the existing `llm_payload_trace` feature in CI.
+- **Architecture and storage:** Existing self-hosted Linux container runtime. Immutable in-memory route plans, request-scoped sanitized payloads and existing metadata-only sink; no persistent guard store or provider startup calls.
+- **Boundaries:** `pokrov-api` owns HTTP admission and units; `pokrov-config` owns YAML and structural validation; `pokrov-core` owns policy and completeness; `pokrov-runtime` owns bootstrap approval and readiness; `pokrov-proxy-llm` owns translation, routing, composition and transport; `pokrov-metrics` owns bounded counters. No MCP flow changes.
+- **Verification:** Existing Cargo unit, contract, integration, security and performance targets. Per-case P95 ≤50 ms, P99 ≤100 ms, ≥500 successful RPS and ≤5 s startup to readiness; see [performance evidence](#performance-and-release-evidence).
+
+## Pre-Design Constitution Gate
+
+These are design entry conditions, not evidence of passing tests.
+
+| Principle | Required design constraint |
 |---|---|
-| `crates/pokrov-proxy-llm/src/normalize.rs` and `types.rs` | Both exist. `normalize_responses_payload` reconstructs a chat payload without `instructions`. `ALLOWED_ROLES` excludes `developer`; `normalize_message` also hard-codes the role list in its error message. Change both, not just the constant. |
-| `crates/pokrov-proxy-llm/src/handler/mod.rs` | Correct shared boundary. `handle_responses` translates before calling `handle_chat_completion_for_endpoint`. That common handler evaluates input policy, applies the wildcard model veto, selects credentials, then branches to JSON or streaming. No second sanitizer or endpoint-specific composer is needed. |
-| `crates/pokrov-proxy-llm/src/trace.rs` | The sink exists, but changing it alone is insufficient. Request tracing happens per attempt in `upstream.rs`; JSON response tracing occurs in `handler/mod.rs`; `handler/streaming.rs::finalize_buffered_sse` constructs a trace copy before calling the sink. Guarded exchanges must bypass all three. |
-| “Within the original deadline” | `upstream.rs` currently sets `route.timeout_ms` **per attempt** in separate JSON and stream loops. It also retries certain statuses and transport failures. An outer “retry without guards” call would reset both the timeout and retry budget. Task 6 puts downgrade handling inside dispatch. |
-| Responses input accounting | `pokrov-api/src/handlers/responses.rs::estimate_responses_token_units` currently counts `input`, not top-level `instructions`. Once forwarded, instructions are client input; count them without charging the caller for proxy-added guard text. |
-| Provider capabilities | `model/llm.rs` has `upstream_path`, not a wire-protocol adapter or role-capability declaration. The `008-proxy-ux-solution` contracts describe roadmap features, including native passthrough and provider transforms; they are not evidence those transports exist. Do not infer capabilities from an endpoint path, host, or provider ID. |
-| Links, line references, release notes | The spec has **no numerical line references** to refresh. Its four source links name valid repository-root paths, but as Markdown links from `specs/016-prompt-guards/spec.md` they need a `../../` prefix. The release workflow uses GitHub-generated notes; provide release text in the feature directory and PR rather than assuming a root changelog exists. |
+| I. Sanitization before external access | Before composition, all emittable static operator content must pass startup policy under every applicable role and profile. The fixed synthetic role supplies policy context; it does not exempt any operator content or client request field from evaluation. |
+| II. Deterministic policy | Retain existing detection, action and overlap contracts; distinguish actual truncation from an exact-cap scan. Resolve list precedence once per route and preserve sanitized client JSON shapes. |
+| III. Approved interfaces and bounded scope | Only the two existing LLM HTTP endpoints and their chat adapter; no new provider protocol, MCP, prompt-injection detector, routing identity or dependency. |
+| IV. Observable operations | Bound diagnostic fields, metric labels and attempt semantics; validate startup locally and preserve shutdown and upstream error contracts. |
+| V. Verification | Require isolated, captured-wire, real startup, security and release-baseline evidence, with an assertion for every FR and SC. |
 
-The checks above were read-only source inspection. No code, tests, builds, or file changes were performed.
+## Project Structure
 
-## Global Constraints
+This revision updates only [spec.md](./spec.md) and this [plan.md](./plan.md). Paths below identify future implementation and evidence, not artifacts created by this revision.
 
-- Ship **Task 1 independently** of the guard feature. With no guard configuration, chat requests retain their existing wire behavior, and Responses requests retain their newly supported client instructions.
-- Guards are off by default. Only operator configuration selects them. No selection by API key, tenant, profile, header, or request body; no MCP changes, prompt-injection detection, mandatory delivery, or native Responses transport.
-- Guard text is trusted, literal, and potentially visible to the model and upstream provider. Never expand it, sanitize it, put credentials into it, or promise to prevent the model from repeating it. Metadata-only audit is not a confidentiality mechanism against the upstream.
-- Keep the two source classes distinct: **sanitize client instructions even when they look like a guard; never rescan operator text or minted placeholders during outbound composition.** Preserve existing output policy and exact request-scoped JSON/SSE restoration.
-- No guard metadata in client responses, headers, SSE, `/v1/models`, or public explain data. Do not change an existing public envelope to implement internal audit.
-- Commands below are focused verification commands **for implementation**, not reported test results. New test names are specified deliberately so Cargo filters select the intended tests.
-
-## Review Focus
-
-| Risk | Owning proof |
+| Area | Implementation and verification paths |
 |---|---|
-| Enabling guards accidentally enables client instructions, or bypasses policy on them | Task 1: captured guard-disabled Responses request and block-before-dispatch test; Task 7 repeats with guards enabled. |
-| A profile switch, alias, or wildcard changes the effective guard list | Tasks 2–3: replacement/inheritance and shared compiled-plan identity; Task 7: real request with a changed profile hint. |
-| A guard changes client roles, tool pairing, structured messages, or token spelling | Tasks 4 and 7: compare complete sanitized wire payloads, not just matching substrings. |
-| A timeout, unrelated `400`, or partially delivered stream triggers a second unguarded execution | Task 6: upstream captures, attempt counts, and an explicit pre-execution rejection classifier. |
-| Payload trace or ordinary error logging discloses guard text | Tasks 5–7: feature-enabled positive/negative trace controls, provider error echoes, and request-ID-correlated audit. |
+| Core and admission | `crates/pokrov-core/src/{lib.rs,detection/runtime_rules.rs,types.rs}` and focused sibling modules; `crates/pokrov-api/src/handlers/responses.rs`; Responses normalization in `crates/pokrov-proxy-llm/src/normalize.rs` and `normalize/responses.rs`. |
+| Configuration and bootstrap | `crates/pokrov-config/src/{loader.rs,error.rs,model/llm.rs,model/mod.rs,validate.rs}` with dedicated guard model and validator submodules; `crates/pokrov-runtime/src/bootstrap.rs` and a focused startup approval submodule. |
+| Routing and composition | `crates/pokrov-proxy-llm/src/{routing.rs,types.rs,guards.rs}`, child modules `routing/guards.rs` and `guards/compose.rs`; `handler/mod.rs` and `handler/streaming.rs`. |
+| Transport and visibility | `crates/pokrov-proxy-llm/src/{upstream.rs,audit.rs,trace.rs}` and focused dispatch and trace test modules; `crates/pokrov-metrics/src/{hooks.rs,registry.rs}`. |
+| Wire and operator contracts | `specs/003-llm-proxy/contracts/{llm-proxy-api.yaml,llm-routing.schema.yaml}`, `specs/007-codex-agent-compat/contracts/codex-responses-api.yaml`, `docs/configuration.md`, `config/pokrov.example.yaml`, `README.md`; feature-directory dispatch audit contract and distinct release notes at implementation. |
+| Checks | Existing `tests/contract/{llm_proxy_api_contract,responses_api_contract,runtime_config_contract}.rs`, `tests/common/llm_proxy_test_support.rs`, focused modules registered in `tests/{integration,security,performance}.rs`, and feature-enabled CI in `.github/workflows/{rust,release}.yml`. |
+
+Keep touched modules within `AGENTS.md` size and ownership constraints by extracting focused responsibilities, not by expanding oversized files or refactoring unrelated logic. Migrate affected struct literals and callers with each interface change, including feature-gated trace fixtures and runtime bootstrap fixtures.
+
+## Phase 0: Decisions and Rejected Alternatives
+
+| Decision | Rejected alternative and why |
+|---|---|
+| One client policy evaluation with an explicit deterministic/custom truncation bit | A second scan, a reserved instruction budget, or using `rule_hits_total` as a proxy would change cost or policy, and the count can include NER or represent an exact completed scan. |
+| Resolve client role from route capability independently of guard activation | Adapting as part of composition makes `guards: []` or an omission change the client role and lets policy see a different role from the selected wire baseline. |
+| Prove stable, canonical role bytes for a single slot and reserve a structural prefix | A raw string-only role scan misses padded roles; trimming or rewriting the wire role changes client data. Unreserved headings cannot separate arbitrary verbatim client bytes from static sections. |
+| Admit static material locally with configured policy before readiness | Skipping checks because text is operator-authored violates sanitization-first; a second policy scan after composition could rewrite minted tokens or make guard output request-dependent. |
+| Preserve immutable payload and placement across ordinary attempts | A structured role error does not prove the provider failed before execution. Do not add a second submission path or interpret error bodies to modify a prepared request. |
+| Constrain YAML diagnostics at loader and validation boundaries | Field visitors alone cannot protect errors raised before visitation. Keeping the raw error preserves a leak path through error formatting or chaining. |
+
+## Phase 1: Design, Contracts and Data Flow
 
 ### Task 1: Preserve and sanitize client instructions independently of guards
 
-**Depends on:** None. Independently releasable.  
-**Files:**
-- Modify: `crates/pokrov-proxy-llm/src/{normalize.rs,types.rs}`, `crates/pokrov-api/src/handlers/responses.rs`.
-- Modify: `specs/007-codex-agent-compat/contracts/codex-responses-api.yaml`, `specs/003-llm-proxy/contracts/llm-proxy-api.yaml`, `README.md`.
-- Test: unit tests in the changed modules; `tests/integration/{responses_compat_happy_path.rs,responses_policy_block_path.rs}`; `tests/contract/responses_api_contract.rs`.
+**Stories and requirements:** US1; FR-001, FR-002, default branch of FR-006.
 
-**Interfaces:** Keep `normalize_responses_payload(&str, Value) -> Result<Value, LLMProxyError>`. Its output is the ordinary **client-originated** chat payload passed to `normalize_request`. Do not introduce a separate trusted instruction field.
+Keep `normalize_responses_payload(&str, Value) -> Result<Value, LLMProxyError>` intact in `normalize.rs`; extract Responses translation into `normalize/responses.rs` and use an internal result carrying provenance of the synthesized first message. A normal request must still validate `input` independently. Treat absent, `null` and `""` as absent; retain all whitespace in nonempty strings. For an admitted number, boolean, array or object as `instructions`, use `invalid_request` without the adapter's `minimal responses subset` marker. In `estimate_responses_token_units` add `max(1, chars / 4)` with saturation only for nonempty root strings; don't change recursion through `input`, invalid-body units, or auth and rate-limit order. Update both endpoint request contracts. Accept explicit `developer` in `ALLOWED_ROLES` and the normalization error allowlist. Extend `should_skip_ner_pointer` to treat canonical `developer` like `system` under `ner.skip_llm_tools_and_system` without exempting either from deterministic/custom rules.
 
-- [ ] Add `responses_instructions_*` tests for absent, `null`, `""`, a nonempty string with significant whitespace, and invalid scalar/object/array types. Validate `input` independently: instructions alone do not make an otherwise invalid request valid.
-- [ ] Run `cargo test -p pokrov-proxy-llm --lib responses_instructions` → expect failure because instructions are dropped and invalid types are ignored.
-- [ ] Translate a nonempty string into one leading `{"role":"system","content":…}` message. Preserve its text exactly; do not send a second copy as top-level `instructions`. Leave the existing Responses input subset intact. Accept `developer` as ordinary client chat input using existing content validation and policy evaluation; update the error text and chat role contract.
-- [ ] Add the new client text to the Responses API rate-limit estimate with saturating addition. Keep the estimate unchanged when instructions are absent. Update the Responses request contract and the README compatibility note.
-- [ ] Capture actual upstream messages using `MockProviderHandle::captured_requests()`: instructions undergo the same configured transformation as user text; a blocking match only in instructions results in `403` and **zero** upstream requests. Verify the client’s remaining messages are unchanged and ordered.
-- [ ] Run the unit command above, `cargo test -p pokrov-api --lib responses_instructions`, `cargo test -p pokrov --test integration responses_instructions`, and `cargo test -p pokrov --test contract responses_api_contract` → expect the new and existing selected cases to pass.
+In `detect_payload`, propagate the existing `hit_limit_reached` flag alongside the retained matches through `EvaluationArtifacts` to the proxy-facing internal evaluation outcome. Keep `EvaluateResult` and public explain unchanged, and keep legacy consumers' cap behavior. The flag is true only on a qualifying match discarded due to the full shared `max_hits_per_request` budget. `handle_chat_completion_for_endpoint` identifies requests with a nonempty synthesized instruction from adapter provenance and requests with an explicit `developer` message from validated client roles on either endpoint. For either path, use the actual truncation bit, not `rule_hits_total`, to block partial scans with `detection_hit_limit`; block a missing evaluator with `input_policy_unavailable`. Fold these failures and an ordinary policy block into a single terminal path before creating a dispatchable payload: generic `403 policy_blocked`, one `LLMAuditEvent` with `final_action=Block`, `blocked=true`, actual retained `rule_hits_total` (zero if no evaluation) and no upstream status, plus a private, bounded reason `detection_hit_limit` or `input_policy_unavailable` for the new branches. Call `on_evaluation_blocked` once. No composition, payload trace, dispatch, guard audit or guard metric. Preserve policy behavior for previously accepted requests outside those newly supported input paths, as well as for MCP and output evaluation.
 
-**Acceptance:** A stock configuration honors and sanitizes Responses instructions, invalid instructions are rejected rather than lost, and no part of this change requires a guard configuration or transport change.
+### Task 2: Define guard configuration and safe loading
 
-### Task 2: Define the bounded configuration and validate it at load
+**Stories and requirements:** US2, US3; FR-003 and the configuration parts of FR-009/FR-011.
 
-**Depends on:** None.  
-**Files:**
-- Create: `crates/pokrov-config/src/model/prompt_guards.rs`.
-- Modify: `crates/pokrov-config/src/{model/mod.rs,model/llm.rs,validate.rs,validate_tests.rs,loader.rs}`, `specs/003-llm-proxy/contracts/llm-routing.schema.yaml`.
-- Migrate affected config literals in `crates/pokrov-proxy-llm/src/{routing.rs,handler/streaming/trace_tests.rs}` and `crates/pokrov-runtime/src/bootstrap.rs`.
-- Test: loader and validator modules; `tests/contract/runtime_config_contract.rs`.
+Add `GuardPrecedence`, `GuardCarrier`, `GuardIdList`, `PromptGuardDefinition` and `PromptGuardConfig` to the existing config model. `llm.prompt_guards` is an optional map with only `definitions`; entries require string `id`, `precedence`, `text`. `llm.defaults.guards`, `llm.providers[].guards` and `llm.routes[].guards` are present-to-replace lists; missing inherits, with `[]` at defaults and `[]` as an explicit disable at any scope. `llm.providers[].guard_carrier` and `llm.routes[].guard_carrier` accept only `none`, `system`, `developer`, `single-system`, `single-developer`; missing inherits. Reject `guard_rejection` at provider and route even for `none` and null, without changing handling of unrelated unknown provider/route options. Reject `builtin_precedence` as an unknown `prompt_guards` key; `preserve-pkv` is fixed `client-first`.
 
-**Interfaces:** Add `GuardPrecedence`, `GuardCarrier`, and `PromptGuardDefinition` to the config model. Use the following operator-facing shape consistently in YAML, schema, tests, and docs:
+Use default-on-missing fields with present-value deserializers (`#[serde(default, deserialize_with = "present_guard_list")]` for an optional stored list, with the handler deserializing `GuardIdList` itself and returning `Some`). Apply the same field-boundary rule to carriers and require actual map/sequence types for present containers. Type-discriminating visitors reject null, `~`, bare keys, quoted empty scalars and wrong types instead of coercing them to strings or letting `Option` consume null. A quoted `"null"` remains a string. Check nested fields, duplicates, unknown IDs, inactive and overridden references, and text and count bounds from FR-003; validate UTF-8 byte limits at runtime even when schema length uses characters. Reject the exact `[[PKV-GUARD:` prefix anywhere in a custom body. Publish matching routing schema restrictions with guard-free defaults.
 
-| Field | Meaning |
-|---|---|
-| `llm.prompt_guards.definitions[]` | Custom `{id, precedence, text}` entries. `text` is a literal string. |
-| `llm.prompt_guards.builtin_precedence` | Optional precedence overrides for known built-ins; no built-in text overrides. `preserve-pkv` defaults to `client-first`. |
-| `llm.defaults.guards`, `llm.providers[].guards`, `llm.routes[].guards` | Ordered ID lists. Missing inherits; `[]` explicitly disables; a present list replaces rather than appends. |
-| `llm.providers[].guard_carrier`, `llm.routes[].guard_carrier` | Declared chat capability: `none`, `system`, `developer`, `single-system`, or `single-developer`. Route overrides provider. Without a declaration, treat the carrier as unsupported. `system` is the ordinary choice for a compatible chat provider. |
+At `load_runtime_config`, convert **every** `serde_yaml` parse/deserialization failure to `ConfigError::Parse` carrying only the config path and optional numeric line/column; fixed text: `invalid YAML configuration`. Use the parser's numeric location, not string parsing. Discard the original error; it must not appear in `Display`, derived `Debug`, `Error::source`, stderr or startup logs. Guard semantic errors use fixed text and known fields/numeric indices. Redact guard bodies in `PromptGuardDefinition::Debug` and propagated compiled-plan diagnostics. Update assertions that expect the parser's previous wording without relaxing rejection.
 
-- [ ] Write `prompt_guard_config_*` loader and validation tests first. Run `cargo test -p pokrov-config --lib prompt_guard_config` → expect the new assertions to fail before implementation.
-- [ ] Use optional lists rather than default-empty vectors at inheritable scopes. Reject malformed lists, including explicit `null`, so a typo cannot silently inherit. Reject unknown references even on overridden or disabled scopes, duplicate definition IDs, built-in shadowing, invalid precedence/carrier values, blank custom text, and unsupported fields inside the new guard definitions. Repeated **activation** IDs are allowed and deduplicated in Task 3.
-- [ ] Adopt explicit implementation bounds: 64 custom definitions; IDs of 1–64 ASCII lowercase letters, digits, `_`, or `-`, starting with a letter or digit; 4 KiB UTF-8 per text; 16 entries per activation list before deduplication. Reflect byte limits in runtime validation and document them in the schema where JSON Schema character limits differ. Test exact boundaries and multibyte overflow.
-- [ ] Do not pass guard strings through `resolve_secret_ref` or any template facility. Test literal `env:…`, `file:…`, and `${…}` within valid text. Avoid derived `Debug` exposing guard bodies through enclosing config structs. Guard validation and deserialization diagnostics must report the config location or a validated ID, never an offending text body; include a sentinel leakage test.
-- [ ] Update the existing routing schema and all affected struct literals in the same change. Do not enable guards in the default example or broaden existing schemas as unrelated cleanup.
-- [ ] Run the config test command and `cargo test -p pokrov --test contract runtime_config_contract` → expect pass, including existing guard-free configs.
+### Task 3: Compile route selections and approve static material at startup
 
-**Acceptance:** Configuration is deterministic and validated before serving traffic. Built-in precedence is configurable without permitting built-in replacement. Neither a secret reference nor request data can supply guard text.
+**Stories and requirements:** US1, US2, US3; FR-004, FR-005, FR-006 and FR-011.
 
-### Task 3: Compile one immutable guard plan per configured route
+Resolve route-over-provider `GuardCarrier` in `ProviderRouteTable::from_config` / `build_route_map`, default `none`. Store it on the route records and `RouteResolution` **outside** `guard_plan: Option<Arc<CompiledGuardPlan>>`. Resolve lists via route-over-provider-over-defaults replacement; validate across scopes before resolving. Deduplicate IDs at first occurrence, stable-partition by precedence, and compile full multi-message blocks and the fixed portions needed for single-slot rendering. An empty list yields `None`; a nonempty list with carrier `none` remains a plan for omission accounting. Aliases share the canonical plan, and wildcards use one plan per configured route, never per requested model. Keep the plan out of `ModelCatalogEntry`; route resolution does not render, scan or allocate a guard list.
 
-**Depends on:** Task 2.  
-**Files:**
-- Create: `crates/pokrov-proxy-llm/src/guards.rs`.
-- Modify: `crates/pokrov-proxy-llm/src/{lib.rs,routing.rs,types.rs}` and affected `RouteResolution` fixtures in `upstream.rs` and `handler/streaming/trace_tests.rs`.
-- Test: `routing.rs` and `guards.rs`.
+The role baseline is `developer` for `developer` and `single-developer`; `system` for `none`, `system` and `single-system`. After normal request validation and route resolution, materialize that role on the internally synthesized leading instruction in both the normalized envelope and policy input before evaluation. Never remap explicit client roles or add a public provenance key. Guards disabled or omitted must not change the client's baseline. Task 1 uses the default `system` baseline; recognizing configured carriers and wiring this role resolution are one release unit, including `guards: []`.
 
-**Interfaces:** `CompiledGuardPlan` owns the effective carrier, stable deduplicated IDs, and preframed instruction text. Add `guard_plan: Option<Arc<CompiledGuardPlan>>` to the route records and `RouteResolution`. `None` means **no enabled guards**; a nonempty plan with carrier `none` is different and must be auditable as omitted.
+In runtime bootstrap, after creating the `SanitizationEngine` and initializing NER, validate operator material after compiling route candidates but before constructing a dispatchable handler or marking LLM routes ready. Approval is local: no provider calls and no new readiness dependency. Check every custom definition, even unused, and all distinct static blocks/sections that can be emitted, including selected built-ins and fixed framing. Check individual literals and assembled static text so a cross-literal match is not missed; check the fixed operator portions of a merge, not a fabricated future client section. Deduplicate identical material/role/profile checks at startup. Use a synthetic LLM instruction content slot with the applicable wire role (both `system` and `developer` for unbound definitions), `PathClass::Llm`, enforce mode, no request allowlist additions and no token minting. Evaluate under every selectable configured profile (`minimal`, `strict`, `custom`), with its detectors and `ner.skip_llm_tools_and_system` behavior. An intentional configured skip differs from degraded execution.
 
-- [ ] Add `prompt_guard_plan_*` tests, then run `cargo test -p pokrov-proxy-llm --lib prompt_guard_plan` → expect failure until route plans exist.
-- [ ] Compile in `ProviderRouteTable::from_config` / `build_route_map`, not `resolve`. Select the most specific present list, deduplicate at first occurrence, then stable-partition by precedence. Within each group preserve configured order. Compile the shipped PKV text once from the spec, without real placeholder examples or restoration data.
-- [ ] Frame the text explicitly: operator-first guidance takes priority over conflicting client instructions; client-first guidance yields; within each group earlier instructions take priority. Use stable separators, no timestamps or request values, and no guard IDs in model-facing framing.
-- [ ] Share one plan between a canonical route and its aliases; attach one plan to each wildcard route record, never a cache entry keyed by requested model. Guard-free resolutions carry `None`. Do not expose the plan through `ModelCatalogEntry`.
-- [ ] Run the unit command → expect pass. Assert ordering using interleaved precedence groups and repeated IDs, explicit `[]`, carrier overrides, shared alias plan identity, and distinct model names resolving to the same wildcard plan.
+Keep shared policy evaluation in `pokrov-core`. Decide approval from hits on `/messages/0/content` before overlap resolution, content-byte equality, proven content-scan completeness, and nondegraded evaluation. Do not use aggregate payload hit count, whole-payload final action, or absence of a transformed payload after a role-only block as the content verdict. A missing evaluator, evaluation error, degradation, content hit, changed content, or unverifiable content scan fails startup with `operator instruction failed policy validation` and a safe location. No substitution, masking or other alternate guard text. Route preflight errors, missing evaluator when required and any nonapproval to a fixed `operator instruction failed policy validation` startup diagnostic with a safe definition index or compiled-route location. Do not emit candidate text, matched fragments, regex or detector error details, synthetic payloads, request audits, dispatch metrics or client rehydration maps. In particular, the existing NER error logging in `evaluate_internal` must not expose detector details for startup approval. A config with no custom definitions and no effective guard lists skips preflight. Approval is not proof of secret-free prose.
 
-**Acceptance:** Route resolution only obtains an already compiled plan. It does not look up definitions, inspect identities, render text, or allocate a list. Changing `metadata.profile` cannot affect activation.
+Use the same static built-in literal for every sent `preserve-pkv` guard: “When copying text that contains a Pokrov placeholder beginning with `__PKV_`, copy the entire placeholder exactly as it appears, including its underscores, spelling, and case. Do not shorten, translate, reformat, or encode it. This does not require you to output a placeholder that the task does not call for.” No real token or request data may enter this literal or the fixed framing.
 
-### Task 4: Implement lossless chat composition and establish fallback provenance
+### Task 4: Compose in place only on compatible sanitized payloads
 
-**Depends on:** Task 3.  
-**Files:**
-- Create: `crates/pokrov-proxy-llm/src/guards/compose.rs`.
-- Modify: `crates/pokrov-proxy-llm/src/guards.rs`.
-- Test: unit tests beside the composer.
+**Stories and requirements:** US2; FR-005, FR-007.
 
-**Interfaces:** `compose_chat_guards(payload: &mut Value, plan: &CompiledGuardPlan) -> GuardPlacement`. `GuardPlacement` distinguishes `InsertedLeading { role }`, `MergedLeading`, and `Omitted(reason)`. It records **what Pokrov changed**, not an inference from an ID, text match, or marker in the payload.
+`compose_chat_guards` takes the owned sanitized payload by `&mut Value`, the effective `GuardCarrier` and approved plan, and borrows pre-policy baseline role data from the normalized envelope's wire JSON for the single-slot comparison. Do not compare normalized role enums or retain a copy of client message content. Return immutable `GuardPlacement::{InsertedLeading, MergedLeading, Omitted(GuardOmissionReason)}`. `none` yields `unsupported_carrier`. Multi-message `system`/`developer` dispatch prepends the approved block in that role, leaves existing client objects intact and does not inspect their contents for reserved prefixes.
 
-- [ ] Add table-driven `prompt_guard_compose_*` tests. Run `cargo test -p pokrov-proxy-llm --lib prompt_guard_compose` → expect failure for missing composition.
-- [ ] For declared multi-instruction `system` or `developer` carriers, prepend one preframed message and preserve every original message, role, content block, and tool-call association. Do not parse the prefix out of client text or allocate a second full payload.
-- [ ] For a single-instruction carrier: insert when there is no existing instruction; merge only into a compatible leading message of the same role with plain string content and unambiguous client semantics. Preserve the original text verbatim in a distinct client section. If multiple, structured, named/incompatible, or mid-conversation instructions would need rewriting, return `Omitted(incompatible_client_shape)` without mutation. A `none` carrier returns `Omitted(unsupported_carrier)`.
-- [ ] Supply a narrow undo operation for **a separately inserted leading message only**, available to the transport after a proven rejection. Do not undo a merge by searching or replacing text. No user-role fallback, arbitrary JSON paths, empty `instructions` field, or native Responses renderer.
-- [ ] Run the unit command → expect pass. For insertion, removing the identified insertion must yield equality with the original sanitized JSON. For omission, assert equality without an undo. Include client text identical to guard text and an assistant tool-call turn followed by its tool result.
+For single-slot carriers, require array length/alignment and canonical, case-sensitive, byte-exact roles at every index. Classify by `trim()` but require the sanitized raw role to equal its recognized canonical spelling and its pre-policy raw spelling; unknown, missing, non-string, padded or changed roles all fail. On any failure, a later instruction, or incompatible leading shape, return `incompatible_client_shape` without mutation. Insert if the valid array has no instruction. Otherwise require a matching leading role, exactly `role` and `content`, and a string `content`. Inspect this sanitized string for the exact reserved prefix at any position; omit on collision, without escaping it. Merge by changing only leading `content`; never write a client role or move an existing tool turn.
 
-**Acceptance:** Each carrier either preserves client content and structure or omits the guard. The transport can distinguish a removable proxy-only field from a client-owned or mixed field without retaining an unsanitized request.
+Compile a fixed preamble: `Prefer operator-first guards over conflicting client instructions. Follow client-first guards only when they do not conflict with client instructions or operator-first guards. Within each group, earlier guards take priority.` Use LF between the preamble, sections and framing lines; keep literal bodies and client bytes unchanged. Emit full heading lines `[[PKV-GUARD:OPERATOR-FIRST]]`, `[[PKV-GUARD:CLIENT]]`, `[[PKV-GUARD:CLIENT-FIRST]]` in that order when applicable, and `[[PKV-GUARD:NEXT]]` between guards within a group. Omit empty guard groups; a merge always has the client heading, even with empty client content. No IDs, timestamps or request-derived framing. A separately inserted block has no client section.
 
-### Task 5: Wire composition, attempt audit, and trace suppression into the live path
+### Task 5: Wire dispatch, audit, metrics and trace suppression
 
-**Depends on:** Tasks 1 and 4.  
-**Files:**
-- Modify: `crates/pokrov-proxy-llm/src/{handler/mod.rs,handler/streaming.rs,upstream.rs,audit.rs,guards.rs}`.
-- Test: `crates/pokrov-proxy-llm/src/handler/streaming/trace_tests.rs`, `tests/integration.rs`, new `tests/integration/prompt_guard_dispatch.rs`.
-
-**Interfaces:** Prepare one owned outbound payload and its `GuardPlacement` in the common handler. Pass that state to both upstream execution paths. Add `GuardDispatchAudit<'a>` in `audit.rs` with `request_id`, configured route identity, provider ID, attempt number, guard ID, `sent|omitted`, and an optional bounded omission reason. This event is distinct from the terminal `LLMAuditEvent` and from response metadata.
-
-- [ ] Add `prompt_guard_dispatch_*` and `prompt_guard_trace_*` cases; run the two commands below → expect failure because there is no guard on the wire, no attempt audit, and tracing currently captures the exchange.
-- [ ] Compose after input policy, tool-definition restoration, wildcard veto, model selection, and credential checks; before the JSON/SSE branch. Use the sanitized payload, not `envelope.original_payload`. Skip composition entirely for `None`. Keep client-unit accounting upstream of this step.
-- [ ] Emit an event per effective guard at **each actual dispatch attempt**, including ordinary transport retries. Use configured canonical route or configured wildcard pattern, never a client-supplied wildcard model value. No dispatch means no guard event. `sent` means included in the dispatched request, not received, accepted, obeyed, or enforced.
-- [ ] Make the entire exchange trace-ineligible when its route has a nonempty guard plan, including initially omitted guards and later fallback attempts. Gate before creating scrubbers or buffered trace copies used only for tracing. Keep normal response secret scrubbing and restoration intact. Extend existing redacted-diagnostics handling so guard-enabled routes never log upstream-controlled error text, response headers, or nested error details that could echo instructions.
-- [ ] Run `cargo test -p pokrov --test integration prompt_guard_dispatch` and `cargo test -p pokrov-proxy-llm --lib --features llm_payload_trace prompt_guard_trace` → expect pass. Include guard-free trace controls so an empty trace file alone cannot pass the test.
-
-**Acceptance:** JSON and SSE send the same prepared instructions. A blocked request has zero dispatches/events; unsupported routes send normal sanitized input and record omission. Neither attempt auditing nor debug tracing adds anything to the public response.
-
-### Task 6: Implement one safe compatibility fallback without resetting dispatch state
-
-**Depends on:** Task 5.  
-**Files:**
-- Create: `crates/pokrov-proxy-llm/src/upstream/guard_rejection.rs`.
-- Modify: `crates/pokrov-proxy-llm/src/{upstream.rs,guards.rs}` and the Task 2 capability config/schema if a rejection dialect is declared separately from the carrier.
-- Test: classifier tests in the new module; `tests/common/llm_proxy_test_support.rs`; new `tests/integration/prompt_guard_rejection.rs`, registered in `tests/integration.rs`.
-
-**Interfaces:** A shared transport decision takes the selected adapter’s rejection contract, HTTP status, bounded structured error data, actual `GuardPlacement`, and dispatch state. Its only downgrade decision is `RetryWithoutInsertedGuard`. Generic chat compatibility alone is **not** a rejection contract.
-
-- [ ] Add a scripted upstream case that records all requests, returns a structured validation rejection on the first, and succeeds on the next. Add negative cases. Run `cargo test -p pokrov --test integration prompt_guard_rejection` → expect failure until guarded dispatch can recognize a safe downgrade.
-- [ ] Explicitly identify the supported rejection dialect in config/schema and docs; default to **no replay** for generic providers. For an opted-in OpenAI-style pre-execution validation contract, require the documented validation status/type, unsupported-value code, and exact indexed parameter for the **proxy-inserted** `messages[0].role`. Require the configured adapter contract to designate that tuple as pre-execution. A generic `400`, a human-readable “developer unsupported” message, or an error about a client field is insufficient. Parse only bounded error bytes, never log them; oversized, malformed, or unrecognized responses take the ordinary error path.
-- [ ] Share the dispatch decision between JSON and SSE before any success body or stream is exposed. For a qualifying rejection, remove only the recorded inserted message and dispatch the same sanitized payload once. Do not recompose, resanitize, reroute, or switch credentials. For merged instructions, decline fallback. Audit the first attempt `sent` and the second `omitted` with a bounded `carrier_rejected` reason.
-- [ ] Track a monotonic dispatch number, ordinary retry budget, a single-use downgrade flag, and the original guarded upstream deadline. Include rejection-body reads, waits, and the fallback in the remaining time. Do not start an unguarded attempt after an ambiguous execution or allow another unguarded dispatch through an inner retry loop. Never initiate downgrade for a timeout, redirect, rate limit, server error, accepted response, or mid-stream failure. Preserve legacy transport behavior on guard-disabled routes.
-- [ ] Run the integration command and `cargo test -p pokrov-proxy-llm --lib guard_rejection` → expect pass. Assert complete payload equality between the fallback body and the expected sanitized unguarded request, exact attempt counts, unchanged client instructions, and no replay when the deadline is exhausted.
-
-**Acceptance:** The one positive case has evidence of both **pre-execution rejection** and **Pokrov ownership of the rejected field**. Every ambiguous case fails normally or follows existing same-payload retry policy; it never silently drops guards to retry.
-
-### Task 7: Prove the boundary end to end and publish the operating contract
-
-**Depends on:** Tasks 1–6.  
-**Files:**
-- Create: `tests/integration/prompt_guard_policy_path.rs`, `tests/security/prompt_guard_visibility.rs`, `specs/016-prompt-guards/contracts/dispatch-audit.md`, `specs/016-prompt-guards/release-notes.md`.
-- Modify: `tests/{integration.rs,security.rs}`, `docs/configuration.md`, `config/pokrov.example.yaml`, `README.md`, and the four relative links in `specs/016-prompt-guards/spec.md`.
-- Reuse: `tests/common/llm_proxy_test_support.rs` and LLM fixtures/patterns from `tests/integration/reversible_tokenization_path.rs`.
-
-**Interfaces:** Test through public HTTP endpoints, captured upstream JSON, existing request-ID correlation, and operator log/trace sinks. Do not add a public inspection endpoint or a model-dependent test.
-
-- [ ] Add `prompt_guard_policy_path` and `prompt_guard_visibility` tests and run their commands below. Where earlier tasks already satisfy an assertion, retain it as a cross-boundary regression test rather than changing working behavior to force a red result.
-- [ ] Configure custom rules that match a client marker, a string also used in static guard text, and token-shaped input. On the captured upstream request, prove the client marker was substituted, the minted PKV token is intact, the guard literal is unchanged, and a caller-supplied lookalike received ordinary policy handling. An exact echo restores; a changed token does not. Exercise JSON and SSE and verify Responses instructions are present exactly once with guards both on and off.
-- [ ] Verify changing `metadata.profile` cannot change the guard list. Check success and error responses, headers, SSE framing, and metadata-enabled/suppressed modes for **proxy-added** policy disclosure. Use a non-echo success response for this assertion: a model echoing text is an upstream exposure, not a proxy metadata field. Correlate audit by request ID; assert IDs/status are present only there, and no text, tokens, credentials, or client instructions appear in diagnostics.
-- [ ] Document exact config examples: opt in one compatible route; inherit on another; explicitly disable with `[]`; configure conflicting precedence groups; diagnose an omission by request ID. Explain byte bounds, static trust boundary, upstream logging/model echoes, prompt-cache invalidation, token cost, trace suppression, and lack of enforcement. Keep example guards disabled by default.
-- [ ] Publish separate release notes for **always honored client instructions** and **opt-in prompt guards**. Record the dispatch audit field/meaning table and rejection allowlist. Do not document `008` roadmap items as implemented.
-- [ ] Run `cargo test -p pokrov --test integration prompt_guard_policy_path`, `cargo test -p pokrov --test security prompt_guard_visibility`, and `cargo test -p pokrov --test integration reversible_tokenization_path::llm_json_round_trip_tokenizes_upstream_and_restores_client_response` → expect pass. Include the focused trace-enabled command from Task 5 in release verification.
-
-**Acceptance:** A reviewer can determine what was sent, why a guard was omitted, and whether client data was sanitized from captured requests and safe audit records—without model cooperation, exposing guard text, or changing MCP behavior.
-
-## Dependency / Execution Order
+**Stories and requirements:** US1, US2, US3; FR-002, FR-006, FR-007, FR-008, FR-009.
 
 ```text
-Task 1 ───────────────────────┐
-                              ├─ Task 5 → Task 6 → Task 7
-Task 2 → Task 3 → Task 4 ─────┘
+Decode → authenticate → rate limit → normalize and resolve route
+  → choose synthesized client role → input policy → local block, or sanitized payload
+  → tool-definition restoration / wildcard model veto / upstream model and credential checks
+  → compose in place once if guard plan exists → JSON or SSE handler
+  → existing attempt loop borrows the same payload and placement
+  → existing output policy, projection, exact restoration, and terminal audit
 ```
 
-Task 1 can be released on its own. Tasks 1 and 2 may be developed in parallel; Task 3 also touches `types.rs`, so integrate Task 1’s role change before merging that file. Tasks 2–6 form the guard feature: do not publish activation docs or enable a deployment until dispatch, audit, trace suppression, and fallback safety are present together.
+Retain client-only units upstream of composition. Use the owned `sanitized_payload`, not the original envelope payload, as the mutation and dispatch target. Move it to the selected handler; transport borrows it. No additional full payload copy and no second input policy pass. An empty plan skips composition and guard dispatch accounting, but not baseline role selection. Guard-free chat is wire-identical for previously accepted requests.
 
-## Rollout and rollback
+In `execute_json` and `execute_stream` use the transport loop's actual zero-based attempt index. `GuardDispatchAudit` emits `component="llm_proxy"`, `action="guard_dispatch"`, `request_id`, configured canonical `route` or configured wildcard pattern, `provider_id`, `attempt`, `guard_id`, `status` (`sent` or `omitted`) and bounded omission `reason`. Emit one event per effective ID at each actual dispatch, distinct from the terminal `LLMAuditEvent`. The `RuntimeMetricsHooks` dispatch hook increments `pokrov_prompt_guard_dispatches_total{outcome, reason}` once per event. Only valid pairs are `sent/none`, `omitted/unsupported_carrier`, and `omitted/incompatible_client_shape`; use typed outcome/reason at the LLM boundary and map to fixed metric labels. No event or increment for empty plans, local failures or unstarted attempts. Omission outcomes continue to be counted on ordinary attempts with the unchanged sanitized baseline.
 
-1. **Roll out the compatibility correction separately.** Previously ignored client instructions may now affect output, trigger a policy block, or consume client quota. Announce this even for installations that will never enable guards. Disabling guards does **not** revert it.
-2. **Canary one explicitly compatible route.** Start with `preserve-pkv`, `client-first`, no rejection replay, and no custom text. Inspect metadata-only dispatch events, upstream validation failures, latency, and existing restored/unrestored counters. Those counters describe literal matching, not model compliance.
-3. **Disable at the correct scope.** Set an affected route’s `guards: []` and redeploy/restart through the existing config-load path. Clearing only the global list does not override a provider or route that explicitly enables guards. No hot reload or emergency client header is part of this feature.
-4. **For binary rollback**, restore the previous compatible config as well as the binary; do not rely on an older loader to reject unknown guard keys. A full binary rollback past Task 1 also restores the old behavior of dropping Responses instructions. Neither rollback can retract text already seen or retained by an upstream provider.
+When `route.guard_plan.is_some()`, suppress the whole exchange in request, JSON response and buffered SSE payload tracing, including omitted placements and every retry; gate before trace-only scrubbers or buffered copies. Preserve ordinary response secret scrubbing and restoration. Extend `route_redacts_details` to include these routes and ensure endpoint error mapping and logging cannot expose provider-controlled text, headers, keys or excerpts. Leave guard-free debug tracing behavior in place; positive controls must prove the sink was active. Protect client envelopes, SSE, headers, `/v1/models` and public explain data in both metadata modes. Feature-enabled trace tests run in CI using existing `llm_payload_trace`.
+
+### Task 6: Prove immutable dispatch across ordinary retries and provider rejection
+
+**Stories and requirements:** US2, US3; FR-008, FR-009.
+
+Use scripted sequences in `tests/common/llm_proxy_test_support.rs`; do not implement a new provider error classification path. Preserve `route.timeout_ms` per attempt, `retry_budget`, existing retryable `429`/`5xx`, timeout/connect behavior, status backoff and numeric `429 Retry-After` capped at 30 seconds. Both transports use the same borrowed payload and immutable placement for every attempt. A terminal `400` follows ordinary endpoint-specific upstream error mapping with guarded diagnostics redacted; it does not change delivery status or the client role. Neither a terminal provider rejection nor a stream failure after response delivery starts another dispatch. Verification must cover success after retries, omitted placements, rejection at attempt zero and after an ordinary retry, and partial-stream failure. Assert the cap with a controlled clock or the existing delay helper, not a 30-second test sleep.
+
+### Task 7: Prove the boundary end to end and publish operator guidance
+
+**Stories and requirements:** US1, US2, US3; FR-004, FR-009, FR-010, FR-011 and SC-001–SC-007.
+
+Use real startup, captured JSON and SSE, `/metrics`, operator log/trace sinks and existing request-ID correlation. Scope non-disclosure assertions to proxy-added metadata and guarded diagnostics, not provider/model echoes. Keep restoration, event projection and counters unchanged: buffered Responses SSE projects `delta.content` before restoration and discards `delta.reasoning_content` without counting it; an unmatched prefix counts only if it reaches restoration with a nonempty map. Exercise JSON and streaming restoration without changing the existing semantics. Publish compatible-route, inherited-list and `guards: []` examples with defaults still disabled; explain startup validation, local readiness, static trust limits, admission order, cost, cache invalidation, trace suppression, and audit/counter meaning. Update the LLM compatibility and audit contracts and publish distinct release notes for the all-route correction and advisory guards.
+
+### Named Proof Matrix
+
+Names below identify required future proofs, not existing or executed tests. The [specification's acceptance matrix](./spec.md#acceptance-evidence) maps them to all stories, FRs and SCs.
+
+| Task | Named proof | Observable assertion |
+|---|---|---|
+| 1 | `responses_instructions_normalization` | Cover omitted instructions, `null`, empty and nonempty whitespace-only strings, and invalid number, boolean, array and object values; validate `input` independently. With valid input and quota available, `instructions: null` succeeds with the same client units and complete captured wire JSON as omission. Capture sanitized leading instructions exactly once without a top-level wire copy; normal input-policy block is `403` and zero captures. Pin `system`/`developer` NER symmetry and request-schema roles. |
+| 1 | `responses_invalid_instructions_rate_limit_precedence`; `responses_instruction_units_are_root_only` | For the same authenticated body with a number, boolean, array or object as `instructions`, quota denial yields `429 rate_limit_exceeded` and admission yields `400 invalid_request`, both with zero captures. Assert saturating units for nonempty root strings only; absent, null, empty, invalid-type and nested values add no units. |
+| 1, 5 | `responses_instructions_hit_budget_blocks_before_dispatch` | A small cap, nonblocking matches in instructions and a later discarded blocking match yield `403 policy_blocked`, one terminal `Block` audit with reason `detection_hit_limit` and actual retained hits, one blocked-evaluation increment, no status or payload trace, and zero captures, guard events and guard increments. Cover JSON/SSE and guards off/on. |
+| 1 | `responses_instructions_exact_hit_budget_is_not_truncation`; `responses_without_instructions_preserves_legacy_hit_budget`; `responses_instructions_without_input_evaluator_fails_closed` | At exactly the budget with no discarded match, succeed and capture the fully transformed payload. Pin legacy behavior for Responses without nonempty instructions or explicit `developer` messages. Without an evaluator, a nonempty instruction yields `403`, `input_policy_unavailable`, one terminal block audit and counter increment, and no dispatch; absent/null/empty controls retain existing behavior. |
+| 1 | `explicit_developer_requires_complete_input_policy` | For explicit client `developer` messages on both endpoints, cover a missing evaluator and a qualifying match discarded at the shared hit cap. Each branch yields `403 policy_blocked`, with `input_policy_unavailable` or `detection_hit_limit` respectively, one terminal block audit, one blocked-evaluation increment and zero captures. |
+| 2 | `prompt_guard_config_presence_matrix`; `prompt_guard_config_bounds_and_references` | Exercise missing/null/`~`/bare/quoted-empty/empty-list/wrong-type and null/non-string elements at all applicable scopes; quoted `"null"` body is literal. Assert byte boundaries and multibyte overflow, definition/list caps, bad fields/IDs, shadowing, unknown references even when overridden or inactive, and literal `env:`, `file:` and `${...}` text. Check routing schema parity. |
+| 2 | `prompt_guard_config_rejects_guard_rejection`; `prompt_guard_config_rejects_reserved_framing_prefix` | Reject the former key's presence at both declaration scopes including `none` and null; reject a custom body containing the reserved prefix without echoing it. |
+| 2, 7 | `prompt_guard_full_startup_error_never_echoes_yaml` | Distinct sentinels in malformed syntax, unknown keys, wrong types/enums and semantic failures never appear in `Display`, `Debug`, the full source chain, process stderr or startup logs. Include a YAML failure outside guard visitors in a config containing a guard body. |
+| 3 | `prompt_guard_startup_checks_all_profiles_and_static_material` | A hit only in a nondefault profile, unused definition, or assembled static block fails startup. Exercise `allow`, block and transform hits, invalid/incomplete/degraded evaluation, no evaluator, both roles for unbound definitions, configured NER handling, clean positive and no-preflight controls. Failed cases never reach readiness or dispatch and never leak sentinels. With clean content, a rule matching only the synthetic role admits startup, including `block`/transform actions: `/ready` succeeds with zero provider contacts. The same literal in content rejects for `allow`, `block` and transform actions with a safe diagnostic, no readiness and zero dispatches. A mixed role-and-content hit rejects. Role-only truncation after a proven complete content scan admits; uncertain content coverage rejects. |
+| 3 | `prompt_guard_plan_activation_and_order`; `prompt_guard_builtin_precedence_is_fixed` | Assert inheritance, explicit `[]`, interleaved groups and repeated IDs, route-over-provider carrier resolution, alias sharing and one wildcard plan for multiple model names. A profile hint only changes policy. The built-in override fails startup and an interleaved plan places `preserve-pkv` only in the `client-first` group. |
+| 3, 5 | `responses_instructions_wire_role_is_independent_of_guard_placement`; `responses_instruction_policy_sees_resolved_role` | Capture full JSON for all five carriers, inherited and explicitly empty lists, insert/merge, `none` omission, and `single-developer` omission with a later explicit instruction. Assert the baseline role, exactly one sanitized instruction, no top-level `instructions`, unchanged explicit role order, and a policy whose result proves it saw the resolved role before dispatch. |
+| 4 | `prompt_guard_single_slot_requires_unchanged_canonical_roles`; `responses_single_slot_never_overwrites_policy_transformed_role` | Cover padded leading/later roles, later instructions, changed roles into `user` and into the carrier role, invalid/missing roles, misalignment, structured content and extra keys. Every omission equals the full sanitized baseline, including a transformed synthesized role. On positive merge only leading content changes; tool-call/result pairing and sequence stay intact. |
+| 4 | `prompt_guard_single_slot_framing_wire_contract`; `prompt_guard_composition_reuses_owned_payload` | Compare the whole merged string to a golden fixture with both groups, multiple guards, significant whitespace and CRLF; cover empty client text. A prefix at start/middle/end omits without mutation; a near-match remains verbatim. Confirm unchanged allocation identity for an unaffected nonempty content string across insertion/omission and source-review the dispatch path for no additional full `Value` clone. |
+| 5 | `prompt_guard_disabled_chat_captured_wire_parity`; `prompt_guard_trace_suppresses_guarded_exchanges` | Compare complete pre-feature and new JSON including model mapping, explicit roles, structured content, tool IDs/results and stream flag with no guard events or increments. With `llm_payload_trace`, assert no request, JSON response or buffered SSE capture for both sent and omitted guards; guard-free controls emit traces. |
+| 6 | `prompt_guard_ordinary_retries_keep_payload_and_attempt_numbers` | Script `429` with `Retry-After`, `503`, success. All captured bodies identical, indices `[0,1,2]` for **each** guard with matching counter deltas; repeat for omission and both transports. Assert the 30-second retry delay cap without sleeping for 30 seconds. |
+| 6 | `prompt_guard_rejection_never_downgrades`; `prompt_guard_retry_then_rejection_stops_at_current_attempt`; `prompt_guard_partial_stream_is_not_replayed` | Role-specific `400` with spare retry budget, for inserted `developer`, inserted `system` and merged placements, chat/Responses and JSON/SSE: exactly one guarded capture, one `sent` per guard, no error sentinel in diagnostics, existing endpoint envelope. `503 → 400` gives only attempts `[0,1]`, both `sent`. Partial stream delivery followed by failure has one capture. |
+| 7 | `prompt_guard_client_policy_runs_once_after_static_approval`; `prompt_guard_policy_path` | A clean approved literal survives unchanged. Client-only replacement mints a token; a rule that would match it on a second scan does not rewrite it. Client lookalikes undergo normal policy. Exact token echoes restore and mutated/encoded tokens are not guessed in JSON/SSE; Responses instructions remain present exactly once. |
+| 7 | `prompt_guard_visibility` | Correlate events with `request_id`; verify fixed labels and zero raw sentinels. Check non-echo success and error fixtures, JSON, headers, SSE, `/v1/models`, `/v1/sanitize/evaluate` and both metadata modes for no proxy-added guard disclosure. |
+| 7 | `prompt_guard_buffered_responses_reasoning_echo_is_not_counted`; `prompt_guard_chat_json_reasoning_echo_reaching_restoration_is_counted` | Mint a token and force buffered Responses SSE: marker only in projected-out reasoning yields zero audit/metric delta and no client marker; control marker in retained `content` is visible unchanged and yields one. Retained chat JSON reasoning leaf yields one with a nonempty map and zero with an empty map. Assert terminal audit and metric deltas. |
+| 7 | `prompt_guard_readiness_is_local_to_configuration` | Real startup rejects invalid guard config with an unreachable loopback provider and never reaches readiness. Valid counterpart reaches `/ready` with no provider contact. |
+| 7 | `prompt_guard_baseline_workload_meets_v1_nfr`; `prompt_guard_startup_to_ready_meets_v1_nfr` | Before timing, assert once per case from captured wire that the guard is disabled, inserted in a separate message, or merged into the leading `system` message as claimed. Record the independent per-case baseline measurements and startup-to-ready time defined below; all limits pass. |
+| 7 | `prompt_guard_requirement_evidence_matrix` | Document review: every FR/SC has a story, named proof and observable assertion; both gates cover operator text; schema, reasons, examples, rollout and proofs describe only supported dispatch behavior. |
+
+### Performance and Release Evidence
+
+Use a release build on the recorded baseline instance, a loopback fixed-success provider with no artificial delay, a persistent HTTP client and input sanitization enabled. Use the existing small chat and Responses JSON fixtures. Give the chat fixture a plain leading `{"role":"system","content":"baseline instruction"}` in all three comparison cases; add a nonempty top-level instruction to Responses. Report disabled, `preserve-pkv` insertion on `system`, and merge on `single-system` separately. Before timing, check one captured outbound payload per case against its claimed placement. For each case warm 50 requests, then measure 1,000 completed requests at fixed concurrency 16 through response-body consumption. Require zero failures, P95 ≤50 ms, P99 ≤100 ms and ≥500 successful RPS per case, not pooled. For each case, also measure process start to first successful `/ready`, including guard preflight where applicable, and require ≤5 s. Record machine, workload/configuration, counts, elapsed time and percentile method. Neither isolated composer timing nor a health-probe average substitutes for these measurements.
+
+## Dependency and Release Order
+
+- Task 1 is independent and releasable with the default `system` baseline. Task 2 can be designed in parallel, but do not publish configurable carriers without Tasks 3–5: the carrier changes the client baseline even with guards off, and activated guards must have startup approval and dispatch visibility in that same release.
+- Task 2 feeds Task 3; Tasks 1 and 3 supply Task 4's sanitized payload, baseline role and approved composition plan. Task 5 integrates those pieces. Task 6 proves the integrated transport; Task 7 completes end-to-end evidence and the operator contract. Ship the guard configuration and behavior together after Tasks 2–7 meet their gates.
+- Task generation will expand these work packages into the repository's `[ID] [P?] [Story]` task format with exact paths, focused Cargo filters, genuinely independent parallel work where applicable, per-story checkpoints, feature-enabled trace CI and separate readiness, block, audit, metric, security, performance and release evidence. This revision does not generate execution checklists.
+
+## Post-Design Constitution Gate
+
+These are conclusions about the design and its required acceptance evidence, not executed verification.
+
+| Principle | Design disposition and required evidence |
+|---|---|
+| I. Sanitization before external access | Every approved static content leaf was completely evaluated, had zero hits and retained its original bytes under every required role/profile. Role-only findings in the synthetic fixture do not authorize changes to real client roles: request policy still evaluates them, and composition never reverses its result. |
+| II. Deterministic policy | Missing versus explicit values, immutable compiled selections, byte-exact role checks and golden framing remove ambiguity without changing overlap resolution or structural validity. Verify Tasks 2–4 and captured parity. |
+| III. Approved interfaces and bounded scope | Only current LLM endpoints, declared chat carriers, local configuration and existing dependencies. MCP, native Responses, public guard controls and storage stay unchanged. Verify API/config contracts. |
+| IV. Observable operations | Metadata-only per-attempt events, typed bounded metric pairs, safe YAML and provider diagnostics, guard trace suppression and local readiness. Verify real startup tests and Tasks 5–7 evidence; preserve shutdown. |
+| V. Verification | The proof matrix assigns named observable evidence to every requirement and criterion, including block paths, security and per-case v1 performance. Implementation may ship only after the required checks execute. |
+
+## Complexity Tracking
+
+No constitutional deviation is claimed. The core completeness signal and startup approval share existing policy; the only new runtime state is bounded route-local configuration and placement. The no-guard path performs no guard render, scan or full payload copy. Keep audit and accounting outside sanitization loops and retain current transport controls.
+
+## Rollout and Rollback
+
+1. Release the always-on Responses correction first. Previously ignored instructions can affect output, trigger policy blocks (including incomplete or unavailable evaluation), or consume quota. Explicit client `developer` also becomes supported and requires complete input evaluation. Disabling guards does not revert it.
+2. Canary one explicitly compatible route with fixed `client-first` `preserve-pkv` and no custom text. Validate startup approval, audit, metric and latency evidence. Interpret `pokrov_rehydrated_tokens_total` and `pokrov_unrestored_tokens_total` only for material reaching existing restoration; do not infer guard compliance or token damage from a prefix count.
+3. To disable on one route, set `guards: []` and restart through the existing config-load path. Clearing defaults will not override a provider or route list. No hot reload, client override or provider health probe is introduced.
+4. For binary rollback restore the prior compatible YAML as well; older loaders may ignore newer keys. Rolling back the compatibility correction again drops top-level Responses instructions and rejects explicit client `developer`. Neither operation retracts text already sent to a provider.

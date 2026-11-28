@@ -18,6 +18,10 @@ mod mcp_auth_validation;
 mod mcp_block_before_execution;
 #[path = "security/mcp_metadata_leakage.rs"]
 mod mcp_metadata_leakage;
+#[path = "security/prompt_guard_startup.rs"]
+mod prompt_guard_startup;
+#[path = "security/prompt_guard_visibility.rs"]
+mod prompt_guard_visibility;
 #[path = "common/mcp_test_support.rs"]
 pub mod mcp_test_support;
 #[path = "security/rate_limit_metadata_leakage.rs"]

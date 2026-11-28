@@ -18,6 +18,12 @@ use crate::{
     rate_limit::RateLimitConfig,
 };
 
+// Guard rules cover definition text, activation references and scope limits;
+// they are kept separate from provider and route validation.
+mod guards;
+
+pub(crate) use guards::validate_guard_config;
+
 pub fn validate_runtime_config(config: &RuntimeConfig, path: &Path) -> Result<(), ConfigError> {
     let mut issues = Vec::new();
 
@@ -551,6 +557,8 @@ fn validate_llm(config: Option<&LlmConfig>, issues: &mut Vec<ValidationIssue>) {
     let Some(config) = config else {
         return;
     };
+
+    validate_guard_config(config, issues);
 
     if config.providers.is_empty() {
         issues.push(ValidationIssue::new("llm.providers", "must contain at least one provider"));

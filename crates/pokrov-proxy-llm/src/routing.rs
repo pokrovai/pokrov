@@ -2,17 +2,22 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use http::{header::{HeaderName, HeaderValue}, HeaderMap};
 use pokrov_config::{
-    model::{LlmConfig, LlmProviderConfig, LlmRouteConfig},
-    normalize_model_key, wildcard_model_prefix, UpstreamAuthMode,
+    model::{GuardCarrier, GuardIdList, LlmConfig, LlmProviderConfig, LlmRouteConfig},
+    normalize_model_key, UpstreamAuthMode,
 };
 
 use crate::{
     errors::LLMProxyError,
+    guards::CompiledGuardPlan,
     types::{
         RouteMatchKind, RouteResolution, SelectedUpstreamCredential, UpstreamCredentialOrigin,
         CHAT_COMPLETIONS_UPSTREAM_PATH,
     },
 };
+
+mod build;
+mod guards;
+use build::build_route_map;
 
 #[derive(Debug, Clone)]
 struct ProviderRecord {
@@ -25,14 +30,21 @@ struct ProviderRecord {
     timeout_ms: u64,
     retry_budget: u8,
     usable: bool,
+    guards: Option<GuardIdList>,
+    guard_carrier: Option<GuardCarrier>,
 }
 
 #[derive(Debug, Clone)]
 struct RouteRecord {
     provider_id: String,
+    /// Index in the configured route list, used only for safe startup
+    /// diagnostics. Never model- or client-facing.
+    config_route_index: usize,
     canonical_model: String,
     match_kind: RouteMatchKind,
     output_sanitization: bool,
+    guard_carrier: GuardCarrier,
+    guard_plan: Option<Arc<CompiledGuardPlan>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,9 +64,14 @@ pub struct ModelCatalogEntry {
 #[derive(Debug, Clone)]
 struct WildcardRouteRecord {
     provider_id: String,
+    /// Index in the configured route list, used only for safe startup
+    /// diagnostics. Never model- or client-facing.
+    config_route_index: usize,
     prefix: String,
     pattern: String,
     output_sanitization: bool,
+    guard_carrier: GuardCarrier,
+    guard_plan: Option<Arc<CompiledGuardPlan>>,
 }
 
 #[derive(Debug, Clone)]
@@ -139,6 +156,8 @@ impl ProviderRouteTable {
                 route.match_kind,
                 None,
                 route.output_sanitization,
+                route.guard_carrier,
+                route.guard_plan.clone(),
             );
         }
 
@@ -156,6 +175,8 @@ impl ProviderRouteTable {
                 RouteMatchKind::Wildcard,
                 Some(wildcard.pattern.clone()),
                 wildcard.output_sanitization,
+                wildcard.guard_carrier,
+                wildcard.guard_plan.clone(),
             );
         }
 
@@ -170,6 +191,8 @@ impl ProviderRouteTable {
         match_kind: RouteMatchKind,
         matched_pattern: Option<String>,
         output_sanitization: bool,
+        guard_carrier: GuardCarrier,
+        guard_plan: Option<Arc<CompiledGuardPlan>>,
     ) -> Result<RouteResolution, LLMProxyError> {
         let provider = self.providers.get(provider_id).ok_or_else(|| {
             LLMProxyError::route_unavailable(
@@ -199,6 +222,8 @@ impl ProviderRouteTable {
             timeout_ms: provider.timeout_ms,
             retry_budget: provider.retry_budget,
             output_sanitization,
+            guard_carrier,
+            guard_plan,
             stream_sanitization_max_buffer_bytes: self.stream_sanitization_max_buffer_bytes,
         })
     }
@@ -290,6 +315,8 @@ fn build_provider_map(
                 timeout_ms: provider.timeout_ms,
                 retry_budget: provider.retry_budget,
                 usable,
+                guards: provider.guards.clone(),
+                guard_carrier: provider.guard_carrier,
             },
         );
     }
@@ -317,131 +344,6 @@ fn warn_invalid_provider_header(provider_id: &str, header_name: &str) {
         header_name = header_name,
         "resolved provider auth header is invalid; provider marked unavailable"
     );
-}
-
-fn build_route_map(
-    config: &LlmConfig,
-    providers: &BTreeMap<String, ProviderRecord>,
-) -> Result<
-    (
-        BTreeMap<String, RouteRecord>,
-        Vec<WildcardRouteRecord>,
-        Vec<ModelCatalogEntry>,
-    ),
-    LLMProxyError,
-> {
-    let mut routes = BTreeMap::new();
-    let mut wildcard_routes = Vec::new();
-    let mut catalog = Vec::new();
-
-    for route in config.routes.iter().filter(|route| route.enabled) {
-        let Some(provider) = providers.get(&route.provider_id) else {
-            continue;
-        };
-
-        let output_sanitization =
-            route.output_sanitization.unwrap_or(config.defaults.output_sanitization);
-
-        // Config validation already enforces the wildcard shape; keep the
-        // shared parser here so a malformed pattern can never match by accident.
-        if route.model.contains('*') {
-            let Some(prefix) = wildcard_model_prefix(&route.model) else {
-                return Err(LLMProxyError::alias_conflict(
-                    "system",
-                    format!(
-                        "wildcard route model '{}' must be a single trailing '*' with no whitespace before it",
-                        route.model
-                    ),
-                ));
-            };
-
-            wildcard_routes.push(WildcardRouteRecord {
-                provider_id: route.provider_id.clone(),
-                prefix: normalize_model_key(prefix),
-                pattern: route.model.clone(),
-                output_sanitization,
-            });
-            continue;
-        }
-
-        let canonical_model = route.model.clone();
-        let canonical_key = normalize_model_key(&canonical_model);
-
-        insert_route_key(
-            &mut routes,
-            &canonical_key,
-            RouteRecord {
-                provider_id: route.provider_id.clone(),
-                canonical_model: canonical_model.clone(),
-                match_kind: RouteMatchKind::Canonical,
-                output_sanitization,
-            },
-        )?;
-
-        if provider.usable {
-            catalog.push(ModelCatalogEntry {
-                id: canonical_model.clone(),
-                canonical_model: canonical_model.clone(),
-                provider_id: route.provider_id.clone(),
-                kind: ModelCatalogKind::Canonical,
-            });
-        }
-
-        for alias in &route.aliases {
-            let alias_key = normalize_model_key(alias);
-            insert_route_key(
-                &mut routes,
-                &alias_key,
-                RouteRecord {
-                    provider_id: route.provider_id.clone(),
-                    canonical_model: canonical_model.clone(),
-                    match_kind: RouteMatchKind::Alias,
-                    output_sanitization,
-                },
-            )?;
-            if provider.usable {
-                catalog.push(ModelCatalogEntry {
-                    id: alias.clone(),
-                    canonical_model: canonical_model.clone(),
-                    provider_id: route.provider_id.clone(),
-                    kind: ModelCatalogKind::Alias,
-                });
-            }
-        }
-    }
-
-    wildcard_routes.sort_by(|left, right| {
-        right
-            .prefix
-            .len()
-            .cmp(&left.prefix.len())
-            .then_with(|| left.prefix.cmp(&right.prefix))
-    });
-    catalog.sort_by(|left, right| left.id.cmp(&right.id));
-    Ok((routes, wildcard_routes, catalog))
-}
-
-fn insert_route_key(
-    routes: &mut BTreeMap<String, RouteRecord>,
-    key: &str,
-    record: RouteRecord,
-) -> Result<(), LLMProxyError> {
-    if key.is_empty() {
-        return Err(LLMProxyError::alias_conflict(
-            "system",
-            "route model/alias cannot be empty after normalization",
-        ));
-    }
-
-    if routes.contains_key(key) {
-        return Err(LLMProxyError::alias_conflict(
-            "system",
-            format!("normalized key '{key}' collides with another enabled route"),
-        ));
-    }
-
-    routes.insert(key.to_string(), record);
-    Ok(())
 }
 
 pub fn resolve_provider_keys(config: &LlmConfig) -> BTreeMap<String, String> {
@@ -502,7 +404,8 @@ mod tests {
     use super::{select_upstream_credential, ModelCatalogKind, ProviderRouteTable};
     use crate::types::{RouteMatchKind, RouteResolution, UpstreamCredentialOrigin};
     use pokrov_config::model::{
-        LlmConfig, LlmDefaultsConfig, LlmProviderAuthConfig, LlmProviderConfig, LlmRouteConfig,
+        GuardCarrier, LlmConfig, LlmDefaultsConfig, LlmProviderAuthConfig, LlmProviderConfig,
+        LlmRouteConfig,
     };
     use pokrov_config::UpstreamAuthMode;
     use std::collections::BTreeMap;
@@ -521,6 +424,8 @@ mod tests {
                 },
                 timeout_ms: 30000,
                 retry_budget: 1,
+                guards: None,
+                guard_carrier: None,
                 enabled: true,
             }],
             routes: vec![LlmRouteConfig {
@@ -528,13 +433,17 @@ mod tests {
                 provider_id: "openai".to_string(),
                 aliases: vec!["openai/gpt-4o-mini".to_string()],
                 output_sanitization: Some(true),
+                guards: None,
+                guard_carrier: None,
                 enabled: true,
             }],
             defaults: LlmDefaultsConfig {
                 profile_id: "strict".to_string(),
                 output_sanitization: false,
+                guards: None,
                 stream_sanitization_max_buffer_bytes: 1024 * 1024,
             },
+            prompt_guards: None,
         }
     }
 
@@ -544,6 +453,8 @@ mod tests {
             provider_id: "openai".to_string(),
             aliases: Vec::new(),
             output_sanitization,
+            guards: None,
+            guard_carrier: None,
             enabled: true,
         }
     }
@@ -560,6 +471,8 @@ mod tests {
             },
             timeout_ms: 1_000,
             retry_budget: 0,
+            guards: None,
+            guard_carrier: None,
             enabled: true,
         }
     }
@@ -575,6 +488,8 @@ mod tests {
             provider_id: provider_id.to_string(),
             aliases,
             output_sanitization,
+            guards: None,
+            guard_carrier: None,
             enabled: true,
         }
     }
@@ -734,6 +649,8 @@ mod tests {
             timeout_ms: 30_000,
             retry_budget: 1,
             output_sanitization: true,
+            guard_carrier: GuardCarrier::None,
+            guard_plan: None,
             stream_sanitization_max_buffer_bytes: 1024,
         };
 
@@ -758,6 +675,8 @@ mod tests {
             timeout_ms: 30_000,
             retry_budget: 1,
             output_sanitization: true,
+            guard_carrier: GuardCarrier::None,
+            guard_plan: None,
             stream_sanitization_max_buffer_bytes: 1024,
         };
 
@@ -786,6 +705,8 @@ mod tests {
             timeout_ms: 30_000,
             retry_budget: 1,
             output_sanitization: true,
+            guard_carrier: GuardCarrier::None,
+            guard_plan: None,
             stream_sanitization_max_buffer_bytes: 1024,
         };
 
@@ -810,6 +731,8 @@ mod tests {
             timeout_ms: 30_000,
             retry_budget: 1,
             output_sanitization: true,
+            guard_carrier: GuardCarrier::None,
+            guard_plan: None,
             stream_sanitization_max_buffer_bytes: 1024,
         };
 

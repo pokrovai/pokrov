@@ -56,6 +56,53 @@ fn llm_contract_exposes_policy_blocked_error_response() {
 }
 
 #[test]
+fn chat_client_developer_role_contract() {
+    let raw = std::fs::read_to_string(contract_path()).expect("contract file should exist");
+    let api: serde_yaml::Value = serde_yaml::from_str(&raw).expect("contract should parse");
+
+    let roles = api["components"]["schemas"]["ChatMessage"]["properties"]["role"]["enum"]
+        .as_sequence()
+        .expect("chat message role enum should be present")
+        .iter()
+        .filter_map(serde_yaml::Value::as_str)
+        .collect::<Vec<_>>();
+    assert_eq!(roles, vec!["system", "developer", "user", "assistant", "tool"]);
+
+    // Adding a client role must not alter the success or error metadata contracts.
+    let success_required = api["components"]["schemas"]["ChatCompletionResponse"]["required"]
+        .as_sequence()
+        .expect("chat completion response required fields should be present")
+        .iter()
+        .filter_map(serde_yaml::Value::as_str)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        success_required,
+        vec!["id", "object", "created", "model", "choices", "request_id", "pokrov"]
+    );
+
+    let error_required = api["components"]["schemas"]["ErrorResponse"]["required"]
+        .as_sequence()
+        .expect("error response required fields should be present")
+        .iter()
+        .filter_map(serde_yaml::Value::as_str)
+        .collect::<Vec<_>>();
+    assert_eq!(error_required, vec!["request_id", "error"]);
+
+    assert_eq!(
+        api["paths"]["/v1/chat/completions"]["post"]["responses"]["200"]["content"]
+            ["application/json"]["schema"]["$ref"]
+            .as_str(),
+        Some("#/components/schemas/ChatCompletionResponse")
+    );
+    assert_eq!(
+        api["paths"]["/v1/chat/completions"]["post"]["responses"]["403"]["content"]
+            ["application/json"]["schema"]["$ref"]
+            .as_str(),
+        Some("#/components/schemas/ErrorResponse")
+    );
+}
+
+#[test]
 fn hardening_contract_declares_predictable_rate_limit_error_shape_for_chat_path() {
     let raw = std::fs::read_to_string(hardening_contract_path())
         .expect("hardening contract should exist");

@@ -5,6 +5,17 @@ info:
   description: >-
     Minimal compatibility contract for Codex-style Responses API mapped to
     Pokrov LLM sanitization-first proxy flow.
+    Compatibility: the `instructions` and explicit `developer` correction is
+    always on and is not controlled by prompt-guard configuration. The
+    resolved route carrier selects the synthesized instruction baseline even
+    when guards are disabled with `guards: []` or omitted; an empty list
+    disables composition only. A guarded route may prepend an operator guard
+    message ahead of sanitized client messages. Disabling a route, clearing a
+    default list or rolling back binary and YAML does not retract material
+    already sent to a provider and does not make this correction optional.
+    Only a binary that predates the correction drops the instructions again.
+    See `specs/016-prompt-guards/release-notes-responses.md` and
+    `specs/016-prompt-guards/release-notes-guards.md`.
 servers:
   - url: http://localhost:8080
 paths:
@@ -124,6 +135,23 @@ components:
     ResponsesRequest:
       type: object
       additionalProperties: true
+      description: >-
+        Codex-compatible Responses request mapped to the chat-completions
+        upstream flow. JSON decoding and gateway authentication run before rate
+        limiting; semantic validation of `input` and `instructions` runs after
+        it. Only a nonempty root `instructions` string adds client token units
+        (one per four Unicode scalar values, floored, minimum one, saturating)
+        and becomes one leading client instruction in the resolved baseline
+        role; absent, `null` and `""` are ignored. A nonempty instruction is
+        evaluated as untrusted client content exactly once, with the default
+        `system` baseline in this contract revision. A non-string `instructions`
+        value returns `400 invalid_request` without
+        `unsupported_request_subset`; unsupported `input` keeps that marker.
+        Requests with a nonempty instruction or an explicit client `developer`
+        message require a complete input policy evaluation: an absent evaluator
+        or a deterministic/custom scan truncated at `max_hits_per_request`
+        returns the generic `403` `policy_blocked` envelope before any upstream
+        attempt.
       required:
         - model
         - input
@@ -132,7 +160,31 @@ components:
           type: string
           minLength: 1
         input:
-          description: Minimal Codex-compatible input subset accepted by v1 compatibility path.
+          description: >-
+            Minimal Codex-compatible input subset accepted by the v1
+            compatibility path. Explicit client messages accept the
+            `system`, `developer`, `user`, `assistant` and `tool` roles.
+            Role values are trimmed of surrounding whitespace before
+            validation, and the trimmed value is forwarded unchanged without
+            remapping.
+          oneOf:
+            - type: string
+            - $ref: '#/components/schemas/ResponsesInputMessage'
+            - type: array
+              minItems: 1
+              items:
+                oneOf:
+                  - type: string
+                  - $ref: '#/components/schemas/ResponsesInputMessage'
+        instructions:
+          description: >-
+            Optional root-level client instruction. A nonempty string retains
+            every byte, is sanitized like any other client content and is sent
+            exactly once as a leading instruction message; no wire
+            `instructions` field is forwarded.
+          type:
+            - string
+            - 'null'
         stream:
           type: boolean
           default: false
@@ -140,6 +192,36 @@ components:
           type: object
           additionalProperties:
             type: string
+
+    ResponsesInputMessage:
+      type: object
+      additionalProperties: true
+      description: >-
+        Explicit client input message. Roles are validated against the accepted
+        set and are never remapped by the proxy.
+      required:
+        - role
+        - content
+      properties:
+        role:
+          type: string
+          description: >-
+            Client role. Surrounding whitespace is trimmed before validation,
+            and the trimmed role is forwarded unchanged without remapping.
+          pattern: '^\s*(?:system|developer|user|assistant|tool)\s*$'
+        content:
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: object
+                additionalProperties: true
+                required:
+                  - type
+                properties:
+                  type:
+                    type: string
+                    minLength: 1
 
     ResponsesJsonSuccess:
       type: object

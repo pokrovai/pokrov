@@ -7,9 +7,9 @@ use crate::{
     detection::deterministic::validation::{validate_candidate, ValidatorKind},
     traversal::visit_string_leaves,
     types::{
-        DetectionCategory, DetectionHit, DeterministicNormalizationMode, DeterministicRuleKind,
-        DeterministicRuleMetadata, DeterministicValidatorKind, EvaluateError, PolicyAction,
-        PolicyProfile,
+        DetectionCategory, DetectionHit, DetectionScan, DeterministicNormalizationMode,
+        DeterministicRuleKind, DeterministicRuleMetadata, DeterministicValidatorKind, EvaluateError,
+        PolicyAction, PolicyProfile,
     },
 };
 use regex::{Regex, RegexBuilder};
@@ -147,12 +147,14 @@ pub fn compile_custom_rules(
         })
         .collect()
 }
+/// Scans the payload once and returns the retained hits together with whether
+/// a qualifying match was discarded at the profile hit cap.
 pub fn detect_payload(
     payload: &Value,
     profile: &PolicyProfile,
     custom_rules: &[CompiledCustomRule],
     allowlist_additions: &[String],
-) -> Vec<DetectionHit> {
+) -> DetectionScan {
     let builtin_rules = builtin_rules();
     let allowlist = build_allowlist_set(allowlist_additions);
     let max_hits = usize::try_from(profile.max_hits_per_request).unwrap_or(usize::MAX);
@@ -201,7 +203,7 @@ pub fn detect_payload(
             "detection hit limit reached; remaining payload leaves were skipped"
         );
     }
-    hits
+    DetectionScan { hits, hit_limit_reached }
 }
 fn emit_rule_matches(
     json_pointer: &str,

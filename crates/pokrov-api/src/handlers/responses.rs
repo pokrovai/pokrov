@@ -228,15 +228,39 @@ fn map_chat_to_responses_envelope(body: Value, metadata_mode: ResponseMetadataMo
 
 fn estimate_responses_token_units(payload: &Value) -> u32 {
     match payload {
-        Value::Object(map) => map.get("input").map(estimate_responses_token_units).unwrap_or(1),
+        Value::Object(map) => {
+            let input_units = map.get("input").map(estimate_responses_input_units).unwrap_or(1);
+            saturating_add_instruction_units(input_units, map.get("instructions"))
+        }
+        other => estimate_responses_input_units(other),
+    }
+}
+
+// `input` recursion keeps its previous shape: only nested `input` fields are
+// followed, so a nested `instructions` lookalike never becomes client units.
+fn estimate_responses_input_units(payload: &Value) -> u32 {
+    match payload {
+        Value::Object(map) => map.get("input").map(estimate_responses_input_units).unwrap_or(1),
         Value::String(text) => ((text.chars().count() as u32) / 4).max(1),
         Value::Array(items) => items
             .iter()
-            .fold(0u32, |acc, item| acc.saturating_add(estimate_responses_token_units(item)))
+            .fold(0u32, |acc, item| acc.saturating_add(estimate_responses_input_units(item)))
             .max(1),
         Value::Number(_) => 1,
         Value::Bool(_) | Value::Null => 1,
     }
+}
+
+// Only a nonempty root instruction string adds client units; every other
+// instruction shape leaves the existing payload estimate untouched.
+fn saturating_add_instruction_units(input_units: u32, instructions: Option<&Value>) -> u32 {
+    let instruction_units = match instructions {
+        Some(Value::String(text)) if !text.is_empty() => {
+            ((text.chars().count() as u32) / 4).max(1)
+        }
+        _ => 0,
+    };
+    input_units.saturating_add(instruction_units)
 }
 
 fn map_json_rejection(request_id: String, rejection: JsonRejection) -> ApiError {
@@ -254,7 +278,10 @@ mod tests {
 
     use pokrov_config::model::ResponseMetadataMode;
 
-    use super::{estimate_responses_token_units, map_chat_to_responses_envelope};
+    use super::{
+        estimate_responses_token_units, map_chat_to_responses_envelope,
+        saturating_add_instruction_units,
+    };
 
     #[test]
     fn wraps_chat_response_into_responses_output_envelope() {
@@ -287,5 +314,83 @@ mod tests {
     fn estimates_tokens_from_input_field_only() {
         let payload = json!({"input":["abcd","abcdefgh"]});
         assert_eq!(estimate_responses_token_units(&payload), 3);
+    }
+
+    #[test]
+    fn responses_instruction_units_are_root_only() {
+        // Absent, null and empty instructions preserve the input-only estimate.
+        assert_eq!(estimate_responses_token_units(&json!({"input": "abcd"})), 1);
+        assert_eq!(
+            estimate_responses_token_units(&json!({"input": "abcd", "instructions": null})),
+            1
+        );
+        assert_eq!(
+            estimate_responses_token_units(&json!({"input": "abcd", "instructions": ""})),
+            1
+        );
+
+        // Non-string instructions add no units and never make the estimator fail.
+        for invalid in [json!(42), json!(true), json!(["abcdefgh"]), json!({"text": "abcdefgh"})] {
+            assert_eq!(
+                estimate_responses_token_units(&json!({"input": "abcd", "instructions": invalid})),
+                1
+            );
+        }
+
+        // Only the root instruction field contributes; nested lookalikes are ignored.
+        assert_eq!(
+            estimate_responses_token_units(
+                &json!({"input": {"instructions": "abcdefghijkl"}, "instructions": "n/a"})
+            ),
+            2
+        );
+        assert_eq!(
+            estimate_responses_token_units(&json!({"input": {"instructions": "abcdefghijkl"}})),
+            1
+        );
+
+        // Whitespace-only strings are nonempty and retain their scalar count.
+        assert_eq!(
+            estimate_responses_token_units(&json!({"input": "abcd", "instructions": "    "})),
+            2
+        );
+
+        // Multibyte Unicode scalars are counted, not UTF-8 bytes.
+        assert_eq!(
+            estimate_responses_token_units(&json!({"input": "abcd", "instructions": "Привет"})),
+            2
+        );
+        assert_eq!(
+            estimate_responses_token_units(
+                &json!({"input": "abcd", "instructions": "Покровский"})
+            ),
+            3
+        );
+
+        // Division floors at four scalars and never drops below one unit.
+        assert_eq!(
+            estimate_responses_token_units(&json!({"input": "abcd", "instructions": "a"})),
+            2
+        );
+        assert_eq!(
+            estimate_responses_token_units(&json!({"input": "abcd", "instructions": "abcdefg"})),
+            2
+        );
+        assert_eq!(
+            estimate_responses_token_units(&json!({"input": "abcd", "instructions": "abcdefgh"})),
+            3
+        );
+
+        // A root instruction contributes even when `input` is absent or invalid.
+        assert_eq!(
+            estimate_responses_token_units(&json!({"instructions": "abcdefgh"})),
+            3
+        );
+
+        // Addition saturates instead of wrapping.
+        assert_eq!(
+            saturating_add_instruction_units(u32::MAX - 1, Some(&json!("abcdefgh"))),
+            u32::MAX
+        );
     }
 }

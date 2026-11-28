@@ -14,6 +14,12 @@ mod llm_sse_tool_argument_overhead;
 mod mcp_mediation_overhead_budget;
 #[path = "common/mcp_test_support.rs"]
 pub mod mcp_test_support;
+#[cfg(not(debug_assertions))]
+#[path = "common/prompt_guard_baseline_test_support.rs"]
+pub mod prompt_guard_baseline_test_support;
+#[cfg(not(debug_assertions))]
+#[path = "performance/prompt_guard_baseline.rs"]
+mod prompt_guard_baseline;
 #[path = "performance/responses_proxy_overhead_budget.rs"]
 mod responses_proxy_overhead_budget;
 #[path = "common/sanitization_analyzer_contract_test_support.rs"]

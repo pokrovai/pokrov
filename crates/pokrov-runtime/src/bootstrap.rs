@@ -62,6 +62,8 @@ use crate::{
     },
 };
 
+mod guard_approval;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootstrapArgs {
     pub config_path: Option<PathBuf>,
@@ -912,6 +914,11 @@ fn build_llm_handler(
     )
     .map_err(|error| BootstrapError::LlmProxy(error.to_string()))?;
 
+    // Approve every distinct static literal and assembled block the compiled
+    // routes can emit before the handler becomes dispatchable. This is local:
+    // no provider call and no readiness dependency.
+    guard_approval::approve_guard_material(llm_config, &routes, evaluator.as_deref())?;
+
     let metadata_mode = config.response_envelope.pokrov_metadata.mode;
     #[cfg(feature = "llm_payload_trace")]
     let payload_trace_sink = build_llm_payload_trace_sink(config)?;
@@ -1339,14 +1346,18 @@ mod tests {
                 },
                 timeout_ms: 1_000,
                 retry_budget: 0,
+                guards: None,
+                guard_carrier: None,
                 enabled: true,
             }],
             routes: Vec::new(),
             defaults: pokrov_config::model::LlmDefaultsConfig {
                 profile_id: "default".to_string(),
                 output_sanitization: false,
+                guards: None,
                 stream_sanitization_max_buffer_bytes: 1024,
             },
+            prompt_guards: None,
         };
 
         let resolved = resolve_llm_provider_headers(&config, false)
@@ -1384,6 +1395,8 @@ mod tests {
                     },
                     timeout_ms: 1_000,
                     retry_budget: 0,
+                    guards: None,
+                    guard_carrier: None,
                     enabled: true,
                 })
                 .collect(),
@@ -1391,8 +1404,10 @@ mod tests {
             defaults: pokrov_config::model::LlmDefaultsConfig {
                 profile_id: "default".to_string(),
                 output_sanitization: false,
+                guards: None,
                 stream_sanitization_max_buffer_bytes: 1024,
             },
+            prompt_guards: None,
         }
     }
 

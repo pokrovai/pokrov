@@ -22,6 +22,8 @@ mod hardening_metrics_flow;
 mod hardening_release_evidence_fail_path;
 #[path = "common/hardening_test_support.rs"]
 pub mod hardening_test_support;
+#[path = "common/instruction_policy_test_support.rs"]
+pub mod instruction_policy_test_support;
 #[path = "integration/internal_mtls_gateway_auth_path.rs"]
 mod internal_mtls_gateway_auth_path;
 #[path = "integration/llm_proxy_block_path.rs"]
@@ -92,6 +94,18 @@ mod mcp_validation_recovery_path;
 mod mesh_mtls_gateway_auth_path;
 #[path = "integration/prompt_injection_mcp_path.rs"]
 mod prompt_injection_mcp_path;
+#[path = "integration/prompt_guard_composition.rs"]
+mod prompt_guard_composition;
+#[path = "integration/prompt_guard_dispatch.rs"]
+mod prompt_guard_dispatch;
+#[path = "integration/prompt_guard_restoration.rs"]
+mod prompt_guard_restoration;
+#[path = "integration/prompt_guard_retries.rs"]
+mod prompt_guard_retries;
+#[path = "integration/prompt_guard_routing.rs"]
+mod prompt_guard_routing;
+#[path = "integration/prompt_guard_startup.rs"]
+mod prompt_guard_startup;
 #[path = "integration/rate_limit_request_budget_path.rs"]
 mod rate_limit_request_budget_path;
 #[path = "integration/rate_limit_token_budget_path.rs"]
@@ -106,6 +120,12 @@ mod responses_auth_missing_upstream_credential;
 mod responses_compat_happy_path;
 #[path = "integration/responses_gateway_auth_failure.rs"]
 mod responses_gateway_auth_failure;
+#[path = "integration/responses_instruction_block_accounting.rs"]
+mod responses_instruction_block_accounting;
+#[path = "integration/responses_instruction_policy.rs"]
+mod responses_instruction_policy;
+#[path = "integration/responses_instructions.rs"]
+mod responses_instructions;
 #[path = "integration/responses_passthrough_single_bearer_path.rs"]
 mod responses_passthrough_single_bearer_path;
 #[path = "integration/responses_policy_block_path.rs"]
@@ -116,6 +136,12 @@ mod responses_stream_happy_path;
 mod responses_stream_malformed_chunk_path;
 #[path = "integration/reversible_tokenization_path.rs"]
 mod reversible_tokenization_path;
+#[path = "common/prompt_guard_restoration_test_support.rs"]
+pub mod prompt_guard_restoration_test_support;
+#[path = "common/prompt_guard_routing_test_support.rs"]
+pub mod prompt_guard_routing_test_support;
+#[path = "common/prompt_guard_startup_test_support.rs"]
+pub mod prompt_guard_startup_test_support;
 #[path = "common/sanitization_analyzer_contract_test_support.rs"]
 pub mod sanitization_analyzer_contract_test_support;
 #[path = "integration/sanitization_audit_explain_flow.rs"]

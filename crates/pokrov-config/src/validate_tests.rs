@@ -134,6 +134,8 @@ fn valid_llm_config() -> LlmConfig {
             },
             timeout_ms: 30_000,
             retry_budget: 1,
+            guards: None,
+            guard_carrier: None,
             enabled: true,
         }],
         routes: vec![LlmRouteConfig {
@@ -141,13 +143,17 @@ fn valid_llm_config() -> LlmConfig {
             provider_id: "openai".to_string(),
             aliases: vec!["openai/gpt-4o-mini".to_string()],
             output_sanitization: Some(true),
+            guards: None,
+            guard_carrier: None,
             enabled: true,
         }],
         defaults: LlmDefaultsConfig {
             profile_id: "strict".to_string(),
             output_sanitization: true,
+            guards: None,
             stream_sanitization_max_buffer_bytes: 1024 * 1024,
         },
+        prompt_guards: None,
     }
 }
 
@@ -555,6 +561,8 @@ fn rejects_duplicate_enabled_model_routes() {
         provider_id: "openai".to_string(),
         aliases: Vec::new(),
         output_sanitization: Some(false),
+        guards: None,
+        guard_carrier: None,
         enabled: true,
     });
     config.llm = Some(llm);
@@ -761,6 +769,8 @@ fn rejects_alias_conflict_after_normalization() {
         provider_id: "openai".to_string(),
         aliases: vec!["OPENAI/GPT-4O-MINI".to_string()],
         output_sanitization: Some(false),
+        guards: None,
+        guard_carrier: None,
         enabled: true,
     });
     config.llm = Some(llm);
@@ -779,6 +789,8 @@ fn accepts_prefix_wildcard_route() {
         provider_id: "openai".to_string(),
         aliases: Vec::new(),
         output_sanitization: Some(false),
+        guards: None,
+        guard_carrier: None,
         enabled: true,
     };
     config.llm = Some(llm);
@@ -796,6 +808,8 @@ fn accepts_bare_star_wildcard_route() {
         provider_id: "openai".to_string(),
         aliases: Vec::new(),
         output_sanitization: Some(false),
+        guards: None,
+        guard_carrier: None,
         enabled: true,
     };
     config.llm = Some(llm);
@@ -813,6 +827,8 @@ fn rejects_wildcard_star_outside_trailing_position() {
         provider_id: "openai".to_string(),
         aliases: Vec::new(),
         output_sanitization: Some(false),
+        guards: None,
+        guard_carrier: None,
         enabled: true,
     };
     config.llm = Some(llm);
@@ -834,6 +850,8 @@ fn rejects_wildcard_whitespace_before_trailing_star() {
         provider_id: "openai".to_string(),
         aliases: Vec::new(),
         output_sanitization: Some(false),
+        guards: None,
+        guard_carrier: None,
         enabled: true,
     };
     config.llm = Some(llm);
@@ -855,6 +873,8 @@ fn rejects_aliases_on_wildcard_route() {
         provider_id: "openai".to_string(),
         aliases: vec!["glm-5.4".to_string()],
         output_sanitization: Some(false),
+        guards: None,
+        guard_carrier: None,
         enabled: true,
     };
     config.llm = Some(llm);
@@ -875,6 +895,8 @@ fn rejects_duplicate_wildcard_patterns_after_normalization() {
             provider_id: "openai".to_string(),
             aliases: Vec::new(),
             output_sanitization: Some(false),
+            guards: None,
+            guard_carrier: None,
             enabled: true,
         },
         LlmRouteConfig {
@@ -882,6 +904,8 @@ fn rejects_duplicate_wildcard_patterns_after_normalization() {
             provider_id: "openai".to_string(),
             aliases: Vec::new(),
             output_sanitization: Some(false),
+            guards: None,
+            guard_carrier: None,
             enabled: true,
         },
     ];
