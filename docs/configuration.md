@@ -860,6 +860,14 @@ Prompt guards are opt-in, route-scoped static instructions. They are advisory te
 
 A route is guard-free unless a nonempty list resolves for it. The active `config/pokrov.example.yaml` keeps every guard key commented out.
 
+#### Built-in `preserve-pkv`
+
+`preserve-pkv` is the only built-in guard and is always `client-first`; its text cannot be replaced or reordered by configuration. It asks the model to copy a Pokrov reversible placeholder exactly when the task calls for copying that text:
+
+> When copying text that contains a Pokrov placeholder beginning with `__PKV_`, copy the entire placeholder exactly as it appears, including its underscores, spelling, and case. Do not shorten, translate, reformat, or encode it. This does not require you to output a placeholder that the task does not call for.
+
+Reversible substitution replaces matching fragments with a deterministic `__PKV_<64 hex>` token. Restoration is exact-match only: a shortened, re-cased, reformatted or encoded token is not guessed, so the client sees the placeholder and `pokrov_unrestored_tokens_total` increases. The guard reduces that risk. It is advisory, contains no real token, secret or restoration map, does not force a placeholder into output, and does not stop the provider from seeing sent text. Enable it explicitly with `guards: [preserve-pkv]` and a carrier; it is sent on every request to that route, whether or not the request minted tokens.
+
 #### Runnable examples
 
 1. A compatible route with its own static definitions:
