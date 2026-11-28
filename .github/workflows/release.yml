@@ -131,6 +131,8 @@ jobs:
   # Docker, so it remains the slow job; arm64 is intentionally not published.
   docker:
     needs: verify
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -153,7 +155,8 @@ jobs:
             type=semver,pattern={{version}}
             type=raw,value=${{ env.RELEASE_TAG }}
             type=raw,value=latest
-      - uses: docker/build-push-action@v6
+      - id: build
+        uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/amd64
@@ -191,3 +194,27 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release create "$RELEASE_TAG" --generate-notes --title "$RELEASE_TAG" dist/*
+
+  release-image:
+    needs: [release, docker]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Append container image reference to release notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ env.RELEASE_TAG }}
+          DIGEST: ${{ needs.docker.outputs.digest }}
+          IMAGE: ghcr.io/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          body="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body)"
+          {
+            printf '%s\n\n' "$body"
+            printf '## Container image\n\n'
+            printf -- '- `%s:%s` (`linux/amd64`)\n' "$IMAGE" "$TAG"
+            printf -- '- Digest: `%s`\n\n' "$DIGEST"
+            printf '```bash\ndocker pull %s:%s\n```\n' "$IMAGE" "$TAG"
+          } > release-notes.md
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md
