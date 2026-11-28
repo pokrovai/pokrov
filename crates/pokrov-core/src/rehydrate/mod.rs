@@ -15,6 +15,11 @@ use crate::{traversal::map_string_leaves, types::EvaluateResult};
 /// fragment in the request-scoped `RehydrationMap`.
 pub const REVERSIBLE_TEMPLATE: &str = "[PKV_TOKEN]";
 
+/// Constant shown by evaluation/dry-run paths when no request-scoped map can
+/// own a minted token. It marks the reversible rule without emitting a token
+/// that could not be restored.
+pub const REVERSIBLE_PLACEHOLDER: &str = REVERSIBLE_TEMPLATE;
+
 const TOKEN_PREFIX: &str = "__PKV_";
 const TOKEN_SUFFIX: &str = "__";
 const TOKEN_HEX_LEN: usize = 64;
@@ -155,6 +160,9 @@ impl fmt::Debug for RehydrationMap {
 pub struct EvaluateOutcome {
     pub result: EvaluateResult,
     pub rehydration: RehydrationMap,
+    /// True when the deterministic/custom detection pass discarded a
+    /// qualifying match because the shared profile hit cap was full.
+    pub hit_limit_reached: bool,
 }
 
 /// Borrowed context threaded through the transform stage so `replace` rules

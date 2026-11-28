@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Instant};
 
 use pokrov_config::{model::ResponseMetadataMode, normalize_model_key, UpstreamAuthMode};
 use pokrov_core::{
-    rehydrate::{rehydrate_value, RehydrationMap},
+    rehydrate::RehydrationMap,
     types::{EvaluateRequest, EvaluationMode, PathClass, PolicyAction},
     SanitizationEngine,
 };
@@ -14,23 +14,30 @@ use crate::trace::LlmPayloadTraceSink;
 use crate::{
     audit::LLMAuditEvent,
     errors::LLMProxyError,
+    guards::{compose_chat_guards, GuardPlacement},
     normalize::{
-        estimate_token_units, normalize_request, normalize_responses_payload, resolve_profile_id,
+        estimate_token_units, materialize_synthesized_instruction_role, normalize_request,
+        normalize_responses_with_provenance, resolve_profile_id,
     },
     routing::{select_upstream_credential, ProviderRouteTable},
     types::{
-        LLMProxyBody, LLMProxyResponse, RouteResolution, UpstreamCredentialOrigin,
-        UpstreamJsonResponse, RESPONSES_ENDPOINT,
+        LLMProxyResponse, RouteMatchKind, UpstreamCredentialOrigin, RESPONSES_ENDPOINT,
     },
     upstream::UpstreamClient,
 };
-use support::{
-    attach_pokrov_metadata, attach_request_id, max_action, mode_as_str, ResponseMetadataContext,
-    TerminalEvent,
-};
+use support::{max_action, mode_as_str, TerminalEvent};
 
+mod json_response;
 mod streaming;
 mod support;
+
+#[cfg(test)]
+mod input_policy_tests;
+
+/// Bounded private reason for a qualifying match discarded at the shared cap.
+const BLOCK_REASON_DETECTION_HIT_LIMIT: &str = "detection_hit_limit";
+/// Bounded private reason for a required input evaluator that is not configured.
+const BLOCK_REASON_INPUT_POLICY_UNAVAILABLE: &str = "input_policy_unavailable";
 
 struct ErrorEventContext<'a> {
     started: Instant,
@@ -42,6 +49,7 @@ struct ErrorEventContext<'a> {
     stream: bool,
     final_action: PolicyAction,
     total_hits: u32,
+    block_reason: Option<&'static str>,
     upstream_status: Option<u16>,
     auth_mode: &'a str,
     credential_origin: UpstreamCredentialOrigin,
@@ -67,7 +75,7 @@ impl LLMProxyHandler {
         response_metadata_mode: ResponseMetadataMode,
         #[cfg(feature = "llm_payload_trace")] payload_trace_sink: Option<LlmPayloadTraceSink>,
     ) -> Result<Self, LLMProxyError> {
-        let upstream = UpstreamClient::new()?;
+        let upstream = UpstreamClient::new(metrics.clone())?;
         #[cfg(feature = "llm_payload_trace")]
         let upstream = upstream.with_payload_trace_sink(payload_trace_sink);
 
@@ -98,6 +106,7 @@ impl LLMProxyHandler {
             "/v1/chat/completions",
             request_id,
             payload,
+            false,
             api_key_profile,
             auth_mode,
             upstream_credential,
@@ -110,14 +119,14 @@ impl LLMProxyHandler {
         endpoint: &'static str,
         request_id: String,
         payload: Value,
+        synthesized_instruction: bool,
         api_key_profile: &str,
         auth_mode: UpstreamAuthMode,
         upstream_credential: Option<&str>,
     ) -> Result<LLMProxyResponse, LLMProxyError> {
         let started = Instant::now();
-        let envelope = normalize_request(&request_id, payload)?;
+        let mut envelope = normalize_request(&request_id, payload)?;
         let estimated_token_units = estimate_token_units(&envelope.original_payload);
-        let normalized_model_key = normalize_model_key(&envelope.model);
         let route = match self.routes.resolve(&request_id, &envelope.model) {
             Ok(route) => {
                 self.metrics.on_model_resolution();
@@ -125,29 +134,50 @@ impl LLMProxyHandler {
             }
             Err(error) => {
                 self.metrics.on_model_resolution_failed();
+                let log_model = self.routes.audit_model_for_log(&envelope.model);
                 tracing::info!(
                     component = "llm_proxy",
                     action = "model_resolution",
                     request_id = %request_id,
                     route = %endpoint,
-                    input_model_key = %envelope.model,
-                    normalized_model_key = %normalized_model_key,
+                    input_model_key = %log_model,
+                    normalized_model_key = %normalize_model_key(&log_model),
                     resolution_status = %error.code().as_str(),
                 );
                 return Err(error);
             }
+        };
+        // The resolved carrier selects the synthesized instruction baseline
+        // before policy. Explicit client roles are never remapped, and a later
+        // policy change to this role is never repaired.
+        materialize_synthesized_instruction_role(
+            &mut envelope,
+            route.guard_carrier,
+            synthesized_instruction,
+        );
+        let audit_model = match route.match_kind {
+            RouteMatchKind::Wildcard => route
+                .matched_pattern
+                .clone()
+                .unwrap_or_else(|| "<wildcard>".to_string()),
+            RouteMatchKind::Canonical | RouteMatchKind::Alias => envelope.model.clone(),
+        };
+        let normalized_audit_model_key = normalize_model_key(&audit_model);
+        let log_canonical_model = match route.match_kind {
+            RouteMatchKind::Wildcard => audit_model.as_str(),
+            RouteMatchKind::Canonical | RouteMatchKind::Alias => route.canonical_model.as_str(),
         };
         tracing::info!(
             component = "llm_proxy",
             action = "model_resolution",
             request_id = %request_id,
             route = %endpoint,
-            input_model_key = %envelope.model,
-            normalized_model_key = %normalized_model_key,
-            canonical_model = %route.canonical_model,
-            resolved_model = %route.canonical_model,
+            input_model_key = %audit_model,
+            normalized_model_key = %normalized_audit_model_key,
+            canonical_model = %log_canonical_model,
+            resolved_model = %log_canonical_model,
             provider_id = %route.provider_id,
-            resolved_via_alias = route.resolved_via_alias,
+            match_kind = ?route.match_kind,
             resolution_status = "resolved",
         );
         let profile_id = resolve_profile_id(
@@ -161,7 +191,7 @@ impl LLMProxyHandler {
             action = "request_received",
             request_id = %request_id,
             endpoint = %endpoint,
-            model = %envelope.model,
+            model = %audit_model,
             provider_id = %route.provider_id,
             profile_id = %profile_id,
             stream = envelope.stream,
@@ -170,8 +200,15 @@ impl LLMProxyHandler {
         let mut final_action = PolicyAction::Allow;
         let mut total_hits = 0u32;
         let mut sanitized_input = false;
-        let mut sanitized_payload = envelope.original_payload.clone();
+        // Only a nonempty synthesized instruction or an explicit client
+        // `developer` message requires a complete input evaluation. Legacy
+        // requests keep their previous cap behavior.
+        let requires_complete_input_policy = synthesized_instruction
+            || envelope.messages.iter().any(|message| message.role == "developer");
+        let mut sanitized_payload: Option<Value> = None;
         let mut rehydration_map = RehydrationMap::new();
+        let mut input_blocked = false;
+        let mut block_reason: Option<&'static str> = None;
 
         if let Some(evaluator) = self.evaluator.as_ref() {
             let outcome = evaluator
@@ -192,6 +229,7 @@ impl LLMProxyHandler {
                         format!("failed to evaluate input policy: {error}"),
                     )
                 })?;
+            let hit_limit_reached = outcome.hit_limit_reached;
             rehydration_map = outcome.rehydration;
             let input_eval = outcome.result;
 
@@ -201,44 +239,94 @@ impl LLMProxyHandler {
 
             self.metrics.on_rule_hits(input_eval.decision.rule_hits_total);
             self.metrics.on_payload_transformed(input_eval.transform.transformed_fields_count);
-            if input_eval.transform.blocked {
-                self.metrics.on_evaluation_blocked();
+            // A request that needed a complete evaluation reports truncation
+            // even when the retained hits already block on their own.
+            let truncation_reason = (requires_complete_input_policy && hit_limit_reached)
+                .then_some(BLOCK_REASON_DETECTION_HIT_LIMIT);
+            if input_eval.transform.blocked || truncation_reason.is_some() {
+                input_blocked = true;
+                block_reason = truncation_reason;
             }
             if rehydration_map.spans_total() > 0 {
                 self.metrics.on_tokenized_spans(rehydration_map.spans_total());
             }
 
-            if input_eval.transform.blocked {
-                let error = LLMProxyError::policy_blocked(
-                    request_id.clone(),
-                    "request blocked by active profile policy",
-                );
-                self.emit_terminal_event(TerminalEvent {
-                    request_id: &request_id,
-                    endpoint,
-                    profile_id: &profile_id,
-                    provider_id: None,
-                    model: &envelope.model,
-                    stream: envelope.stream,
-                    final_action,
-                    rule_hits_total: total_hits,
-                    blocked: true,
-                    upstream_status: None,
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    estimated_token_units,
-                    auth_mode: mode_as_str(auth_mode),
-                    credential_origin: UpstreamCredentialOrigin::Config,
-                    tokenized_spans_total: rehydration_map.spans_total(),
-                    rehydrated_tokens_total: 0,
-                    unrestored_tokens_total: 0,
-                });
-                return Err(error);
+            if input_blocked {
+                final_action = PolicyAction::Block;
+            } else if let Some(sanitized) = input_eval.transform.sanitized_payload {
+                let mut sanitized = sanitized;
+                restore_tool_definitions(&envelope.original_payload, &mut sanitized);
+                sanitized_payload = Some(sanitized);
             }
+        } else if requires_complete_input_policy {
+            input_blocked = true;
+            block_reason = Some(BLOCK_REASON_INPUT_POLICY_UNAVAILABLE);
+            final_action = PolicyAction::Block;
+        }
 
-            if let Some(sanitized) = input_eval.transform.sanitized_payload {
-                sanitized_payload = sanitized;
-                restore_tool_definitions(&envelope.original_payload, &mut sanitized_payload);
-            }
+        if input_blocked {
+            self.metrics.on_evaluation_blocked();
+            let error = LLMProxyError::policy_blocked(
+                request_id.clone(),
+                "request blocked by active profile policy",
+            );
+            self.emit_terminal_event(TerminalEvent {
+                request_id: &request_id,
+                endpoint,
+                profile_id: &profile_id,
+                provider_id: None,
+                model: &audit_model,
+                stream: envelope.stream,
+                final_action: PolicyAction::Block,
+                rule_hits_total: total_hits,
+                blocked: true,
+                block_reason,
+                upstream_status: None,
+                duration_ms: started.elapsed().as_millis() as u64,
+                estimated_token_units,
+                auth_mode: mode_as_str(auth_mode),
+                credential_origin: UpstreamCredentialOrigin::Config,
+                tokenized_spans_total: rehydration_map.spans_total(),
+                rehydrated_tokens_total: 0,
+                unrestored_tokens_total: 0,
+            });
+            return Err(error);
+        }
+
+        let mut sanitized_payload =
+            sanitized_payload.unwrap_or_else(|| envelope.original_payload.clone());
+
+        // A wildcard route forwards the client model only while policy leaves
+        // the `/model` field byte-identical. Any replacement would silently
+        // change the upstream target identity, so the request fails closed.
+        if route.match_kind == RouteMatchKind::Wildcard
+            && !wildcard_model_unmodified(&envelope.original_payload, &sanitized_payload)
+        {
+            let error = LLMProxyError::policy_blocked(
+                request_id.clone(),
+                "model field was modified by policy for a wildcard route",
+            );
+            self.emit_terminal_event(TerminalEvent {
+                request_id: &request_id,
+                endpoint,
+                profile_id: &profile_id,
+                provider_id: None,
+                model: &audit_model,
+                stream: envelope.stream,
+                final_action: PolicyAction::Block,
+                rule_hits_total: total_hits,
+                blocked: true,
+                block_reason: None,
+                upstream_status: None,
+                duration_ms: started.elapsed().as_millis() as u64,
+                estimated_token_units,
+                auth_mode: mode_as_str(auth_mode),
+                credential_origin: UpstreamCredentialOrigin::Config,
+                tokenized_spans_total: rehydration_map.spans_total(),
+                rehydrated_tokens_total: 0,
+                unrestored_tokens_total: 0,
+            });
+            return Err(error);
         }
 
         override_payload_model(&mut sanitized_payload, &route.canonical_model);
@@ -256,6 +344,19 @@ impl LLMProxyHandler {
             .unwrap_or(UpstreamCredentialOrigin::Config);
         let upstream_credential = selected_credential.map(|credential| credential.token);
 
+        // Composition runs once on the owned sanitized payload after every
+        // local check and before the transport split. The pre-policy baseline
+        // stays borrowed from the envelope for single-slot role alignment.
+        let guard_placement: Option<GuardPlacement> =
+            route.guard_plan.as_deref().map(|plan| {
+                compose_chat_guards(
+                    &mut sanitized_payload,
+                    route.guard_carrier,
+                    plan,
+                    &envelope.original_payload,
+                )
+            });
+
         if envelope.stream {
             return self
                 .handle_stream_response(
@@ -263,9 +364,10 @@ impl LLMProxyHandler {
                     endpoint,
                     request_id,
                     profile_id,
-                    envelope.model,
+                    audit_model,
                     route,
                     sanitized_payload,
+                    guard_placement,
                     final_action,
                     total_hits,
                     sanitized_input,
@@ -283,9 +385,10 @@ impl LLMProxyHandler {
             endpoint,
             request_id,
             profile_id,
-            envelope.model,
+            audit_model,
             route,
             sanitized_payload,
+            guard_placement,
             final_action,
             total_hits,
             sanitized_input,
@@ -306,180 +409,17 @@ impl LLMProxyHandler {
         auth_mode: UpstreamAuthMode,
         upstream_credential: Option<&str>,
     ) -> Result<LLMProxyResponse, LLMProxyError> {
-        let normalized = normalize_responses_payload(&request_id, payload)?;
+        let normalized = normalize_responses_with_provenance(&request_id, payload)?;
         self.handle_chat_completion_for_endpoint(
             RESPONSES_ENDPOINT,
             request_id,
-            normalized,
+            normalized.payload,
+            normalized.synthesized_instruction,
             api_key_profile,
             auth_mode,
             upstream_credential,
         )
         .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn handle_json_response(
-        &self,
-        started: Instant,
-        endpoint: &'static str,
-        request_id: String,
-        profile_id: String,
-        model: String,
-        route: RouteResolution,
-        sanitized_payload: Value,
-        mut final_action: PolicyAction,
-        mut total_hits: u32,
-        sanitized_input: bool,
-        estimated_token_units: u32,
-        auth_mode: UpstreamAuthMode,
-        credential_origin: UpstreamCredentialOrigin,
-        upstream_credential: Option<String>,
-        rehydration_map: RehydrationMap,
-    ) -> Result<LLMProxyResponse, LLMProxyError> {
-        let tokenized_spans_total = rehydration_map.spans_total();
-        let upstream = self
-            .upstream
-            .execute_json(&request_id, &route, &sanitized_payload, upstream_credential.as_deref())
-            .await;
-
-        let UpstreamJsonResponse { status, mut body } = match upstream {
-            Ok(response) => response,
-            Err(error) => {
-                self.emit_error_event(
-                    ErrorEventContext {
-                        started,
-                        endpoint,
-                        request_id: &request_id,
-                        profile_id: &profile_id,
-                        provider_id: Some(route.provider_id.clone()),
-                        model: &model,
-                        stream: false,
-                        final_action,
-                        total_hits,
-                        upstream_status: error.upstream_status(),
-                        auth_mode: mode_as_str(auth_mode),
-                        credential_origin,
-                        tokenized_spans_total,
-                        rehydrated_tokens_total: 0,
-                        unrestored_tokens_total: 0,
-                    },
-                    &error,
-                );
-                return Err(error);
-            }
-        };
-
-        let mut sanitized_output = false;
-        if route.output_sanitization {
-            if let Some(evaluator) = self.evaluator.as_ref() {
-                let output_eval = evaluator
-                    .evaluate(EvaluateRequest {
-                        request_id: request_id.clone(),
-                        profile_id: profile_id.clone(),
-                        mode: EvaluationMode::Enforce,
-                        payload: body.clone(),
-                        path_class: PathClass::Llm,
-                        effective_language: "en".to_string(),
-                        entity_scope_filters: Vec::new(),
-                        recognizer_family_filters: Vec::new(),
-                        allowlist_additions: Vec::new(),
-                    })
-                    .map_err(|error| {
-                        LLMProxyError::invalid_request(
-                            request_id.clone(),
-                            format!("failed to evaluate output policy: {error}"),
-                        )
-                    })?;
-
-                final_action = max_action(final_action, output_eval.decision.final_action);
-                total_hits = total_hits.saturating_add(output_eval.decision.rule_hits_total);
-                sanitized_output = output_eval.transform.transformed_fields_count > 0;
-
-                if output_eval.transform.blocked {
-                    let error = LLMProxyError::policy_blocked(
-                        request_id.clone(),
-                        "response blocked by active profile policy",
-                    );
-                    self.emit_error_event(
-                        ErrorEventContext {
-                            started,
-                            endpoint,
-                            request_id: &request_id,
-                            profile_id: &profile_id,
-                            provider_id: Some(route.provider_id.clone()),
-                            model: &model,
-                            stream: false,
-                            final_action,
-                            total_hits,
-                            upstream_status: Some(status.as_u16()),
-                            auth_mode: mode_as_str(auth_mode),
-                            credential_origin,
-                            tokenized_spans_total,
-                            rehydrated_tokens_total: 0,
-                            unrestored_tokens_total: 0,
-                        },
-                        &error,
-                    );
-                    return Err(error);
-                }
-
-                if let Some(sanitized) = output_eval.transform.sanitized_payload {
-                    body = sanitized;
-                }
-            }
-        }
-
-        attach_request_id(&request_id, &route.provider_id, &mut body)?;
-        if self.response_metadata_mode == ResponseMetadataMode::Enabled {
-            attach_pokrov_metadata(
-                ResponseMetadataContext {
-                    request_id: &request_id,
-                    profile_id: &profile_id,
-                    provider_id: &route.provider_id,
-                    final_action,
-                    total_hits,
-                    sanitized_input,
-                    sanitized_output,
-                    estimated_token_units,
-                },
-                &mut body,
-            )?;
-        }
-        #[cfg(feature = "llm_payload_trace")]
-        self.upstream.emit_response_trace(&request_id, &route, endpoint, &body);
-
-        // Rehydration runs strictly after output policy evaluation and payload
-        // tracing so restored originals are never re-scanned or traced.
-        let (body, report) = rehydrate_value(body, &rehydration_map);
-        if report.restored > 0 {
-            self.metrics.on_rehydrated_tokens(report.restored);
-        }
-        if report.unrestored > 0 {
-            self.metrics.on_unrestored_tokens(report.unrestored);
-        }
-
-        self.emit_terminal_event(TerminalEvent {
-            request_id: &request_id,
-            endpoint,
-            profile_id: &profile_id,
-            provider_id: Some(route.provider_id.clone()),
-            model: &model,
-            stream: false,
-            final_action,
-            rule_hits_total: total_hits,
-            blocked: false,
-            upstream_status: Some(status.as_u16()),
-            duration_ms: started.elapsed().as_millis() as u64,
-            estimated_token_units,
-            auth_mode: mode_as_str(auth_mode),
-            credential_origin,
-            tokenized_spans_total,
-            rehydrated_tokens_total: report.restored,
-            unrestored_tokens_total: report.unrestored,
-        });
-
-        Ok(LLMProxyResponse { request_id, status, body: LLMProxyBody::Json(body) })
     }
 
     fn emit_error_event(&self, context: ErrorEventContext<'_>, error: &LLMProxyError) {
@@ -493,6 +433,7 @@ impl LLMProxyHandler {
             final_action: context.final_action,
             rule_hits_total: context.total_hits,
             blocked: matches!(error, LLMProxyError::PolicyBlocked { .. }),
+            block_reason: context.block_reason,
             upstream_status: context.upstream_status.or_else(|| error.upstream_status()),
             duration_ms: context.started.elapsed().as_millis() as u64,
             estimated_token_units: 0,
@@ -515,6 +456,7 @@ impl LLMProxyHandler {
             final_action: event.final_action,
             rule_hits_total: event.rule_hits_total,
             blocked: event.blocked,
+            block_reason: event.block_reason,
             upstream_status: event.upstream_status,
             duration_ms: event.duration_ms,
             estimated_token_units: event.estimated_token_units,
@@ -544,6 +486,18 @@ fn override_payload_model(payload: &mut Value, canonical_model: &str) {
     object.insert("model".to_string(), Value::String(canonical_model.to_string()));
 }
 
+/// Wildcard routes require the policy left the model leaf untouched; a missing
+/// or non-string effective model also fails closed.
+fn wildcard_model_unmodified(original_payload: &Value, sanitized_payload: &Value) -> bool {
+    matches!(
+        (
+            original_payload.get("model"),
+            sanitized_payload.get("model"),
+        ),
+        (Some(Value::String(original)), Some(Value::String(sanitized))) if original == sanitized
+    )
+}
+
 /// Preserves original tool definitions so sanitization cannot break tool-calling contracts.
 ///
 /// Tool schemas and names must remain byte-stable for upstream function-calling validation.
@@ -561,44 +515,5 @@ fn restore_tool_definitions(original_payload: &Value, sanitized_payload: &mut Va
 }
 
 #[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::restore_tool_definitions;
-
-    #[test]
-    fn restore_tool_definitions_keeps_original_tools_payload() {
-        let original = json!({
-            "model": "qwen3.5:9b",
-            "tools": [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "context7_resolve-library-id",
-                        "parameters": {
-                            "$schema": "https://json-schema.org/draft/2020-12/schema"
-                        }
-                    }
-                }
-            ]
-        });
-        let mut sanitized = json!({
-            "model": "qwen3.5:9b",
-            "tools": [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "***********************y-id",
-                        "parameters": {
-                            "$schema": "***********************************ema#"
-                        }
-                    }
-                }
-            ]
-        });
-
-        restore_tool_definitions(&original, &mut sanitized);
-
-        assert_eq!(sanitized["tools"], original["tools"]);
-    }
-}
+#[path = "tests.rs"]
+mod tests;

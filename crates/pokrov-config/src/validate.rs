@@ -11,12 +11,18 @@ use crate::{
         ApiKeyBinding, CategoryActionsConfig, CustomRuleConfig, DeterministicRecognizerConfig,
         GatewayAuthMode, LlmConfig, LlmProviderConfig, LlmRouteConfig, McpConfig,
         McpServerDefinition, PromptInjectionConfig, PromptInjectionProviderConfig,
-        PromptInjectionSourceSetting, RuntimeConfig, SanitizationProfile, SecretRef,
-        ToolArgumentConstraints,
+        PromptInjectionSourceSetting, ProviderHeaders, RuntimeConfig, SanitizationProfile,
+        SecretRef, ToolArgumentConstraints,
     },
-    normalize_model_key,
+    normalize_model_key, wildcard_model_prefix,
     rate_limit::RateLimitConfig,
 };
+
+// Guard rules cover definition text, activation references and scope limits;
+// they are kept separate from provider and route validation.
+mod guards;
+
+pub(crate) use guards::validate_guard_config;
 
 pub fn validate_runtime_config(config: &RuntimeConfig, path: &Path) -> Result<(), ConfigError> {
     let mut issues = Vec::new();
@@ -347,11 +353,13 @@ fn validate_rehydration_key(config: &RuntimeConfig, issues: &mut Vec<ValidationI
 }
 
 fn profile_uses_reversible_marker(profile: &SanitizationProfile) -> bool {
-    profile.custom_rules.iter().any(|rule| {
-        rule.replacement.as_deref() == Some(pokrov_core::rehydrate::REVERSIBLE_TEMPLATE)
-    }) || profile.deterministic_recognizers.iter().any(|recognizer| {
-        recognizer.replacement.as_deref() == Some(pokrov_core::rehydrate::REVERSIBLE_TEMPLATE)
-    })
+    profile.categories.pii == pokrov_core::types::PolicyAction::Replace
+        || profile.custom_rules.iter().any(|rule| {
+            rule.replacement.as_deref() == Some(pokrov_core::rehydrate::REVERSIBLE_TEMPLATE)
+        })
+        || profile.deterministic_recognizers.iter().any(|recognizer| {
+            recognizer.replacement.as_deref() == Some(pokrov_core::rehydrate::REVERSIBLE_TEMPLATE)
+        })
 }
 
 fn validate_profile(
@@ -491,10 +499,10 @@ fn validate_categories(
             continue;
         };
 
-        if action == pokrov_core::types::PolicyAction::Replace {
+        if action == pokrov_core::types::PolicyAction::Replace && category != "pii" {
             issues.push(ValidationIssue::new(
                 format!("sanitization.profiles.{profile_id}.categories.{category}"),
-                "replace action is allowed only for explicit custom rules",
+                "replace action is allowed only for custom rules or the pii category",
             ));
         }
     }
@@ -550,6 +558,8 @@ fn validate_llm(config: Option<&LlmConfig>, issues: &mut Vec<ValidationIssue>) {
         return;
     };
 
+    validate_guard_config(config, issues);
+
     if config.providers.is_empty() {
         issues.push(ValidationIssue::new("llm.providers", "must contain at least one provider"));
     }
@@ -588,19 +598,34 @@ fn validate_llm(config: Option<&LlmConfig>, issues: &mut Vec<ValidationIssue>) {
     }
 
     let mut enabled_models = HashSet::new();
+    let mut wildcard_patterns = HashSet::new();
     let mut normalized_lookup = HashMap::new();
     for (idx, route) in config.routes.iter().enumerate() {
         validate_llm_route(idx, route, &enabled_provider_ids, issues);
 
-        if route.enabled && !enabled_models.insert(route.model.clone()) {
+        if !route.enabled {
+            continue;
+        }
+
+        if route.model.contains('*') {
+            let normalized_pattern = match wildcard_model_prefix(&route.model) {
+                Some(prefix) => normalize_model_key(prefix),
+                None => normalize_model_key(&route.model),
+            };
+            if !wildcard_patterns.insert(normalized_pattern) {
+                issues.push(ValidationIssue::new(
+                    format!("llm.routes[{idx}].model"),
+                    "must map to at most one enabled wildcard route",
+                ));
+            }
+            continue;
+        }
+
+        if !enabled_models.insert(route.model.clone()) {
             issues.push(ValidationIssue::new(
                 format!("llm.routes[{idx}].model"),
                 "must map to at most one enabled route",
             ));
-        }
-
-        if !route.enabled {
-            continue;
         }
 
         let canonical_key = normalize_model_key(&route.model);
@@ -1011,10 +1036,12 @@ fn validate_llm_provider(
         ));
     }
 
-    if !(100..=120_000).contains(&provider.timeout_ms) {
+    validate_llm_provider_headers(&provider_path, &provider.auth.headers, issues);
+
+    if !(100..=600_000).contains(&provider.timeout_ms) {
         issues.push(ValidationIssue::new(
             format!("{provider_path}.timeout_ms"),
-            "must be in range 100..=120000",
+            "must be in range 100..=600000",
         ));
     }
 
@@ -1024,6 +1051,78 @@ fn validate_llm_provider(
             "must be in range 0..=3",
         ));
     }
+}
+
+/// Headers Pokrov manages itself or that are meaningless/hop-by-hop for the
+/// upstream HTTP client; letting config override them would corrupt framing
+/// or bypass the dedicated credential path.
+const RESERVED_LLM_PROVIDER_HEADERS: [&str; 13] = [
+    "authorization",
+    "proxy-authorization",
+    "proxy-authenticate",
+    "host",
+    "content-length",
+    "content-type",
+    "connection",
+    "transfer-encoding",
+    "upgrade",
+    "te",
+    "trailer",
+    "proxy-connection",
+    "keep-alive",
+];
+
+fn validate_llm_provider_headers(
+    provider_path: &str,
+    headers: &ProviderHeaders,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    // Header names are case-insensitive, so duplicates must be detected on the
+    // lower-cased form while preserving the configured spelling in issue paths.
+    let mut normalized_names = HashSet::new();
+
+    for (name, value) in headers {
+        let header_path = format!("{provider_path}.auth.headers.{name}");
+        let normalized_name = name.to_ascii_lowercase();
+
+        if !is_valid_http_header_name(name) {
+            issues.push(ValidationIssue::new(
+                header_path.clone(),
+                "must be a valid HTTP header token name",
+            ));
+        }
+
+        if RESERVED_LLM_PROVIDER_HEADERS.contains(&normalized_name.as_str()) {
+            issues.push(ValidationIssue::new(
+                header_path.clone(),
+                "must not override a reserved or hop-by-hop header",
+            ));
+        }
+
+        if !normalized_names.insert(normalized_name) {
+            issues.push(ValidationIssue::new(
+                header_path.clone(),
+                "must not duplicate another header name case-insensitively",
+            ));
+        }
+
+        if SecretRef::parse(value).is_none() {
+            issues.push(ValidationIssue::new(
+                header_path,
+                "must use env:VAR or file:/path format when provided",
+            ));
+        }
+    }
+}
+
+/// Punctuation allowed by RFC 7230 `tchar` in addition to ASCII alphanumerics.
+const HTTP_TOKEN_PUNCTUATION: &str = "!#$%&'*+-.^_`|~";
+
+fn is_valid_http_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || HTTP_TOKEN_PUNCTUATION.contains(ch))
 }
 
 fn validate_llm_route(
@@ -1039,6 +1138,22 @@ fn validate_llm_route(
             format!("{route_path}.model"),
             "length must be in range 1..=128",
         ));
+    }
+
+    if route.model.contains('*') {
+        if wildcard_model_prefix(&route.model).is_none() {
+            issues.push(ValidationIssue::new(
+                format!("{route_path}.model"),
+                "wildcard model must be a single trailing '*' with no interior '*' or whitespace before it",
+            ));
+        }
+
+        if !route.aliases.is_empty() {
+            issues.push(ValidationIssue::new(
+                format!("{route_path}.aliases"),
+                "must be empty for wildcard routes",
+            ));
+        }
     }
 
     if route.provider_id.len() < 2 || route.provider_id.len() > 64 {

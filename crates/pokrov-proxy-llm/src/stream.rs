@@ -296,6 +296,32 @@ fn convert_single_chat_sse_event(request_id: &str, event: &str) -> String {
                 continue;
             };
 
+            let has_choices = event_json
+                .get("choices")
+                .and_then(Value::as_array)
+                .is_some_and(|choices| !choices.is_empty());
+            if !has_choices && event_json.get("error").is_some_and(|value| !value.is_null()) {
+                // Provider error fields are untrusted and may echo a
+                // credential. Emit a gateway-owned terminal failure instead of
+                // copying the provider object into the client stream.
+                let error = serde_json::json!({
+                    "code": "upstream_error",
+                    "message": "upstream provider stream failed",
+                });
+                let encoded = serde_json::json!({
+                    "type": "response.failed",
+                    "response": {
+                        "id": request_id,
+                        "status": "failed",
+                        "error": error,
+                    },
+                    "error": error,
+                })
+                .to_string();
+                lines.push(format!("data: {encoded}"));
+                continue;
+            }
+
             let delta = extract_text_delta(&event_json).unwrap_or_default();
             let encoded = serde_json::json!({
                 "type": "response.output_text.delta",
@@ -345,7 +371,10 @@ mod tests {
 
     use pokrov_core::rehydrate::MAX_EVENT_BUFFER_BYTES;
 
-    use super::{convert_chat_sse_to_responses_sse, sanitize_sse_stream, ResponsesChunkConverter};
+    use super::{
+        convert_chat_sse_to_responses_sse, convert_single_chat_sse_event, sanitize_sse_stream,
+        ResponsesChunkConverter,
+    };
 
     fn engine() -> SanitizationEngine {
         let strict = PolicyProfile {
@@ -361,6 +390,7 @@ mod tests {
             max_hits_per_request: 4096,
             custom_rules: Vec::new(),
             custom_rules_enabled: false,
+            disabled_builtin_rules: Vec::new(),
             ner_enabled: false,
         };
 
@@ -500,5 +530,17 @@ mod tests {
         let tail = converter.finish();
         let text = String::from_utf8(tail).expect("tail should be utf-8");
         assert!(text.contains("trun"), "tail must preserve received bytes: {text}");
+    }
+
+    #[test]
+    fn converter_maps_provider_error_event_to_responses_failed() {
+        let converted = convert_single_chat_sse_event(
+            "req-error",
+            "data: {\"error\":{\"code\":\"upstream_error\",\"message\":\"limit\"}}",
+        );
+
+        assert!(converted.contains("\"type\":\"response.failed\""));
+        assert!(!converted.contains("response.output_text.delta"));
+        assert!(converted.contains("upstream_error"));
     }
 }

@@ -33,6 +33,9 @@ pub use foundation::{
 pub enum PolicyAction {
     Allow,
     Mask,
+    /// Reversible token replacement for rules that provide `[PKV_TOKEN]`, and
+    /// for built-in PII hits when selected as the category action.
+    #[serde(alias = "pkv")]
     Replace,
     Redact,
     Block,
@@ -187,6 +190,10 @@ pub struct PolicyProfile {
     pub max_hits_per_request: u32,
     pub custom_rules: Vec<CustomRule>,
     pub custom_rules_enabled: bool,
+    /// Built-in detector IDs suppressed for this profile. The built-ins stay
+    /// compiled but emit no hits; custom rules are unaffected.
+    #[serde(default)]
+    pub disabled_builtin_rules: Vec<String>,
     #[serde(default)]
     pub ner_enabled: bool,
 }
@@ -234,6 +241,17 @@ pub struct DetectionHit {
     pub action: PolicyAction,
     pub priority: u16,
     pub replacement_template: Option<String>,
+}
+
+/// Retained hits from one detection scan plus its cap completeness.
+///
+/// `hit_limit_reached` is true only when a qualifying deterministic/custom
+/// match was discarded because the profile's shared cap was already full. An
+/// exact-cap scan with no discarded match is complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectionScan {
+    pub hits: Vec<DetectionHit>,
+    pub hit_limit_reached: bool,
 }
 
 /// Non-overlapping span after deterministic overlap resolution.

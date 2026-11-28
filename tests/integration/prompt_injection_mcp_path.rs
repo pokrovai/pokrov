@@ -5,6 +5,7 @@ use reqwest::StatusCode;
 use super::mcp_test_support::{
     start_mock_mcp_server, write_key_file, write_runtime_config, MockMcpMode,
 };
+use crate::llm_proxy_test_support::ensure_global_log_capture_installed;
 
 /// Marker set matched by the deterministic `static` prompt-injection provider
 /// used throughout these tests. Markers mirror realistic EN/RU attack text.
@@ -611,6 +612,7 @@ async fn mcp_tool_output_detector_unavailable_fails_bootstrap_under_fail_closed(
     let config_path =
         write_runtime_config(&config_yaml(&upstream.base_url, &runtime_key_path, &pi));
 
+    ensure_global_log_capture_installed();
     let result = pokrov_runtime::bootstrap::run(pokrov_runtime::bootstrap::BootstrapArgs {
         config_path: Some(config_path),
         release_evidence_output: None,

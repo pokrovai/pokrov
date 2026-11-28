@@ -38,6 +38,10 @@ pub mod ner_adapter;
 #[cfg(feature = "ner")]
 use ner_adapter::{NerAdapter, NerAdapterError, NerFailMode};
 
+mod startup_approval;
+
+pub use startup_approval::StartupInstructionApproval;
+
 #[derive(Debug, Clone)]
 struct CompiledProfile {
     profile: PolicyProfile,
@@ -49,6 +53,7 @@ struct EvaluationArtifacts {
     profile_id: String,
     mask_visible_suffix: u8,
     hits: Vec<crate::types::DetectionHit>,
+    hit_limit_reached: bool,
     resolved_spans: Vec<ResolvedSpan>,
     decision: EvaluateDecision,
     transform: crate::types::TransformResult,
@@ -103,10 +108,10 @@ impl SanitizationEngine {
             }
 
             if token_deriver.is_none()
-                && profile
-                    .custom_rules
-                    .iter()
-                    .any(|rule| rule.replacement_template.as_deref() == Some(REVERSIBLE_TEMPLATE))
+                && (profile.category_actions.pii == PolicyAction::Replace
+                    || profile.custom_rules.iter().any(|rule| {
+                        rule.replacement_template.as_deref() == Some(REVERSIBLE_TEMPLATE)
+                    }))
             {
                 return Err(EvaluateError::InvalidProfile(format!(
                     "profile '{profile_id}' uses {REVERSIBLE_TEMPLATE} but sanitization.rehydration_key \
@@ -298,19 +303,23 @@ impl SanitizationEngine {
                         else {
                             continue;
                         };
+                        let action = category_actions.action_for(nh.category);
+                        let replacement_template = if action == PolicyAction::Replace {
+                            Some(REVERSIBLE_TEMPLATE.to_string())
+                        } else if nh.replacement_template_present {
+                            Some(String::new())
+                        } else {
+                            None
+                        };
                         hits.push(crate::types::DetectionHit {
                             rule_id: nh.rule_id.clone(),
                             category: nh.category,
                             json_pointer: pointer.clone(),
                             start,
                             end,
-                            action: category_actions.action_for(nh.category),
+                            action,
                             priority: nh.priority,
-                            replacement_template: if nh.replacement_template_present {
-                                Some(String::new())
-                            } else {
-                                None
-                            },
+                            replacement_template,
                         });
                     }
                 }
@@ -342,12 +351,12 @@ impl SanitizationEngine {
     }
 
     /// Evaluates one payload through the current sanitization pipeline.
-    /// `[PKV_TOKEN]` marker rules degrade to `[REPLACED]` on this path: no
-    /// request-scoped map survives the call, so a minted token would be an
-    /// unrestorable orphan. Use `evaluate_with_rehydration` on paths that
-    /// restore responses.
+    /// `[PKV_TOKEN]` marker rules render the constant `[PKV_TOKEN]` on this
+    /// path: no request-scoped map survives the call, so a minted token would
+    /// be an unrestorable orphan. Use `evaluate_with_rehydration` on paths
+    /// that restore responses.
     pub fn evaluate(&self, request: EvaluateRequest) -> Result<EvaluateResult, EvaluateError> {
-        let artifacts = self.evaluate_internal(&request, false)?;
+        let artifacts = self.evaluate_internal(&request, false, true)?;
         Ok(EvaluateResult {
             request_id: request.request_id,
             profile_id: artifacts.profile_id,
@@ -367,7 +376,7 @@ impl SanitizationEngine {
         &self,
         request: EvaluateRequest,
     ) -> Result<EvaluateOutcome, EvaluateError> {
-        let artifacts = self.evaluate_internal(&request, true)?;
+        let artifacts = self.evaluate_internal(&request, true, true)?;
 
         Ok(EvaluateOutcome {
             result: EvaluateResult {
@@ -382,6 +391,7 @@ impl SanitizationEngine {
                 degraded: artifacts.degraded,
             },
             rehydration: artifacts.rehydration,
+            hit_limit_reached: artifacts.hit_limit_reached,
         })
     }
 
@@ -390,7 +400,7 @@ impl SanitizationEngine {
         &self,
         request: EvaluateRequest,
     ) -> Result<FoundationExecutionTrace, EvaluateError> {
-        let artifacts = self.evaluate_internal(&request, false)?;
+        let artifacts = self.evaluate_internal(&request, false, true)?;
         let resolved_hits = artifacts
             .resolved_spans
             .iter()
@@ -427,10 +437,15 @@ impl SanitizationEngine {
         &self,
         request: &EvaluateRequest,
         mint_tokens: bool,
+        log_ner_failure: bool,
     ) -> Result<EvaluationArtifacts, EvaluateError> {
         if request.request_id.trim().is_empty() {
             return Err(EvaluateError::InvalidInput("request_id must not be empty".to_string()));
         }
+
+        // Used only on the NER failure path; keep it referenced when the
+        // feature is disabled so the shared signature stays warning-free.
+        let _ = log_ner_failure;
 
         if request.effective_language.trim().is_empty() {
             return Err(EvaluateError::InvalidInput(
@@ -449,13 +464,14 @@ impl SanitizationEngine {
         };
 
         let started = Instant::now();
-        #[allow(unused_mut)]
-        let mut hits = detect_payload(
+        let scan = detect_payload(
             &request.payload,
             &compiled_profile.profile,
             &compiled_profile.custom_rules,
             &request.allowlist_additions,
         );
+        #[allow(unused_mut)]
+        let mut hits = scan.hits;
         #[allow(unused_mut)]
         let mut degraded_reasons: Vec<String> = Vec::new();
         #[allow(unused_mut)]
@@ -472,11 +488,13 @@ impl SanitizationEngine {
                         ner,
                         &mut hits,
                     ) {
-                        tracing::warn!(
-                            error = %error,
-                            profile_id = %profile_id,
-                            "NER batch inference failed"
-                        );
+                        if log_ner_failure {
+                            tracing::warn!(
+                                error = %error,
+                                profile_id = %profile_id,
+                                "NER batch inference failed"
+                            );
+                        }
                         let reason = Self::ner_failure_reason_code(&error);
                         if !degraded_reasons.iter().any(|existing| existing == reason) {
                             degraded_reasons.push(reason.to_string());
@@ -539,8 +557,8 @@ impl SanitizationEngine {
 
         let mut rehydration_map = RehydrationMap::new();
         // Tokens are minted only when a request-scoped map outlives the call:
-        // dry-run and map-discarding paths must degrade `[PKV_TOKEN]` to the
-        // visible `[REPLACED]` fallback instead of emitting orphan tokens.
+        // dry-run and map-discarding paths render the constant `[PKV_TOKEN]`
+        // marker instead of emitting orphan tokens.
         let rehydration_context = if mint_tokens {
             self.token_deriver
                 .as_ref()
@@ -604,6 +622,7 @@ impl SanitizationEngine {
             profile_id,
             mask_visible_suffix: compiled_profile.profile.mask_visible_suffix,
             hits,
+            hit_limit_reached: scan.hit_limit_reached,
             resolved_spans,
             decision,
             transform,
@@ -744,7 +763,9 @@ fn should_skip_ner_pointer(
         return false;
     }
 
-    llm_message_role(payload, message_idx).is_some_and(|role| role.eq_ignore_ascii_case("system"))
+    llm_message_role(payload, message_idx).is_some_and(|role| {
+        role.eq_ignore_ascii_case("system") || role.eq_ignore_ascii_case("developer")
+    })
 }
 
 #[cfg(feature = "ner")]
@@ -759,79 +780,13 @@ fn llm_message_role(payload: &serde_json::Value, message_idx: usize) -> Option<&
         .and_then(serde_json::Value::as_str)
 }
 
+#[cfg(test)]
+#[path = "startup_approval_tests.rs"]
+mod startup_approval_tests;
+
 #[cfg(all(test, feature = "ner"))]
-mod ner_filter_tests {
-    use serde_json::json;
-
-    use crate::types::PathClass;
-
-    use super::{looks_like_ner_candidate, normalize_ner_span_bounds, should_skip_ner_pointer};
-
-    #[test]
-    fn skips_llm_tools_payload_for_ner() {
-        let payload = json!({
-            "messages": [{"role": "user", "content": "hello"}],
-            "tools": [{"function": {"name": "x", "description": "long schema"}}]
-        });
-        assert!(should_skip_ner_pointer(true, PathClass::Llm, &payload, "/tools/0/function/name"));
-    }
-
-    #[test]
-    fn skips_llm_system_message_content_for_ner() {
-        let payload = json!({
-            "messages": [
-                {"role": "system", "content": "very long system prompt"},
-                {"role": "user", "content": "hello"}
-            ]
-        });
-        assert!(should_skip_ner_pointer(true, PathClass::Llm, &payload, "/messages/0/content"));
-        assert!(!should_skip_ner_pointer(true, PathClass::Llm, &payload, "/messages/1/content"));
-    }
-
-    #[test]
-    fn does_not_skip_when_filter_is_disabled() {
-        let payload = json!({
-            "messages": [{"role": "system", "content": "system prompt"}],
-            "tools": [{"function": {"description": "tool schema"}}]
-        });
-        assert!(!should_skip_ner_pointer(false, PathClass::Llm, &payload, "/messages/0/content"));
-        assert!(!should_skip_ner_pointer(false, PathClass::Llm, &payload, "/tools/0/function"));
-    }
-
-    #[test]
-    fn normalizes_partial_latin_name_span_from_ner() {
-        let text = "My Name mikhail Fedorov.";
-        let start = text.find("Fedorov").expect("name should be present");
-        let partial_end = start + "Fedoro".len();
-
-        let normalized =
-            normalize_ner_span_bounds(text, start, partial_end).expect("span should normalize");
-
-        assert_eq!(&text[normalized.0..normalized.1], "Fedorov");
-    }
-
-    #[test]
-    fn normalizes_partial_cyrillic_name_span_from_ner() {
-        let text = "Иван Петров работает в Газпроме";
-
-        let normalized = normalize_ner_span_bounds(text, 0, "И".len())
-            .expect("span should normalize to whole token");
-
-        assert_eq!(&text[normalized.0..normalized.1], "Иван");
-    }
-
-    #[test]
-    fn accepts_json_key_value_fragment_containing_name() {
-        assert!(looks_like_ner_candidate(
-            r#"sjkhsakjhdfk "name" : "Михайлов Артём Сергеевич", "__typename" : "_E_Calendar""#
-        ));
-    }
-
-    #[test]
-    fn accepts_plain_text_with_name() {
-        assert!(looks_like_ner_candidate("Михайлов Артём Сергеевич"));
-    }
-}
+#[path = "ner_filter_tests.rs"]
+mod ner_filter_tests;
 
 #[cfg(feature = "ner")]
 fn looks_like_ner_candidate(text: &str) -> bool {

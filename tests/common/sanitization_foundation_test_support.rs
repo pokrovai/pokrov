@@ -24,6 +24,7 @@ pub fn foundation_engine() -> SanitizationEngine {
         mask_visible_suffix: 4,
         max_hits_per_request: 4096,
         custom_rules_enabled: true,
+        disabled_builtin_rules: Vec::new(),
         custom_rules: vec![
             CustomRule {
                 rule_id: "custom.project_andromeda".to_string(),

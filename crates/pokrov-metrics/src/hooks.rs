@@ -11,6 +11,46 @@ pub enum LifecycleEvent {
     Stopped,
 }
 
+/// Whether one effective prompt guard was included in an attempted payload.
+///
+/// `Sent` means the approved guard text was present in the body handed to the
+/// provider; it never implies provider acceptance or model compliance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardDispatchOutcome {
+    Sent,
+    Omitted,
+}
+
+impl GuardDispatchOutcome {
+    /// Fixed metric/event label value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sent => "sent",
+            Self::Omitted => "omitted",
+        }
+    }
+}
+
+/// Bounded reason label paired with a guard dispatch outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardDispatchReason {
+    /// Also used as the `none` reason label for a sent guard.
+    None,
+    UnsupportedCarrier,
+    IncompatibleClientShape,
+}
+
+impl GuardDispatchReason {
+    /// Fixed metric/event label value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::UnsupportedCarrier => "unsupported_carrier",
+            Self::IncompatibleClientShape => "incompatible_client_shape",
+        }
+    }
+}
+
 pub trait RuntimeMetricsHooks: Send + Sync {
     fn on_lifecycle_event(&self, _event: LifecycleEvent) {}
     fn on_request_started(&self) {}
@@ -38,6 +78,15 @@ pub trait RuntimeMetricsHooks: Send + Sync {
     /// One completed prompt-injection evaluation (including degraded
     /// outcomes). Carries metadata only — never inspected content.
     fn on_prompt_injection_evaluation(&self, _outcome: &PromptInjectionOutcome) {}
+    /// One effective prompt guard in one actual upstream attempt. Metadata
+    /// only: the outcome and reason are bounded enums, never guard text,
+    /// identifiers or provider-controlled content.
+    fn on_prompt_guard_dispatch(
+        &self,
+        _outcome: GuardDispatchOutcome,
+        _reason: GuardDispatchReason,
+    ) {
+    }
     fn on_request_outcome(&self, _route: &str, _path_class: &str, _status: u16, _decision: &str) {}
     fn on_blocked_request(&self, _route: &str, _block_reason: &str, _policy_profile: &str) {}
     fn on_rate_limit_event(

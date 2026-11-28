@@ -80,6 +80,7 @@ Pokrov occupies a focused niche: **a sanitization-first interaction layer**, not
 - [Out of Scope for v1](#out-of-scope-for-v1)
 - [Prerequisites](#prerequisites)
 - [Quick Start (Local)](#quick-start-local)
+- [Prompt Guards (Opt-in)](#prompt-guards-opt-in)
 - [NER (Named Entity Recognition)](#ner-named-entity-recognition)
 - [Container Run](#container-run)
 - [OpenCode Setup with Pokrov](#opencode-setup-with-pokrov)
@@ -212,6 +213,9 @@ With NER enabled:
 cargo run -p pokrov-runtime --features ner -- --config ./config/pokrov.example.yaml
 ```
 
+For a per-user macOS LaunchAgent (no `sudo`) and the optional menu bar icon,
+see [`config/README.md`](config/README.md#macos-launchagent-service-no-root).
+
 ### WARNING: Debug Payload Trace
 
 `observability.llm_payload_trace` is a sensitive debug mechanism that writes outbound
@@ -281,6 +285,40 @@ curl -sS -X POST http://127.0.0.1:8080/v1/chat/completions \
     "messages": [{"role": "user", "content": "hello"}]
   }' | jq
 ```
+
+## Prompt Guards (Opt-in)
+
+Prompt guards deliver operator-authored advisory text on a resolved LLM route. They are **off by default**, are not a security control, and never replace input sanitization. The `instructions` correction for `/v1/responses` is always on and is independent of this feature; see [docs/configuration.md](docs/configuration.md#prompt-guards).
+
+A minimal canary route using only the fixed built-in `preserve-pkv` guard:
+
+```yaml
+llm:
+  providers:
+    - id: openai
+      base_url: https://api.openai.com/v1
+      auth:
+        api_key: env:OPENAI_API_KEY
+      enabled: true
+  routes:
+    - model: gpt-4o-mini
+      provider_id: openai
+      guard_carrier: system
+      guards: [preserve-pkv]
+      enabled: true
+  defaults:
+    profile_id: strict
+    output_sanitization: true
+```
+
+- Lists resolve route -> provider -> `llm.defaults.guards`; missing inherits, a present list replaces, and `[]` disables composition for that scope. The active `config/pokrov.example.yaml` stays guard-free.
+- `guard_carrier` accepts `none`, `system`, `developer`, `single-system` or `single-developer`. It also selects the synthesized `/v1/responses` instruction baseline: `developer`/`single-developer` use `developer`, everything else uses `system`. `guards: []` does not change that baseline.
+- Custom definitions are static `operator-first` or `client-first` text. The built-in `preserve-pkv` is always `client-first`; `builtin_precedence`, `guard_rejection`, client-selected guards and hot reload are unsupported.
+- Before readiness, every definition and emittable static block is checked under every selectable profile. A hit on the operator text—even `allow`—or a degraded or unverifiable content scan fails startup. The `system`/`developer` role supplies context; a match on that role alone does not reject clean text. No provider probe is required. A missing evaluator also fails startup; transformed guard text is never substituted.
+- Guard text adds no client rate-limit units, but providers may bill for the extra prompt tokens and may retain or echo them. Stable prefixes can help prompt caching without any guarantee.
+- Each actual attempt emits one metadata-only `guard_dispatch` event and one `pokrov_prompt_guard_dispatches_total{outcome,reason}` increment per guard. Correlate events by request ID, compare counter deltas, and expect `sent/none`, `omitted/unsupported_carrier` or `omitted/incompatible_client_shape` only.
+- Guarded routes suppress request, JSON-response and buffered-SSE payload tracing for the whole exchange. Guard-free routes keep existing debug tracing.
+- To disable one route, set `guards: []` and restart. To roll back, restore binary and YAML together. Neither retracts material already sent to a provider, and no guard setting makes the Responses correction optional. See [specs/016-prompt-guards/release-notes-guards.md](specs/016-prompt-guards/release-notes-guards.md).
 
 ## NER (Named Entity Recognition)
 

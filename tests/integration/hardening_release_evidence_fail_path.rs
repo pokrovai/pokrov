@@ -2,11 +2,14 @@ use std::{io::Read, path::PathBuf};
 
 use tempfile::NamedTempFile;
 
+use crate::llm_proxy_test_support::ensure_global_log_capture_installed;
+
 #[tokio::test]
 async fn release_evidence_fail_output_contains_failed_gates_and_remediation() {
     let output = NamedTempFile::new().expect("temp evidence file should be created");
     let output_path: PathBuf = output.path().to_path_buf();
 
+    ensure_global_log_capture_installed();
     pokrov_runtime::bootstrap::run(pokrov_runtime::bootstrap::BootstrapArgs {
         config_path: None,
         release_evidence_output: Some(output_path.clone()),

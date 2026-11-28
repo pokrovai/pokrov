@@ -62,6 +62,49 @@ fn structured_logging_remains_metadata_only() {
     assert!(!logs.contains(payload));
 }
 
+#[test]
+fn http2_diagnostics_are_suppressed_when_a_submodule_filter_is_enabled() {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let writer = SharedWriter { buf: captured.clone() };
+
+    // `default_level` uses full `EnvFilter` syntax: DEBUG globally plus an
+    // explicit directive that enables an `h2` submodule. `EnvFilter` resolves
+    // directives by target specificity, so the independent deny layer must
+    // still suppress these events.
+    let subscriber = pokrov_runtime::observability::json_subscriber_with_writer(
+        "debug,h2::proto::streams=debug",
+        writer,
+    );
+
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::debug!(target: "h2", "h2-root-provider-payload-sentinel");
+        tracing::debug!(
+            target: "h2::proto::streams",
+            "h2-goaway-provider-payload-sentinel"
+        );
+        tracing::debug!(
+            target: "h2::codec::framed_read",
+            "h2-frame-provider-payload-sentinel"
+        );
+        tracing::debug!(target: "pokrov::logging_test", "normal-debug-sentinel");
+        pokrov_runtime::observability::log_lifecycle_event(
+            "runtime",
+            "startup",
+            Some("req-h2-filter"),
+            "ready",
+        );
+    });
+
+    let logs = String::from_utf8(captured.lock().expect("writer lock").clone())
+        .expect("captured logs should be utf-8");
+
+    assert!(logs.contains("\"action\":\"startup\""));
+    assert!(logs.contains("normal-debug-sentinel"));
+    assert!(!logs.contains("h2-root-provider-payload-sentinel"));
+    assert!(!logs.contains("h2-goaway-provider-payload-sentinel"));
+    assert!(!logs.contains("h2-frame-provider-payload-sentinel"));
+}
+
 #[derive(Clone)]
 struct SharedWriter {
     buf: Arc<Mutex<Vec<u8>>>,

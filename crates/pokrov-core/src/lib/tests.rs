@@ -33,6 +33,7 @@ fn engine() -> SanitizationEngine {
         mask_visible_suffix: 4,
         max_hits_per_request: 4096,
         custom_rules_enabled: true,
+        disabled_builtin_rules: Vec::new(),
         custom_rules: vec![CustomRule {
             rule_id: "custom.project_andromeda".to_string(),
             category: DetectionCategory::CorporateMarkers,
@@ -58,6 +59,7 @@ fn engine() -> SanitizationEngine {
         mask_visible_suffix: 4,
         max_hits_per_request: 4096,
         custom_rules_enabled: false,
+        disabled_builtin_rules: Vec::new(),
         custom_rules: Vec::new(),
         ner_enabled: false,
     };
@@ -74,6 +76,7 @@ fn engine() -> SanitizationEngine {
         mask_visible_suffix: 3,
         max_hits_per_request: 4096,
         custom_rules_enabled: true,
+        disabled_builtin_rules: Vec::new(),
         custom_rules: Vec::new(),
         ner_enabled: false,
     };
@@ -167,6 +170,7 @@ fn conflicting_partial_transforms_stay_deterministic_across_rule_order() {
             mask_visible_suffix: 4,
             max_hits_per_request: 4096,
             custom_rules_enabled: true,
+            disabled_builtin_rules: Vec::new(),
             custom_rules,
             ner_enabled: false,
         })
@@ -281,6 +285,7 @@ fn foundation_trace_plan_changes_when_mask_suffix_changes() {
             mask_visible_suffix,
             max_hits_per_request: 4096,
             custom_rules_enabled: true,
+            disabled_builtin_rules: Vec::new(),
             custom_rules: vec![CustomRule {
                 rule_id: "custom.mask_secret".to_string(),
                 category: DetectionCategory::Custom,
@@ -385,6 +390,7 @@ fn deterministic_candidates_total_counts_only_deterministic_hits() {
         mask_visible_suffix: 4,
         max_hits_per_request: 4096,
         custom_rules_enabled: true,
+        disabled_builtin_rules: Vec::new(),
         custom_rules: vec![CustomRule {
             rule_id: "deterministic.payment_card.pattern.pan".to_string(),
             category: DetectionCategory::Secrets,
@@ -450,9 +456,121 @@ fn allow_all_profile(custom_rules: Vec<CustomRule>) -> PolicyProfile {
         mask_visible_suffix: 4,
         max_hits_per_request: 4096,
         custom_rules_enabled: true,
+        disabled_builtin_rules: Vec::new(),
         custom_rules,
         ner_enabled: false,
     }
+}
+
+#[test]
+fn builtin_pii_replace_round_trips_ipv4() {
+    let mut profile = allow_all_profile(Vec::new());
+    profile.category_actions.pii = PolicyAction::Replace;
+    profile.disabled_builtin_rules =
+        vec!["builtin.pii.domain".to_string(), "builtin.pii.url".to_string()];
+    let engine = SanitizationEngine::new(EvaluatorConfig {
+        default_profile: "strict".to_string(),
+        rehydration_key: Some("unit-rehydration-key".to_string()),
+        profiles: BTreeMap::from([("strict".to_string(), profile)]),
+    })
+    .expect("engine should build with key material");
+
+    let original = "http://203.0.113.10:4000/v1";
+    let outcome = engine
+        .evaluate_with_rehydration(EvaluateRequest {
+            request_id: "r-ip".to_string(),
+            profile_id: "strict".to_string(),
+            mode: EvaluationMode::Enforce,
+            payload: json!({"content": original}),
+            path_class: PathClass::Direct,
+            effective_language: "en".to_string(),
+            entity_scope_filters: Vec::new(),
+            recognizer_family_filters: Vec::new(),
+            allowlist_additions: Vec::new(),
+        })
+        .expect("evaluation passes");
+
+    let sanitized = outcome.result.transform.sanitized_payload.expect("transformed");
+    let sanitized_url = sanitized["content"].as_str().expect("string leaf");
+    assert!(sanitized_url.starts_with("http://"), "sanitized URL: {sanitized_url:?}");
+    assert!(sanitized_url.ends_with(":4000/v1"));
+    assert!(!sanitized_url.contains("203.0.113.10"));
+    assert!(sanitized_url.contains("__PKV_"));
+
+    let upstream_echo = json!({"choices": [{"content": sanitized_url}]});
+    let (restored, report) = crate::rehydrate::rehydrate_value(upstream_echo, &outcome.rehydration);
+
+    assert_eq!(restored["choices"][0]["content"], original);
+    assert_eq!(report.restored, 1);
+    assert_eq!(report.unrestored, 0);
+}
+
+#[test]
+fn engine_fails_closed_when_reversible_pii_has_no_key() {
+    let mut profile = allow_all_profile(Vec::new());
+    profile.category_actions.pii = PolicyAction::Replace;
+    let result = SanitizationEngine::new(EvaluatorConfig {
+        default_profile: "strict".to_string(),
+        rehydration_key: None,
+        profiles: BTreeMap::from([("strict".to_string(), profile)]),
+    });
+
+    assert!(result.is_err(), "reversible PII without key material must fail closed");
+}
+
+#[test]
+fn internal_domain_round_trips_without_masking_the_url() {
+    let domain_rule = CustomRule {
+        rule_id: "custom.internal_domain".to_string(),
+        category: DetectionCategory::Pii,
+        pattern: r"(?i)\b(?:[a-z0-9-]+\.)+internal\b".to_string(),
+        action: PolicyAction::Replace,
+        priority: 995,
+        replacement_template: Some(crate::rehydrate::REVERSIBLE_TEMPLATE.to_string()),
+        enabled: true,
+        deterministic: None,
+    };
+    let mut profile = allow_all_profile(vec![domain_rule]);
+    profile.disabled_builtin_rules = vec![
+        "builtin.pii.domain".to_string(),
+        "builtin.pii.url".to_string(),
+        "builtin.pii.ipv4".to_string(),
+    ];
+    let engine = SanitizationEngine::new(EvaluatorConfig {
+        default_profile: "strict".to_string(),
+        rehydration_key: Some("unit-rehydration-key".to_string()),
+        profiles: BTreeMap::from([("strict".to_string(), profile)]),
+    })
+    .expect("engine should build with key material");
+
+    let original_url = "https://portal.example.internal/ssd/tools/sc/syndevt";
+    let outcome = engine
+        .evaluate_with_rehydration(EvaluateRequest {
+            request_id: "r-domain".to_string(),
+            profile_id: "strict".to_string(),
+            mode: EvaluationMode::Enforce,
+            payload: json!({"content": original_url}),
+            path_class: PathClass::Direct,
+            effective_language: "en".to_string(),
+            entity_scope_filters: Vec::new(),
+            recognizer_family_filters: Vec::new(),
+            allowlist_additions: Vec::new(),
+        })
+        .expect("evaluation passes");
+
+    let sanitized = outcome.result.transform.sanitized_payload.expect("transformed");
+    let sanitized_url = sanitized["content"].as_str().expect("string leaf");
+    assert!(sanitized_url.starts_with("https://"), "sanitized URL: {sanitized_url:?}");
+    assert!(sanitized_url.ends_with("/ssd/tools/sc/syndevt"));
+    assert!(!sanitized_url.contains("portal.example.internal"));
+    assert!(sanitized_url.contains("__PKV_"));
+
+    let upstream_echo = json!({"choices": [{"content": sanitized_url}]});
+    let (restored, report) = crate::rehydrate::rehydrate_value(upstream_echo, &outcome.rehydration);
+
+    assert_eq!(restored["choices"][0]["content"], original_url);
+    assert_eq!(report.restored, 1);
+    assert_eq!(report.unrestored, 0);
 }
 
 #[test]
@@ -467,9 +585,9 @@ fn engine_fails_closed_when_marker_rule_has_no_key() {
 }
 
 #[test]
-fn evaluate_without_map_degrades_marker_to_replaced() {
+fn evaluate_without_map_renders_pkv_placeholder() {
     // `evaluate` drops the rehydration map, so minting a token there would
-    // produce an unrestorable orphan; the marker must degrade visibly instead.
+    // produce an unrestorable orphan; a constant reversible marker is shown.
     let engine = SanitizationEngine::new(EvaluatorConfig {
         default_profile: "strict".to_string(),
         rehydration_key: Some("unit-rehydration-key".to_string()),
@@ -495,7 +613,7 @@ fn evaluate_without_map_degrades_marker_to_replaced() {
         result.transform.sanitized_payload.as_ref().expect("payload transformed"),
     )
     .expect("payload serializes");
-    assert!(text.contains("[REPLACED]"), "orphan-safe fallback must be visible: {text}");
+    assert!(text.contains("[PKV_TOKEN]"), "reversible placeholder must be visible: {text}");
     assert!(!text.contains("__PKV_"));
     assert!(!text.contains("acme-corp"));
 }

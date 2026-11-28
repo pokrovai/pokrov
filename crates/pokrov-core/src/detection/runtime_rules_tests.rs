@@ -1,10 +1,95 @@
 use std::collections::BTreeSet;
 
 use regex::Regex;
+use serde_json::json;
 
-use crate::types::{DetectionCategory, PolicyAction};
+use crate::types::{
+    CategoryActions, DetectionCategory, EvaluationMode, PolicyAction, PolicyProfile,
+};
 
-use super::{emit_rule_matches, CompiledFieldGate, RuleMatchContext};
+use super::{
+    detect_payload, emit_rule_matches, CompiledCustomRule, CompiledFieldGate, RuleMatchContext,
+};
+
+fn probe_profile(max_hits_per_request: u32) -> PolicyProfile {
+    PolicyProfile {
+        profile_id: "probe".to_string(),
+        mode_default: EvaluationMode::Enforce,
+        category_actions: CategoryActions {
+            secrets: PolicyAction::Allow,
+            pii: PolicyAction::Allow,
+            corporate_markers: PolicyAction::Allow,
+            custom: PolicyAction::Redact,
+        },
+        mask_visible_suffix: 4,
+        max_hits_per_request,
+        custom_rules: Vec::new(),
+        custom_rules_enabled: true,
+        // Isolate the probe rule so built-in fixtures cannot consume the cap.
+        disabled_builtin_rules: super::runtime_builtins::BUILTIN_RULES
+            .iter()
+            .map(|rule| rule.rule_id.to_string())
+            .collect(),
+        ner_enabled: false,
+    }
+}
+
+fn probe_rule(allowlist: Option<BTreeSet<String>>) -> CompiledCustomRule {
+    CompiledCustomRule {
+        rule_id: "custom.probe".to_string(),
+        category: DetectionCategory::Custom,
+        action: PolicyAction::Redact,
+        priority: 100,
+        replacement_template: None,
+        matcher: Regex::new("Q[A-Z]+").expect("probe regex should compile"),
+        deterministic: None,
+        deterministic_context: None,
+        deterministic_allowlist: allowlist,
+    }
+}
+
+#[test]
+fn detection_hit_limit_reports_only_discarded_matches() {
+    let qualified = json!({"probe": "QONE QTWO"});
+
+    let completed = detect_payload(&qualified, &probe_profile(2), &[probe_rule(None)], &[]);
+    assert_eq!(completed.hits.len(), 2, "a completed scan at the cap retains every hit");
+    assert!(
+        !completed.hit_limit_reached,
+        "retaining exactly max_hits_per_request matches is not truncation"
+    );
+
+    let truncated = detect_payload(&qualified, &probe_profile(1), &[probe_rule(None)], &[]);
+    assert_eq!(truncated.hits.len(), 1);
+    assert!(truncated.hit_limit_reached);
+    assert_eq!(truncated.hits[0].start, 0, "the first qualifying match is retained");
+
+    let filtered = json!({"probe": "QONE QSKIP"});
+    let filtered_at_cap = detect_payload(
+        &filtered,
+        &probe_profile(1),
+        &[probe_rule(Some(BTreeSet::from(["QSKIP".to_string()])))],
+        &[],
+    );
+    assert_eq!(filtered_at_cap.hits.len(), 1);
+    assert!(
+        !filtered_at_cap.hit_limit_reached,
+        "a filtered nonqualifying candidate at the cap must not report truncation"
+    );
+
+    let mixed = json!({"probe": "QONE QSKIP QTWO"});
+    let discarded_after_filter = detect_payload(
+        &mixed,
+        &probe_profile(1),
+        &[probe_rule(Some(BTreeSet::from(["QSKIP".to_string()])))],
+        &[],
+    );
+    assert_eq!(discarded_after_filter.hits.len(), 1);
+    assert!(
+        discarded_after_filter.hit_limit_reached,
+        "the first discarded qualifying match after a filtered candidate reports truncation"
+    );
+}
 
 #[test]
 fn field_gate_matches_expected_pointer_suffixes() {

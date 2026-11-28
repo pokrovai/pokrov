@@ -62,6 +62,8 @@ use crate::{
     },
 };
 
+mod guard_approval;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootstrapArgs {
     pub config_path: Option<PathBuf>,
@@ -903,8 +905,19 @@ fn build_llm_handler(
 
     let resolved_provider_keys =
         resolve_llm_provider_keys(llm_config, config.security.fail_on_unresolved_provider_keys)?;
-    let routes = ProviderRouteTable::from_config(llm_config, &resolved_provider_keys)
-        .map_err(|error| BootstrapError::LlmProxy(error.to_string()))?;
+    let resolved_provider_headers =
+        resolve_llm_provider_headers(llm_config, config.security.fail_on_unresolved_provider_keys)?;
+    let routes = ProviderRouteTable::from_config(
+        llm_config,
+        &resolved_provider_keys,
+        &resolved_provider_headers,
+    )
+    .map_err(|error| BootstrapError::LlmProxy(error.to_string()))?;
+
+    // Approve every distinct static literal and assembled block the compiled
+    // routes can emit before the handler becomes dispatchable. This is local:
+    // no provider call and no readiness dependency.
+    guard_approval::approve_guard_material(llm_config, &routes, evaluator.as_deref())?;
 
     let metadata_mode = config.response_envelope.pokrov_metadata.mode;
     #[cfg(feature = "llm_payload_trace")]
@@ -1127,18 +1140,13 @@ fn resolve_llm_provider_keys(
     let mut unresolved_provider_keys = 0usize;
 
     for provider in &config.providers {
-        let Some(secret_ref) = SecretRef::parse(&provider.auth.api_key) else {
+        // Config validation trims the reference before parsing; runtime
+        // resolution must accept the same spelling.
+        let Some(secret_ref) = SecretRef::parse(provider.auth.api_key.trim()) else {
             continue;
         };
 
-        let secret = match secret_ref {
-            SecretRef::Env(ref name) => std::env::var(name).ok(),
-            SecretRef::File(ref path) => {
-                std::fs::read_to_string(path).ok().map(|content| content.trim().to_string())
-            }
-        };
-
-        let Some(secret) = secret else {
+        let Some(secret) = secret_ref.resolve() else {
             unresolved_provider_keys += 1;
             warn!(
                 component = "runtime",
@@ -1159,6 +1167,63 @@ fn resolve_llm_provider_keys(
     }
 
     Ok(keys)
+}
+
+fn resolve_llm_provider_headers(
+    config: &LlmConfig,
+    fail_on_unresolved_provider_keys: bool,
+) -> Result<
+    std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    BootstrapError,
+> {
+    let mut resolved_headers = std::collections::BTreeMap::new();
+    let mut unresolved_header_bindings = 0usize;
+
+    for provider in &config.providers {
+        if provider.auth.headers.is_empty() {
+            continue;
+        }
+
+        // Keep every resolved binding, even when some references failed.
+        // Routing compares this map against the configured header names, marks
+        // the provider unusable, and warns only about the actually missing
+        // headers instead of reporting every configured name as unresolved.
+        let mut provider_headers = std::collections::BTreeMap::new();
+        let mut provider_unresolved = 0usize;
+
+        for (name, raw_value) in &provider.auth.headers {
+            match SecretRef::parse(raw_value).and_then(|secret_ref| secret_ref.resolve()) {
+                Some(value) => {
+                    provider_headers.insert(name.clone(), value);
+                }
+                None => {
+                    unresolved_header_bindings += 1;
+                    provider_unresolved += 1;
+                }
+            }
+        }
+
+        if provider_unresolved > 0 {
+            warn!(
+                component = "runtime",
+                action = "llm_provider_headers_unresolved",
+                provider_id = %provider.id,
+                unresolved_headers = provider_unresolved,
+                configured_headers = provider.auth.headers.len(),
+                "failed to resolve provider auth header references; provider marked unavailable"
+            );
+        }
+
+        resolved_headers.insert(provider.id.clone(), provider_headers);
+    }
+
+    if fail_on_unresolved_provider_keys && unresolved_header_bindings > 0 {
+        return Err(BootstrapError::Security(format!(
+            "failed to resolve {unresolved_header_bindings} llm provider header binding(s)"
+        )));
+    }
+
+    Ok(resolved_headers)
 }
 
 fn resolve_git_commit() -> String {
@@ -1230,7 +1295,9 @@ async fn wait_until_runtime_started(lifecycle: SharedRuntimeLifecycle) {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_args, parse_peer_subject};
+    use super::{
+        parse_args, parse_peer_subject, resolve_llm_provider_headers, resolve_llm_provider_keys,
+    };
 
     #[test]
     fn parse_args_rejects_unknown_argument() {
@@ -1245,5 +1312,154 @@ mod tests {
         let error = parse_peer_subject(b"not-a-certificate")
             .expect_err("invalid DER input must fail subject parsing");
         assert!(error.contains("invalid x509 certificate"));
+    }
+
+    #[test]
+    fn partially_resolved_provider_headers_keep_resolved_bindings() {
+        let unique = format!(
+            "pokrov-bootstrap-header-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock should be after epoch")
+                .as_nanos()
+        );
+        let resolved_path = std::env::temp_dir().join(format!("{unique}-resolved.key"));
+        let missing_path = std::env::temp_dir().join(format!("{unique}-missing.key"));
+        std::fs::write(&resolved_path, "resolved-header-value")
+            .expect("resolved header fixture should be written");
+
+        let mut headers = std::collections::BTreeMap::new();
+        headers
+            .insert("x-api-key".to_string(), format!("file:{}", resolved_path.display()));
+        headers.insert("x-extra".to_string(), format!("file:{}", missing_path.display()));
+
+        let config = pokrov_config::model::LlmConfig {
+            providers: vec![pokrov_config::model::LlmProviderConfig {
+                id: "partial-provider".to_string(),
+                base_url: "http://127.0.0.1:1/v1".to_string(),
+                profile_id: None,
+                upstream_path: None,
+                auth: pokrov_config::model::LlmProviderAuthConfig {
+                    api_key: String::new(),
+                    headers: headers.into(),
+                },
+                timeout_ms: 1_000,
+                retry_budget: 0,
+                guards: None,
+                guard_carrier: None,
+                enabled: true,
+            }],
+            routes: Vec::new(),
+            defaults: pokrov_config::model::LlmDefaultsConfig {
+                profile_id: "default".to_string(),
+                output_sanitization: false,
+                guards: None,
+                stream_sanitization_max_buffer_bytes: 1024,
+            },
+            prompt_guards: None,
+        };
+
+        let resolved = resolve_llm_provider_headers(&config, false)
+            .expect("partial header resolution must not abort startup");
+        let provider_headers = resolved
+            .get("partial-provider")
+            .expect("partial header map must be kept for routing diagnostics");
+        assert_eq!(
+            provider_headers.get("x-api-key").map(String::as_str),
+            Some("resolved-header-value")
+        );
+        assert!(!provider_headers.contains_key("x-extra"));
+
+        let strict_error = resolve_llm_provider_headers(&config, true)
+            .expect_err("strict resolution must fail while a header is unresolved");
+        assert!(strict_error.to_string().contains("1 llm provider header binding"));
+
+        let _ = std::fs::remove_file(&resolved_path);
+    }
+
+    fn llm_config_with_provider_keys(
+        providers: &[(&str, String)],
+    ) -> pokrov_config::model::LlmConfig {
+        pokrov_config::model::LlmConfig {
+            providers: providers
+                .iter()
+                .map(|(id, api_key)| pokrov_config::model::LlmProviderConfig {
+                    id: (*id).to_string(),
+                    base_url: "http://127.0.0.1:1/v1".to_string(),
+                    profile_id: None,
+                    upstream_path: None,
+                    auth: pokrov_config::model::LlmProviderAuthConfig {
+                        api_key: api_key.clone(),
+                        headers: Default::default(),
+                    },
+                    timeout_ms: 1_000,
+                    retry_budget: 0,
+                    guards: None,
+                    guard_carrier: None,
+                    enabled: true,
+                })
+                .collect(),
+            routes: Vec::new(),
+            defaults: pokrov_config::model::LlmDefaultsConfig {
+                profile_id: "default".to_string(),
+                output_sanitization: false,
+                guards: None,
+                stream_sanitization_max_buffer_bytes: 1024,
+            },
+            prompt_guards: None,
+        }
+    }
+
+    fn unique_key_fixture_path(suffix: &str) -> std::path::PathBuf {
+        let unique = format!(
+            "pokrov-bootstrap-key-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock should be after epoch")
+                .as_nanos()
+        );
+        std::env::temp_dir().join(format!("{unique}-{suffix}"))
+    }
+
+    #[test]
+    fn provider_api_key_reference_is_trimmed_before_parse() {
+        let path = unique_key_fixture_path("resolved.key");
+        std::fs::write(&path, "  resolved-provider-key\n")
+            .expect("resolved key fixture should be written");
+        let config = llm_config_with_provider_keys(&[(
+            "trimmed-provider",
+            format!("  file:{}  ", path.display()),
+        )]);
+
+        let resolved = resolve_llm_provider_keys(&config, true)
+            .expect("whitespace-padded reference must resolve");
+        assert_eq!(
+            resolved.get("trimmed-provider").map(String::as_str),
+            Some("resolved-provider-key")
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn empty_provider_api_key_material_is_unresolved() {
+        let path = unique_key_fixture_path("empty.key");
+        std::fs::write(&path, " \n\t").expect("empty key fixture should be written");
+        let config = llm_config_with_provider_keys(&[(
+            "empty-provider",
+            format!("file:{}", path.display()),
+        )]);
+
+        let resolved = resolve_llm_provider_keys(&config, false)
+            .expect("empty material must not abort non-strict resolution");
+        assert!(!resolved.contains_key("empty-provider"));
+
+        let strict_error = resolve_llm_provider_keys(&config, true)
+            .expect_err("strict resolution must fail on empty material");
+        assert!(strict_error.to_string().contains("1 llm provider key binding"));
+
+        let _ = std::fs::remove_file(&path);
     }
 }

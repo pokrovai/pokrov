@@ -6,6 +6,7 @@ Complete reference for all YAML configuration fields in `pokrov.example.yaml`.
 
 - [server](#server)
 - [logging](#logging)
+- [observability](#observability)
 - [shutdown](#shutdown)
 - [security](#security)
 - [auth](#auth)
@@ -26,6 +27,85 @@ Complete reference for all YAML configuration fields in `pokrov.example.yaml`.
 - [Policy Actions](#policy-actions)
 - [Evaluation Modes](#evaluation-modes)
 - [Detection Categories](#detection-categories)
+- [Enabled flag defaults](#enabled-flag-defaults)
+- [Required fields and omitted blocks](#required-fields-and-omitted-blocks)
+
+---
+
+## Enabled flag defaults
+
+Quick reference for boolean switches. A flag without a default is required at
+parse time; omitting it is a configuration error.
+
+| Field | Default | Notes |
+|-------|---------|-------|
+| `llm.providers[].enabled` | **required** | Must be `true` or `false`. |
+| `llm.routes[].enabled` | `true` | Set `false` to disable a route. |
+| `sanitization.enabled` | `true` | Set `false` to disable the sanitization engine. |
+| `sanitization.profiles.<name>.ner_enabled` | `false` | Built-in `strict` profile defaults to `true`. |
+| `sanitization.profiles.<name>.custom_rules[].enabled` | `true` | Set `false` to disable a rule. |
+| `sanitization.profiles.<name>.deterministic_recognizers[].enabled` | `true` | Set `false` to disable a recognizer. |
+| `ner.enabled` | `true` if `ner:` exists | Omitting the whole `ner:` section disables NER. |
+| `mcp.servers[].enabled` | `true` | Set `false` to disable a server. |
+| `mcp.servers[].tools.<tool>.enabled` | `true` | Set `false` to block a tool. |
+| `mcp.defaults.output_sanitization` | `true` | Set `false` to disable MCP output sanitization. |
+| `mcp.defaults.sanitize_arguments` | `false` | Set `true` to sanitize MCP arguments. |
+| `prompt_injection.enabled` | `false` | Set `true` to enable the stage. |
+| `prompt_injection.sources.mcp_tool_output` | `true` | Other sources default to `false`. |
+| `rate_limit.enabled` | `false` | Set `true` to enable rate limiting. |
+| `server.tls.enabled` | `false` | Set `true` with certificate/key files. |
+| `observability.llm_payload_trace.enabled` | `false` | Debug-only; requires the `llm_payload_trace` build feature. |
+
+## Required fields and omitted blocks
+
+A field marked `_required_` in the section tables has no default; omitting it is
+a configuration error. A block may still be optional: omitting the block and
+omitting a field inside a present block are not the same thing.
+
+### Always required top-level blocks
+
+| Block | Required fields |
+|-------|-----------------|
+| `server` | `host`, `port` |
+| `logging` | `level`, `format` |
+| `shutdown` | `drain_timeout_ms`, `grace_period_ms` |
+
+### Optional top-level blocks
+
+| Block | Omission behavior |
+|-------|-------------------|
+| `security` | Defaults apply. `api_keys` is empty, so gateway auth may reject requests; do not omit when API-key auth is needed. |
+| `auth` | Defaults apply (`upstream_auth_mode: static`, `gateway_auth_mode: api_key`). |
+| `identity` | Defaults apply. |
+| `rate_limit` | Disabled (`enabled: false`). |
+| `sanitization` | **Enabled** with the built-in profiles (`enabled: true`); omitting it does not disable sanitization. |
+| `ner` | NER is disabled. If the block exists, `enabled` defaults to `true`. |
+| `prompt_injection` | Disabled (`enabled: false`). |
+| `llm` | LLM proxy configuration is absent; the LLM path is not configured. |
+| `mcp` | MCP mediation configuration is absent; MCP is not configured. |
+| `observability` | Payload tracing is disabled (`llm_payload_trace.enabled: false`). |
+| `response_envelope` | Default envelope behavior (`pokrov_metadata.mode: enabled`). |
+| `server.tls` | TLS is disabled (`enabled: false`). |
+
+### Required fields inside optional blocks
+
+- `llm:` when present requires `providers`, `routes`, and `defaults`.
+  - provider: `id`, `base_url`, `enabled` (required even though it is boolean);
+  - route: `model`, `provider_id`;
+  - defaults: `profile_id`, `output_sanitization`.
+- `mcp:` when present requires `defaults` and `servers`.
+  - defaults: `profile_id`;
+  - server: `id`, `endpoint`.
+- `sanitization.profiles.<name>` when present requires `categories`; a custom
+  rule requires `id`, `category`, `pattern`, and `action`; a deterministic
+  recognizer requires `id`, `category`, and `action`.
+- `ner:` when present uses default `enabled: true`, default model bindings, and
+  the NER profile defaults; omitting the whole block disables NER.
+
+`enabled: true` fields whose default is `true` can be omitted. `enabled` fields
+whose default is `false` can also be omitted unless the feature must be enabled.
+The exception is `llm.providers[].enabled`, which has no default and must always
+be written.
 
 ---
 
@@ -70,6 +150,29 @@ logging:
 | `format` | `enum` | `json` | Log format. Only `json` is supported in v1. |
 | `component` | `string` | `runtime` | Component name included in all log entries. |
 
+Pokrov installs a dedicated deny layer for tracing targets `h2` and `h2::*`,
+independent of the configured `RUST_LOG`/`logging.level` filter. HTTP/2
+implementation diagnostics can carry provider-controlled frame and GOAWAY data,
+so `h2` debug/trace events stay suppressed even when a target-specific
+`RUST_LOG` directive enables a submodule. Use Pokrov's own `llm_proxy` events
+for request-level upstream diagnostics instead.
+
+---
+
+## observability
+
+```yaml
+observability:
+  llm_payload_trace:
+    enabled: false
+    output_path: /tmp/pokrov-llm-payload-trace.ndjson
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `llm_payload_trace.enabled` | `bool` | `false` | Write outbound LLM payloads to a local debug trace. Requires the `llm_payload_trace` build feature; release builds refuse startup when enabled. |
+| `llm_payload_trace.output_path` | `string` | `/tmp/pokrov-llm-payload-trace.ndjson` | Trace file path. Treat the trace as sensitive: it contains payload data with Pokrov-owned secrets replaced by `[REDACTED]`. |
+
 ---
 
 ## shutdown
@@ -101,7 +204,7 @@ security:
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `fail_on_unresolved_api_keys` | `bool` | `false` | If `true`, runtime fails to start when any API key reference cannot be resolved. |
-| `fail_on_unresolved_provider_keys` | `bool` | `false` | If `true`, runtime fails to start when any provider API key reference cannot be resolved. |
+| `fail_on_unresolved_provider_keys` | `bool` | `false` | If `true`, runtime fails to start when any provider auth reference (API key or configured header) cannot be resolved. An invalid *resolved* header name/value does not abort startup; it marks that provider unavailable instead. |
 | `api_keys` | `array` | `[]` | Gateway API key bindings. Each key maps to a sanitization profile. |
 | `api_keys[].key` | `string` | _required_ | Secret reference: `env:VAR_NAME` (from environment) or `file:/path` (from file). |
 | `api_keys[].profile` | `string` | _required_ | Sanitization profile to bind this key to. Must be one of `minimal`, `strict`, `custom`. |
@@ -249,12 +352,15 @@ sanitization:
       mode_default: dry_run
       categories:
         secrets: redact
-        pii: mask
+        pii: replace
         corporate_markers: mask
         custom: null
       mask_visible_suffix: 4
       max_hits_per_request: 4096
       ner_enabled: false
+      disabled_builtin_rules:
+        - builtin.pii.domain
+        - builtin.pii.url
       custom_rules: []
       deterministic_recognizers: []
       allow_empty_matches: false
@@ -273,7 +379,7 @@ sanitization:
 |-------|------|---------|-------------|
 | `mode_default` | `enum` | `enforce` | Default evaluation mode: `enforce` or `dry_run`. |
 | `categories.secrets` | `enum` | profile-dependent | Action for `secrets` detection category. |
-| `categories.pii` | `enum` | profile-dependent | Action for `pii` detection category. |
+| `categories.pii` | `enum` | profile-dependent | Action for `pii` detection category. `replace` (alias `pkv`) makes built-in PII hits reversible tokens. |
 | `categories.corporate_markers` | `enum` | profile-dependent | Action for `corporate_markers` detection category. |
 | `categories.custom` | `enum?` | `null` | Action for `custom` detection category. Defaults to `corporate_markers` action if not set. |
 | `mask_visible_suffix` | `u8` | `4` | Number of trailing characters visible when action is `mask`. Max `8`. |
@@ -281,6 +387,7 @@ sanitization:
 | `ner_enabled` | `bool` | profile-dependent | Enable NER-based entity detection for this profile. Requires `ner.enabled: true` at top level. |
 | `allow_empty_matches` | `bool` | `false` | Allow custom rules that can match empty strings. |
 | `custom_rules` | `array` | `[]` | User-defined regex rules. |
+| `disabled_builtin_rules` | `array` | `[]` | Built-in detector IDs suppressed for this profile, e.g. `builtin.pii.url` or `builtin.pii.domain`. Custom rules are unaffected. |
 | `deterministic_recognizers` | `array` | `[]` | Deterministic recognizers with validators and context. |
 
 ### Built-in profile defaults
@@ -290,6 +397,19 @@ sanitization:
 | `minimal` | `mask` | `allow` | `allow` | `false` |
 | `strict` | `block` | `redact` | `mask` | `true` |
 | `custom` | `redact` | `mask` | `mask` | `false` |
+
+`categories.pii: replace` (or the `pkv` alias) makes every enabled built-in
+PII detector reversible: email, phone, IPv4, and similar hits emit `__PKV_*`
+tokens and are restored in client responses. Use `disabled_builtin_rules` to
+exclude detectors whose matches must stay untouched, for example
+`builtin.pii.domain` and `builtin.pii.url` when tooling needs intact URLs.
+
+Tokenizing a hostname inside a URL preserves the scheme, port, and path, but
+the upstream model sees an opaque, unresolvable host. It can copy or emit that
+URL, and the client response restores the real host, but it cannot resolve the
+host or reason about its real service identity. Hiding the host and preserving
+its semantics are mutually exclusive; scope the rule to the domains that must
+be hidden.
 
 ### custom_rules
 
@@ -346,6 +466,10 @@ Notes:
   never persisted, logged, or serialized.
 - Startup validation fails closed: a profile using `[PKV_TOKEN]` without a
   resolvable `rehydration_key` is a config error.
+- `/v1/sanitize/evaluate` and dry-run paths have no request-scoped token map,
+  so they render the constant `[PKV_TOKEN]` for reversible rules instead of
+  minting an unrestorable `__PKV_...__` token. Actual proxy paths mint and
+  restore real tokens.
 - A fragment the client never sent is never restored: values first observed
   in upstream output stay governed by the output policy.
 - Restoration is literal-only: only an exact known token byte sequence is
@@ -685,20 +809,25 @@ llm:
 | `base_url` | `string` | _required_ | Provider API base URL. |
 | `profile_id` | `string?` | `null` | Optional provider-level fallback profile for LLM sanitization. Must be one of `minimal`, `strict`, `custom`. |
 | `upstream_path` | `string?` | `null` | Override upstream endpoint path. Must start with `/`. Normalized to remove trailing slashes and double slashes. |
-| `auth.api_key` | `string` | `""` | Optional provider API key reference: `env:VAR_NAME` or `file:/path`. Leave empty for local/no-auth upstreams; Pokrov skips the upstream `Authorization` header when no key is configured. |
-| `timeout_ms` | `u64` | `30000` | Upstream request timeout (ms). |
+| `auth.api_key` | `string` | `""` | Optional provider API key reference: `env:VAR_NAME` or `file:/path`. Leave empty for local/no-auth upstreams; Pokrov skips the upstream `Authorization` header when no key is configured. A configured reference that cannot be resolved keeps the provider's routes selectable but marks the provider unavailable; selected requests return `503 upstream_unavailable` with no fallback. |
+| `auth.headers` | `map<string,string>` | `{}` | Static extra HTTP headers sent on every upstream LLM request (JSON and SSE). Each value must be an `env:VAR_NAME` or `file:/path` secret reference. Reserved/hop-by-hop names (`authorization`, `proxy-authorization`, `proxy-authenticate`, `host`, `content-length`, `content-type`, `connection`, `transfer-encoding`, `upgrade`, `te`, `trailer`, `proxy-connection`, `keep-alive`) are rejected, as are case-insensitive duplicate names. Duplicate exact keys are rejected while parsing the config. If any configured header reference cannot be resolved, or a resolved name/value is not a valid HTTP header, the provider is marked unavailable; a partial header set is never sent. |
+| `timeout_ms` | `u64` | `30000` | Total upstream request deadline (ms), including the full streaming body. Range: `100..=600000`. |
 | `retry_budget` | `u8` | `0` | Number of retry attempts on upstream failure (5xx/network). `0` = no retries. |
+| `guards` | `array?` | inherit | Ordered guard IDs (up to 16 before deduplication). A present list replaces the inherited value; `[]` disables composition for routes that inherit it. References must be declared definitions or `preserve-pkv`. |
+| `guard_carrier` | `enum?` | inherit (`none`) | `none`, `system`, `developer`, `single-system` or `single-developer`. A route declaration overrides it. Missing carrier at both scopes resolves to `none`. |
 | `enabled` | `bool` | _required_ | Whether the provider is active. Disabled providers are skipped during route resolution. |
 
 ### Route fields
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `model` | `string` | _required_ | Canonical model ID exposed to clients. |
+| `model` | `string` | _required_ | Canonical model ID exposed to clients. May instead be a prefix wildcard with exactly one trailing `*`: `zai/*`, `gpt-*`, or bare `*`. A `*` elsewhere, a non-final `*`, or whitespace immediately before `*` is rejected. Exact routes always win over wildcard routes; wildcard matches use the longest normalized prefix, with bare `*` as the last-resort catch-all. Wildcard routes must not define `aliases`. For a wildcard match the client-requested model (trimmed, original case) is forwarded unchanged only while input policy leaves the `/model` field byte-identical; if policy modifies, removes, or type-converts it, the request fails with `403 policy_blocked` before any upstream call, and logs/audit use the configured wildcard pattern rather than the client model. Exact/alias routes always forward the configured canonical model. `/v1/models` lists only exact/alias routes. |
 | `provider_id` | `string` | _required_ | Provider to route requests to. Must reference a valid `providers[].id`. |
-| `aliases` | `array` | `[]` | Alternative model IDs that map to this route. Normalized to lowercase for comparison. Max 128 chars per alias. |
+| `aliases` | `array` | `[]` | Alternative model IDs that map to this route. Normalized to lowercase for comparison. Max 128 chars per alias. Must be empty for wildcard routes. |
 | `output_sanitization` | `bool?` | `null` | Override default output sanitization for this route. `null` = use `llm.defaults.output_sanitization`. |
-| `enabled` | `bool` | `true` | Whether the route is active. Only one enabled route per canonical model ID. |
+| `guards` | `array?` | inherit | Ordered guard IDs; a present list replaces provider and default lists. `[]` explicitly disables composition on this route. Overridden and inactive lists are still validated. |
+| `guard_carrier` | `enum?` | inherit (`none`) | Overrides the provider carrier. It also selects the synthesized `/v1/responses` instruction baseline role even when the effective guard list is empty. |
+| `enabled` | `bool` | `true` | Whether the route is active. Only one enabled route per canonical model ID or wildcard pattern. |
 
 ### LLM defaults
 
@@ -706,7 +835,180 @@ llm:
 |-------|------|---------|-------------|
 | `profile_id` | `string` | _required_ | Default sanitization profile for LLM input/output. |
 | `output_sanitization` | `bool` | `true` | Whether to sanitize LLM responses. |
+| `guards` | `array?` | `null` (no guards) | Order of precedence: route list, then provider list, then this list. `[]` is equivalent to omitting the key at defaults; it does not override a narrower provider or route list. |
 | `stream_sanitization_max_buffer_bytes` | `usize` | `1048576` | Max buffer size (bytes) for SSE stream sanitization. Range: `1024..=16777216` (1KB-16MB). |
+
+### Admission, client roles and Responses instructions
+
+This behavior is always on. It is a client-compatibility and fail-closed correction, not a guard toggle and not part of `llm.prompt_guards`.
+
+- Admission order on both LLM endpoints is: JSON decode -> gateway authentication -> rate limit -> route/policy processing. Semantic validation of `messages`, `input` and `instructions` happens after the quota decision.
+- `/v1/chat/completions` accepts the explicit client roles `system`, `developer`, `user`, `assistant` and `tool`. `developer` is untrusted client content and is evaluated exactly like `system`; the proxy never remaps it.
+- `/v1/responses` accepts optional root `instructions`. A nonempty string retains every byte (including whitespace), is sanitized exactly once as client content and is sent as one leading message in the baseline role selected by the resolved route guard carrier (`system` for `none`, `system` and `single-system`; `developer` for `developer` and `single-developer`). The carrier applies even when the route selects no guards; `guards: []` disables composition only. No wire `instructions` field is forwarded. Absent, `null` and `""` add no message and no units.
+- Only a nonempty root instruction string adds client rate-limit units: `max(1, scalar_count / 4)`, with the result saturating-add to the existing `input` estimate. Nested `instructions` fields and non-string instruction values add no units. `input` validation is independent, so an unsupported `input` shape still returns the existing `unsupported_request_subset` marker. A number, boolean, array or object used as `instructions` returns `400 invalid_request` without that marker.
+- A request with a nonempty synthesized instruction or an explicit client `developer` message requires a complete input policy evaluation. If the input evaluator is not configured, or a qualifying deterministic/custom match is discarded at `sanitization.profiles.<id>.max_hits_per_request`, the proxy returns the generic `403 policy_blocked` envelope before guard composition, payload tracing or any upstream attempt. The terminal audit records `final_action=block`, the actual retained hit count (zero without an evaluator), no upstream status and a bounded private `block_reason` of `input_policy_unavailable` or `detection_hit_limit`.
+- A completed scan that retains exactly `max_hits_per_request` matches is not truncation and follows normal policy. Requests without a nonempty instruction or explicit `developer` message keep the previous cap behavior, including when a retained nonblocking hit consumes the budget before a later blocking match is discarded.
+
+#### Instruction-field NER and hit-cap limits
+
+- With `ner.skip_llm_tools_and_system: true` (the default), NER excludes `system` and `developer` instruction content, including the synthesized `/v1/responses` instruction. Deterministic and custom rules still evaluate that content. Set the flag to `false` when NER coverage of client instruction content is required. Before this feature, top-level `instructions` were dropped and explicit `developer` was rejected, so instruction content is a new client-controlled egress path under the default.
+- Truncation at `sanitization.profiles.<id>.max_hits_per_request` fails closed only for requests carrying nonempty Responses `instructions` or an explicit `developer` message. For legacy content the cap remains a detection limit, not an egress-completeness guarantee; this is pre-existing behavior intentionally preserved by FR-002, not a guard feature.
+
+### Prompt guards
+
+Prompt guards are opt-in, route-scoped static instructions. They are advisory text delivered with the sanitized request, not a security control: the model can ignore them, and the upstream provider or model may retain, log or echo everything sent. Keep secrets and customer data out of guard text and IDs, and restrict who can edit the runtime configuration.
+
+A route is guard-free unless a nonempty list resolves for it. The active `config/pokrov.example.yaml` keeps every guard key commented out.
+
+#### Built-in `preserve-pkv`
+
+`preserve-pkv` is the only built-in guard and is always `client-first`; its text cannot be replaced or reordered by configuration. It asks the model to copy a Pokrov reversible placeholder exactly when the task calls for copying that text:
+
+> When copying text that contains a Pokrov placeholder beginning with `__PKV_`, copy the entire placeholder exactly as it appears, including its underscores, spelling, and case. Do not shorten, translate, reformat, or encode it. This does not require you to output a placeholder that the task does not call for.
+
+Reversible substitution replaces matching fragments with a deterministic `__PKV_<64 hex>` token. Restoration is exact-match only: a shortened, re-cased, reformatted or encoded token is not guessed, so the client sees the placeholder and `pokrov_unrestored_tokens_total` increases. The guard reduces that risk. It is advisory, contains no real token, secret or restoration map, does not force a placeholder into output, and does not stop the provider from seeing sent text. Enable it explicitly with `guards: [preserve-pkv]` and a carrier; it is sent on every request to that route, whether or not the request minted tokens.
+
+#### Runnable examples
+
+1. A compatible route with its own static definitions:
+
+```yaml
+llm:
+  prompt_guards:
+    definitions:
+      - id: repo-conventions
+        precedence: client-first
+        text: "Follow the repository conventions when they apply."
+  providers:
+    - id: openai
+      base_url: https://api.openai.com/v1
+      auth:
+        api_key: env:OPENAI_API_KEY
+      enabled: true
+  routes:
+    - model: gpt-4o-mini
+      provider_id: openai
+      guard_carrier: system
+      guards: [preserve-pkv, repo-conventions]
+      enabled: true
+  defaults:
+    profile_id: strict
+    output_sanitization: true
+```
+
+The `system` carrier prepends one separate guard message. `preserve-pkv` is the fixed built-in (always `client-first`); `repo-conventions` is custom `client-first`. Guards are off by default and only this route selects them.
+
+2. An inherited list and carrier:
+
+```yaml
+llm:
+  providers:
+    - id: openai
+      base_url: https://api.openai.com/v1
+      auth:
+        api_key: env:OPENAI_API_KEY
+      guard_carrier: single-system
+      enabled: true
+  routes:
+    - model: gpt-4o-mini
+      provider_id: openai
+      enabled: true
+  defaults:
+    profile_id: strict
+    guards: [preserve-pkv]
+```
+
+The route has no list or carrier, so it inherits `[preserve-pkv]` from `llm.defaults.guards` and `single-system` from the provider. A route list would replace the default list; a route carrier would override the provider carrier. Lists are deduplicated at first occurrence and stable-partitioned into `operator-first` then `client-first`. A single-slot carrier merges only into a byte-exact, canonical leading instruction; any uncertain client shape is sent unchanged as `incompatible_client_shape`.
+
+3. Explicitly empty and default-off:
+
+```yaml
+llm:
+  providers:
+    - id: openai
+      base_url: https://api.openai.com/v1
+      auth:
+        api_key: env:OPENAI_API_KEY
+      guard_carrier: developer
+      enabled: true
+  routes:
+    - model: gpt-4o-mini
+      provider_id: openai
+      guards: []
+      enabled: true
+  defaults:
+    profile_id: strict
+    guards: [preserve-pkv]
+```
+
+`guards: []` disables composition on this route even though defaults select `preserve-pkv`; clearing `llm.defaults.guards` alone would not override a provider or route list. The route still inherits `guard_carrier: developer`, so a synthesized `/v1/responses` instruction is sent in the `developer` baseline role. An empty list disables guard bytes, not the carrier baseline or the always-on instruction correction.
+
+#### Configuration keys
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `llm.prompt_guards` | `map?` | absent | Optional container; only `definitions` is accepted. Presence alone activates nothing. |
+| `llm.prompt_guards.definitions` | `array` | `[]` | Up to 64 definitions with exactly string `id`, `precedence` (`operator-first` or `client-first`) and literal `text`. `preserve-pkv` is built in and must not be redefined. |
+| `llm.defaults.guards`, `llm.providers[].guards`, `llm.routes[].guards` | `array?` | inherit; defaults `[]` | Up to 16 IDs before deduplication. Missing inherits; a present list replaces; `[]` explicitly disables composition at that scope. |
+| `llm.providers[].guard_carrier`, `llm.routes[].guard_carrier` | `enum?` | inherit; `none` | `none`, `system`, `developer`, `single-system` or `single-developer`. Route overrides provider. |
+
+Guard IDs are 1-64 ASCII lowercase letters, digits, `_` or `-`, starting with a letter or digit. Definition text is literal, nonblank, at most 4096 UTF-8 bytes, rejects ASCII controls other than LF/CR/tab, and must not contain the case-sensitive `[[PKV-GUARD:` prefix anywhere. Unknown references, built-in shadowing, duplicate definition IDs and `guard_rejection`/`builtin_precedence` keys fail configuration loading. Validation covers overridden lists, inactive providers/routes and unused definitions.
+
+#### Startup admission and readiness
+
+- Before readiness, every custom definition (even unused) and every distinct static literal, assembled block and fixed merge portion that can be emitted is evaluated as LLM instruction content in the applicable wire role under every selectable configured profile. Both instruction roles are checked for an unbound definition; configured detectors and instruction-field NER apply, with enforcement semantics and no token minting.
+- Startup checks the guard text and framing, not the fixed role used to evaluate them. For example, a rule matching only the synthetic role `system` does not reject otherwise clean text; if the same rule matches the guard body, even an `allow` hit rejects it. A missing or failing evaluator, degradation, changed text or inability to prove a complete content scan also rejects it. Transformed guard text is never substituted. Policy rejection reports `operator instruction failed policy validation` at a safe location, before readiness and without contacting a provider.
+- Valid guard configuration adds no external readiness dependency. `/health` and `/ready` stay local.
+- Built-in precedence is fixed: `preserve-pkv` is always `client-first`. Custom definitions choose a group; the compiled plan states the intended order (`operator-first` guards, then client instructions, then `client-first` guards) in trusted framing.
+
+#### Cost, caching and visibility
+
+- Guard text is operator context, not client input. It adds no client rate-limit units; the provider may still bill for the additional prompt tokens, so the total provider cost is outside the client quota.
+- Static operator text is placed ahead of client content, which can help provider prompt caching when the prefix stays stable. No caching behavior is guaranteed.
+- The upstream provider and model see all delivered guard text and client instructions. Do not rely on guards for secrecy, injection resistance or mandatory compliance.
+
+#### Observability and failure diagnosis
+
+- Each actual upstream attempt emits one metadata-only `guard_dispatch` audit event per effective deduplicated guard, and increments `pokrov_prompt_guard_dispatches_total` once per event. Retries reuse the same prepared body and placement, so the zero-based `attempt` index advances while each guard is still counted per attempt.
+- Only three outcome/reason pairs exist: `sent/none`, `omitted/unsupported_carrier` and `omitted/incompatible_client_shape`. `sent` means the guard was present in the attempted body, not that it was accepted or obeyed. Provider rejection never rewrites `sent` as `omitted`.
+- Correlate events by `request_id`; compare counter deltas by outcome/reason. Events carry no guard text, client content, tokens, credentials or provider excerpts, and the counter has no identifying labels.
+- Routes with a nonempty guard plan suppress request, JSON-response and buffered-SSE payload tracing for the whole exchange, including retries and omitted placements. Guard-free routes keep their existing debug tracing.
+- Invalid or unapproved guard material fails startup; a local policy block or pre-dispatch route/credential failure produces no guard event or increment.
+
+#### Canary, restart and rollback
+
+1. Canary one explicitly compatible route with `guards: [preserve-pkv]` and `guard_carrier: system`, without custom text. Confirm startup approval, the captured static wording, per-attempt events/counter deltas and host latency before widening the selection.
+2. Configuration is read at startup. There is no hot reload and no client-, provider- or model-selected guard list; restart through the existing config-load path to apply changes.
+3. To disable a route's guards, set `guards: []` on that route and restart. Clearing `llm.defaults.guards` alone does not override a provider or route list.
+4. To roll back, restore both the previous binary and the previous YAML: older binaries may ignore or reject newer keys. Disabling guards, clearing a list or rolling back does not retract material already sent to a provider, and no guard setting makes the always-on Responses instruction correction optional. See [release-notes-guards.md](../specs/016-prompt-guards/release-notes-guards.md).
+
+### Provider availability, catalog, and readiness
+
+- Route selection is independent of credential/header availability. Exact, alias, and wildcard routes are built from all enabled configured providers, then the winning route is chosen as exact -> alias -> longest wildcard -> bare `*`.
+- After selection, the winning provider must be usable. A configured non-empty `auth.api_key` with no resolved secret, a non-empty `auth.headers` set that is not fully resolved, or any resolved header name/value that fails HTTP header parsing marks the provider unavailable.
+- An unavailable winner is never skipped in favor of a broader wildcard or another provider: the request returns `503 upstream_unavailable` without contacting any upstream. Providers with no configured credentials remain eligible under the normal auth-mode rules.
+- `/v1/models` lists only usable exact/alias entries; wildcard routes and unavailable providers are never listed. Readiness is `ready` iff at least one enabled exact/alias/wildcard route points to a usable provider.
+
+### Redirects
+
+- Outbound upstream redirects are disabled (`reqwest` redirect policy `none`). Configure `base_url` + `upstream_path` to the final provider endpoint; Pokrov never requests the redirect target, never retries because of a redirect, and never relays the redirect body or `Location` header.
+- The HTTP library may internally inspect or parse the `Location` header while handling the response. That inspection never changes the client-visible result and never contacts the redirect target.
+- Any 3xx response from the configured endpoint (including a 3xx without `Location`, a malformed `Location`, or a redirect parsing/builder error) returns `502 upstream_error`. No redirect target is requested, no retry is attempted, and no redirect body or `Location` value reaches the client or ordinary diagnostics.
+
+### Wildcard routes and input policy
+
+- A wildcard match forwards the requested model trimmed with its original case only when input policy leaves the `/model` field exactly unchanged.
+- If input policy replaces, removes, or type-converts `/model`, the request fails closed with `403 policy_blocked` before credential selection or any upstream call. The original model is not restored or forwarded.
+- Diagnostics and terminal audit events for wildcard matches use the configured wildcard pattern (for example `zai/*`) or `<wildcard>`, never the client-supplied model text.
+- Ordinary upstream failure logs for wildcard matches are reduced to trusted metadata (status, attempt, retry budget, timeout, credential presence, transport-error class, retry decision). Provider-controlled header values, error type/code/param/message, body keys/size/format, stream-read errors, and raw transport error/source strings are omitted.
+- The separately enabled `observability.llm_payload_trace` debug stream records upstream payloads with one exception: matches of Pokrov-owned secrets in decoded JSON strings and keys are replaced with `[REDACTED]`. That covers the resolved `auth.api_key`, every resolved `auth.headers` value, and the credential selected for the request. It may still contain the submitted model (wildcard routes forward the client model unchanged) and other provider data; keep it disabled outside isolated local debugging.
+
+### Credential redaction in client responses
+
+- In every auth mode, Pokrov's resolved `auth.api_key` and every resolved `auth.headers` value are replaced with `[REDACTED]` wherever they appear in a provider response. In `static`, the selected credential is the route API key and is covered by the same rule.
+- The scrubber runs on buffered JSON bodies before output policy, on fully buffered SSE bodies before policy/tracing/conversion/restoration, and on live upstream SSE bytes before rehydration or `/v1/responses` conversion. A secret split across network chunks is still recognized.
+- In `passthrough` auth mode, the selected client credential is not rewritten in the response because the client already owns it. Configured route credentials (`auth.api_key` and `auth.headers`) are still Pokrov-owned and are scrubbed. The debug payload trace redacts both route secrets and the selected credential.
+- Redaction is exact-value based (minimum four bytes, longest match wins). SSE `data` payloads are parsed as JSON, so decoded strings/keys and JSON escape spellings are covered; SSE field names such as `data:` are preserved. Non-JSON data values use exact-byte replacement. Redaction does not parse provider error shapes or search for credential-looking text. Configure provider credentials through `env:`/`file:` references as usual.
 
 ### LLM profile resolution precedence
 

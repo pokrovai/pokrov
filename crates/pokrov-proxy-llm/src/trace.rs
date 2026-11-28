@@ -10,7 +10,10 @@ use std::{
 use serde::Serialize;
 use serde_json::Value;
 
-/// Trace sink used only in local debug builds to capture exact upstream payloads.
+use crate::redaction::SecretScrubber;
+
+/// Trace sink used only in local debug builds to capture upstream payloads.
+/// Known Pokrov-owned secrets are redacted before each record is written.
 #[derive(Debug, Clone)]
 pub struct LlmPayloadTraceSink {
     writer: Arc<Mutex<BufWriter<File>>>,
@@ -29,13 +32,14 @@ impl LlmPayloadTraceSink {
         Ok(Self { writer: Arc::new(Mutex::new(BufWriter::new(file))) })
     }
 
-    pub fn emit_request_payload(
+    pub(crate) fn emit_request_payload(
         &self,
         request_id: &str,
         provider_id: &str,
         endpoint: &str,
         attempt: u8,
         payload: &Value,
+        scrubber: &SecretScrubber,
     ) {
         self.emit_payload(
             "llm_upstream_payload",
@@ -44,15 +48,17 @@ impl LlmPayloadTraceSink {
             endpoint,
             attempt,
             payload,
+            scrubber,
         );
     }
 
-    pub fn emit_response_payload(
+    pub(crate) fn emit_response_payload(
         &self,
         request_id: &str,
         provider_id: &str,
         endpoint: &str,
         payload: &Value,
+        scrubber: &SecretScrubber,
     ) {
         self.emit_payload(
             "llm_final_response_payload",
@@ -61,9 +67,11 @@ impl LlmPayloadTraceSink {
             endpoint,
             0,
             payload,
+            scrubber,
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_payload(
         &self,
         event: &'static str,
@@ -72,7 +80,19 @@ impl LlmPayloadTraceSink {
         endpoint: &str,
         attempt: u8,
         payload: &Value,
+        scrubber: &SecretScrubber,
     ) {
+        // The trace is debug-only, but it must never carry a known secret that
+        // a provider echoed back. Redaction happens on a copy so the caller's
+        // client-visible payload is untouched.
+        let redacted;
+        let payload = if scrubber.is_empty() {
+            payload
+        } else {
+            redacted = scrubber.redact_json(payload);
+            &redacted
+        };
+
         let ts_unix_ms = now_unix_ms();
         let line = TraceRecord {
             trace_stream: "llm_payload_trace",

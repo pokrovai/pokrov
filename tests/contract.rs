@@ -10,6 +10,8 @@ mod llm_proxy_stream_contract;
 mod mcp_mediation_api_contract;
 #[path = "contract/release_evidence_contract.rs"]
 mod release_evidence_contract;
+#[path = "common/prompt_guard_evidence_test_support.rs"]
+pub mod prompt_guard_evidence_test_support;
 #[path = "contract/responses_api_contract.rs"]
 mod responses_api_contract;
 #[path = "contract/runtime_api_contract.rs"]

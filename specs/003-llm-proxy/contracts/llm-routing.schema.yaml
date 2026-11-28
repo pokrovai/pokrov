@@ -28,6 +28,8 @@ properties:
           $ref: '#/$defs/Route'
       defaults:
         $ref: '#/$defs/Defaults'
+      prompt_guards:
+        $ref: '#/$defs/PromptGuards'
 
 $defs:
   SecretRef:
@@ -55,11 +57,13 @@ $defs:
       auth:
         type: object
         additionalProperties: false
-        required:
-          - api_key
         properties:
           api_key:
             $ref: '#/$defs/SecretRef'
+          headers:
+            type: object
+            additionalProperties:
+              $ref: '#/$defs/SecretRef'
       timeout_ms:
         type: integer
         minimum: 100
@@ -70,6 +74,10 @@ $defs:
         minimum: 0
         maximum: 3
         default: 0
+      guards:
+        $ref: '#/$defs/GuardIdList'
+      guard_carrier:
+        $ref: '#/$defs/GuardCarrier'
       enabled:
         type: boolean
 
@@ -90,6 +98,10 @@ $defs:
         maxLength: 64
       output_sanitization:
         type: boolean
+      guards:
+        $ref: '#/$defs/GuardIdList'
+      guard_carrier:
+        $ref: '#/$defs/GuardCarrier'
       enabled:
         type: boolean
         default: true
@@ -109,15 +121,85 @@ $defs:
           - custom
       output_sanitization:
         type: boolean
+      guards:
+        $ref: '#/$defs/GuardIdList'
       stream_sanitization_max_buffer_bytes:
         type: integer
         minimum: 1024
         maximum: 16777216
         default: 1048576
 
+  GuardId:
+    type: string
+    minLength: 1
+    maxLength: 64
+    pattern: '^[a-z0-9][a-z0-9_-]{0,63}$'
+    description: Lower-case ASCII guard identifier.
+
+  GuardIdList:
+    type: array
+    maxItems: 16
+    items:
+      $ref: '#/$defs/GuardId'
+    description: >-
+      Ordered activation list; entries are deduplicated at first occurrence.
+      The 16-entry limit applies before deduplication.
+
+  GuardCarrier:
+    type: string
+    enum:
+      - none
+      - system
+      - developer
+      - single-system
+      - single-developer
+
+  PromptGuardDefinition:
+    type: object
+    additionalProperties: false
+    required:
+      - id
+      - precedence
+      - text
+    properties:
+      id:
+        $ref: '#/$defs/GuardId'
+      precedence:
+        type: string
+        enum:
+          - operator-first
+          - client-first
+      text:
+        type: string
+        description: >-
+          Literal operator text. maxLength counts Unicode characters; runtime
+          validation applies the same 4096 limit to UTF-8 bytes.
+        minLength: 1
+        maxLength: 4096
+
+  PromptGuards:
+    type: object
+    additionalProperties: false
+    properties:
+      definitions:
+        type: array
+        maxItems: 64
+        items:
+          $ref: '#/$defs/PromptGuardDefinition'
+
 x-validation-rules:
   - provider ids must be unique
   - each model must map to at most one enabled route
   - route provider_id must reference an existing enabled provider
   - "secrets must be referenced via env: or file: only"
+  - "auth.headers values must be env: or file: secret references"
   - raw API keys in config are forbidden
+  - guard definition ids must match ^[a-z0-9][a-z0-9_-]{0,63}$ and must be unique
+  - guard definition ids must not shadow the fixed built-in guard
+  - guard definition text must be nonblank and at most 4096 UTF-8 bytes even though schema maxLength counts characters
+  - "guard definition text must not contain ASCII control characters other than LF, CR or tab and must not contain the reserved [[PKV-GUARD: prefix"
+  - guard lists keep at most 16 ids before first-occurrence deduplication; "[]" disables an inherited list
+  - guard lists may reference only declared definitions or the preserve-pkv built-in, including overridden lists and lists on inactive providers or routes
+  - guard containers reject explicit null, empty scalars and wrong types; guard_carrier accepts only none, system, developer, single-system or single-developer
+  - guard_rejection is rejected whenever the key is present at provider or route scope, including none and null
+  - builtin_precedence is not configurable

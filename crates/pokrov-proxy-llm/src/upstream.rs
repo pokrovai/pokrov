@@ -1,26 +1,50 @@
 use std::{env, fs, time::Duration};
 
-use http::StatusCode;
+use pokrov_metrics::hooks::SharedRuntimeMetricsHooks;
 use serde_json::Value;
 use tokio::time::sleep;
 
 #[cfg(feature = "llm_payload_trace")]
 use crate::trace::LlmPayloadTraceSink;
+#[cfg(feature = "llm_payload_trace")]
+use crate::redaction::SecretScrubber;
 use crate::{
     errors::LLMProxyError,
-    types::{RouteResolution, UpstreamJsonResponse, UpstreamStreamResponse},
+    guards::GuardPlacement,
+    types::{RouteMatchKind, RouteResolution, UpstreamJsonResponse, UpstreamStreamResponse},
 };
 
-#[derive(Debug, Clone)]
+mod guard_dispatch;
+mod retry;
+
+use self::retry::{
+    classify_transport_error, compute_retry_delay, format_error_sources, map_upstream_status_error,
+    map_upstream_transport_error, should_retry_status, to_status_code,
+};
+
+/// True when ordinary diagnostics must omit provider-controlled details:
+/// wildcard routes forward a client-supplied model, routes with configured
+/// secret-backed headers can have those values echoed back, and guarded
+/// exchanges must keep guard-bearing payloads out of diagnostics entirely.
+pub(crate) fn route_redacts_details(route: &RouteResolution) -> bool {
+    route.match_kind == RouteMatchKind::Wildcard
+        || !route.upstream_headers.is_empty()
+        || route.guard_plan.is_some()
+}
+
+#[derive(Clone)]
 pub struct UpstreamClient {
     client: reqwest::Client,
+    metrics: SharedRuntimeMetricsHooks,
     #[cfg(feature = "llm_payload_trace")]
     payload_trace_sink: Option<LlmPayloadTraceSink>,
 }
 
 impl UpstreamClient {
-    pub fn new() -> Result<Self, LLMProxyError> {
-        let builder = reqwest::Client::builder().pool_max_idle_per_host(16);
+    pub fn new(metrics: SharedRuntimeMetricsHooks) -> Result<Self, LLMProxyError> {
+        let builder = reqwest::Client::builder()
+            .pool_max_idle_per_host(16)
+            .redirect(reqwest::redirect::Policy::none());
         let builder = apply_standard_tls_env(builder).map_err(|error| {
             LLMProxyError::upstream_unavailable(
                 "system",
@@ -38,6 +62,7 @@ impl UpstreamClient {
 
         Ok(Self {
             client,
+            metrics,
             #[cfg(feature = "llm_payload_trace")]
             payload_trace_sink: None,
         })
@@ -57,31 +82,69 @@ impl UpstreamClient {
         request_id: &str,
         route: &RouteResolution,
         payload: &Value,
+        guard_placement: Option<GuardPlacement>,
         upstream_credential: Option<&str>,
     ) -> Result<UpstreamJsonResponse, LLMProxyError> {
         let endpoint = build_endpoint(&route.base_url, &route.effective_upstream_path);
         let bearer = upstream_credential.or(route.api_key.as_deref());
+        // The trace scrubber and request-payload trace exist only for
+        // guard-free exchanges; a guarded route suppresses the whole
+        // exchange, including retries and omitted placements.
+        #[cfg(feature = "llm_payload_trace")]
+        let scrubber =
+            route.guard_plan.is_none().then(|| SecretScrubber::from_route(route, bearer));
+        // Wildcard routes carry a client-supplied model and arbitrary provider
+        // error text, and routes that send configured secret-backed headers can
+        // have those values echoed back in provider diagnostics. Ordinary
+        // logging must never record provider details in either case.
+        let redact_details = route_redacts_details(route);
 
         for attempt in 0..=route.retry_budget {
             #[cfg(feature = "llm_payload_trace")]
-            self.emit_payload_trace(request_id, route, &endpoint, attempt, payload);
+            if let Some(scrubber) = scrubber.as_ref() {
+                self.emit_payload_trace(request_id, route, &endpoint, attempt, payload, scrubber);
+            }
 
             let mut request = self.client.post(&endpoint);
             if let Some(token) = bearer {
                 request = request.bearer_auth(token);
             }
+            if !route.upstream_headers.is_empty() {
+                request = apply_static_upstream_headers(request, &route.upstream_headers);
+            }
             let response =
                 request.timeout(Duration::from_millis(route.timeout_ms)).json(payload).send().await;
 
+            // The attempt exists once `send` resolves, so account for exactly
+            // this submission before inspecting the response.
+            self.emit_guard_dispatch(request_id, route, attempt, guard_placement);
+
             match response {
                 Ok(response) => {
+                    // Redirects are never followed: the configured endpoint is
+                    // the only allowed upstream target, so a 3xx is a hard
+                    // upstream failure and its body/Location stay unread.
+                    if response.status().is_redirection() {
+                        return Err(reject_upstream_redirect(
+                            request_id,
+                            &route.provider_id,
+                            &endpoint,
+                            response.status(),
+                        ));
+                    }
+
                     if response.status().is_success() {
                         let status = response.status();
                         let body = response.json::<Value>().await.map_err(|error| {
+                            let message = if redact_details {
+                                "upstream returned invalid JSON".to_string()
+                            } else {
+                                format!("upstream returned invalid JSON: {error}")
+                            };
                             LLMProxyError::upstream_error(
                                 request_id,
                                 Some(route.provider_id.clone()),
-                                format!("upstream returned invalid JSON: {error}"),
+                                message,
                             )
                         })?;
 
@@ -91,22 +154,39 @@ impl UpstreamClient {
                     let status = response.status();
                     let headers = response.headers().clone();
                     let will_retry = should_retry_status(status) && attempt < route.retry_budget;
-                    let base_summary = UpstreamErrorSummary::from_headers(&headers);
-                    tracing::warn!(
-                        component = "llm_proxy",
-                        action = "upstream_status_error",
-                        request_id = request_id,
-                        provider_id = %route.provider_id,
-                        endpoint = endpoint,
-                        attempt = attempt,
-                        retry_budget = route.retry_budget,
-                        timeout_ms = route.timeout_ms,
-                        status = status.as_u16(),
-                        will_retry = will_retry,
-                        credential_present = bearer.is_some(),
-                        upstream_content_type = ?base_summary.content_type,
-                        upstream_request_id = ?base_summary.request_id,
-                    );
+                    if redact_details {
+                        tracing::warn!(
+                            component = "llm_proxy",
+                            action = "upstream_status_error",
+                            request_id = request_id,
+                            provider_id = %route.provider_id,
+                            endpoint = %endpoint,
+                            attempt = attempt,
+                            retry_budget = route.retry_budget,
+                            timeout_ms = route.timeout_ms,
+                            status = status.as_u16(),
+                            will_retry = will_retry,
+                            credential_present = bearer.is_some(),
+                            "upstream returned non-success status"
+                        );
+                    } else {
+                        let base_summary = UpstreamErrorSummary::from_headers(&headers);
+                        tracing::warn!(
+                            component = "llm_proxy",
+                            action = "upstream_status_error",
+                            request_id = request_id,
+                            provider_id = %route.provider_id,
+                            endpoint = %endpoint,
+                            attempt = attempt,
+                            retry_budget = route.retry_budget,
+                            timeout_ms = route.timeout_ms,
+                            status = status.as_u16(),
+                            will_retry = will_retry,
+                            credential_present = bearer.is_some(),
+                            upstream_content_type = ?base_summary.content_type,
+                            upstream_request_id = ?base_summary.request_id,
+                        );
+                    }
 
                     if will_retry {
                         let delay = compute_retry_delay(status, &headers, attempt);
@@ -116,31 +196,48 @@ impl UpstreamClient {
                         continue;
                     }
 
-                    let summary = summarize_upstream_error_response(response).await;
-                    tracing::warn!(
-                        component = "llm_proxy",
-                        action = "upstream_status_error_detail",
-                        request_id = request_id,
-                        provider_id = %route.provider_id,
-                        endpoint = endpoint,
-                        attempt = attempt,
-                        retry_budget = route.retry_budget,
-                        timeout_ms = route.timeout_ms,
-                        status = status.as_u16(),
-                        credential_present = bearer.is_some(),
-                        upstream_content_type = ?summary.content_type,
-                        upstream_request_id = ?summary.request_id,
-                        upstream_error_type = ?summary.error_type,
-                        upstream_error_code = ?summary.error_code,
-                        upstream_error_param = ?summary.error_param,
-                        upstream_error_message_present = summary.error_message_present,
-                        upstream_error_message_len = ?summary.error_message_len,
-                        upstream_top_level_keys = ?summary.top_level_keys,
-                        upstream_error_object_keys = ?summary.error_object_keys,
-                        upstream_body_bytes = summary.body_bytes,
-                        upstream_body_format = summary.body_format,
-                        response_read_error = ?summary.response_read_error,
-                    );
+                    if redact_details {
+                        tracing::warn!(
+                            component = "llm_proxy",
+                            action = "upstream_status_error_detail",
+                            request_id = request_id,
+                            provider_id = %route.provider_id,
+                            endpoint = %endpoint,
+                            attempt = attempt,
+                            retry_budget = route.retry_budget,
+                            timeout_ms = route.timeout_ms,
+                            status = status.as_u16(),
+                            will_retry = will_retry,
+                            credential_present = bearer.is_some(),
+                            "upstream error details withheld for redacted route"
+                        );
+                    } else {
+                        let summary = summarize_upstream_error_response(response).await;
+                        tracing::warn!(
+                            component = "llm_proxy",
+                            action = "upstream_status_error_detail",
+                            request_id = request_id,
+                            provider_id = %route.provider_id,
+                            endpoint = %endpoint,
+                            attempt = attempt,
+                            retry_budget = route.retry_budget,
+                            timeout_ms = route.timeout_ms,
+                            status = status.as_u16(),
+                            credential_present = bearer.is_some(),
+                            upstream_content_type = ?summary.content_type,
+                            upstream_request_id = ?summary.request_id,
+                            upstream_error_type = ?summary.error_type,
+                            upstream_error_code = ?summary.error_code,
+                            upstream_error_param = ?summary.error_param,
+                            upstream_error_message_present = summary.error_message_present,
+                            upstream_error_message_len = ?summary.error_message_len,
+                            upstream_top_level_keys = ?summary.top_level_keys,
+                            upstream_error_object_keys = ?summary.error_object_keys,
+                            upstream_body_bytes = summary.body_bytes,
+                            upstream_body_format = summary.body_format,
+                            response_read_error = ?summary.response_read_error,
+                        );
+                    }
 
                     return Err(map_upstream_status_error(
                         request_id,
@@ -153,24 +250,43 @@ impl UpstreamClient {
                     let is_connect = error.is_connect();
                     let will_retry = attempt < route.retry_budget && (is_timeout || is_connect);
                     let transport_error_class = classify_transport_error(&error);
-                    let error_sources = format_error_sources(&error);
-                    tracing::warn!(
-                        component = "llm_proxy",
-                        action = "upstream_transport_error",
-                        request_id = request_id,
-                        provider_id = %route.provider_id,
-                        endpoint = endpoint,
-                        attempt = attempt,
-                        retry_budget = route.retry_budget,
-                        timeout_ms = route.timeout_ms,
-                        is_timeout = is_timeout,
-                        is_connect = is_connect,
-                        transport_error_class = transport_error_class,
-                        will_retry = will_retry,
-                        credential_present = bearer.is_some(),
-                        error_sources = error_sources,
-                        error = %error,
-                    );
+                    if redact_details {
+                        tracing::warn!(
+                            component = "llm_proxy",
+                            action = "upstream_transport_error",
+                            request_id = request_id,
+                            provider_id = %route.provider_id,
+                            endpoint = %endpoint,
+                            attempt = attempt,
+                            retry_budget = route.retry_budget,
+                            timeout_ms = route.timeout_ms,
+                            is_timeout = is_timeout,
+                            is_connect = is_connect,
+                            transport_error_class = transport_error_class,
+                            will_retry = will_retry,
+                            credential_present = bearer.is_some(),
+                            "upstream transport error"
+                        );
+                    } else {
+                        let error_sources = format_error_sources(&error);
+                        tracing::warn!(
+                            component = "llm_proxy",
+                            action = "upstream_transport_error",
+                            request_id = request_id,
+                            provider_id = %route.provider_id,
+                            endpoint = %endpoint,
+                            attempt = attempt,
+                            retry_budget = route.retry_budget,
+                            timeout_ms = route.timeout_ms,
+                            is_timeout = is_timeout,
+                            is_connect = is_connect,
+                            transport_error_class = transport_error_class,
+                            will_retry = will_retry,
+                            credential_present = bearer.is_some(),
+                            error_sources = error_sources,
+                            error = %error,
+                        );
+                    }
 
                     if will_retry {
                         continue;
@@ -180,6 +296,7 @@ impl UpstreamClient {
                         request_id,
                         route.provider_id.clone(),
                         error,
+                        redact_details,
                     ));
                 }
             }
@@ -197,48 +314,96 @@ impl UpstreamClient {
         request_id: &str,
         route: &RouteResolution,
         payload: &Value,
+        guard_placement: Option<GuardPlacement>,
         upstream_credential: Option<&str>,
     ) -> Result<UpstreamStreamResponse, LLMProxyError> {
         let endpoint = build_endpoint(&route.base_url, &route.effective_upstream_path);
         let bearer = upstream_credential.or(route.api_key.as_deref());
+        // See `execute_json`: guarded routes never pay for trace-only state.
+        #[cfg(feature = "llm_payload_trace")]
+        let scrubber =
+            route.guard_plan.is_none().then(|| SecretScrubber::from_route(route, bearer));
+        // Wildcard routes carry a client-supplied model and arbitrary provider
+        // error text, and routes that send configured secret-backed headers can
+        // have those values echoed back in provider diagnostics. Ordinary
+        // logging must never record provider details in either case.
+        let redact_details = route_redacts_details(route);
 
         for attempt in 0..=route.retry_budget {
             #[cfg(feature = "llm_payload_trace")]
-            self.emit_payload_trace(request_id, route, &endpoint, attempt, payload);
+            if let Some(scrubber) = scrubber.as_ref() {
+                self.emit_payload_trace(request_id, route, &endpoint, attempt, payload, scrubber);
+            }
 
             let mut request = self.client.post(&endpoint);
             if let Some(token) = bearer {
                 request = request.bearer_auth(token);
             }
+            if !route.upstream_headers.is_empty() {
+                request = apply_static_upstream_headers(request, &route.upstream_headers);
+            }
             let response =
                 request.timeout(Duration::from_millis(route.timeout_ms)).json(payload).send().await;
 
+            // The attempt exists once `send` resolves, so account for exactly
+            // this submission before inspecting the response.
+            self.emit_guard_dispatch(request_id, route, attempt, guard_placement);
+
             match response {
                 Ok(response) => {
+                    if response.status().is_redirection() {
+                        return Err(reject_upstream_redirect(
+                            request_id,
+                            &route.provider_id,
+                            &endpoint,
+                            response.status(),
+                        ));
+                    }
+
                     if response.status().is_success() {
-                        let status = to_status_code(response.status());
-                        return Ok(UpstreamStreamResponse { status, body: response });
+                        let status = response.status();
+                        return Ok(UpstreamStreamResponse {
+                            status: to_status_code(status),
+                            body: response,
+                        });
                     }
 
                     let status = response.status();
                     let headers = response.headers().clone();
                     let will_retry = should_retry_status(status) && attempt < route.retry_budget;
-                    let base_summary = UpstreamErrorSummary::from_headers(&headers);
-                    tracing::warn!(
-                        component = "llm_proxy",
-                        action = "upstream_status_error",
-                        request_id = request_id,
-                        provider_id = %route.provider_id,
-                        endpoint = endpoint,
-                        attempt = attempt,
-                        retry_budget = route.retry_budget,
-                        timeout_ms = route.timeout_ms,
-                        status = status.as_u16(),
-                        will_retry = will_retry,
-                        credential_present = bearer.is_some(),
-                        upstream_content_type = ?base_summary.content_type,
-                        upstream_request_id = ?base_summary.request_id,
-                    );
+                    if redact_details {
+                        tracing::warn!(
+                            component = "llm_proxy",
+                            action = "upstream_status_error",
+                            request_id = request_id,
+                            provider_id = %route.provider_id,
+                            endpoint = %endpoint,
+                            attempt = attempt,
+                            retry_budget = route.retry_budget,
+                            timeout_ms = route.timeout_ms,
+                            status = status.as_u16(),
+                            will_retry = will_retry,
+                            credential_present = bearer.is_some(),
+                            "upstream returned non-success status"
+                        );
+                    } else {
+                        let base_summary = UpstreamErrorSummary::from_headers(&headers);
+                        tracing::warn!(
+                            component = "llm_proxy",
+                            action = "upstream_status_error",
+                            request_id = request_id,
+                            provider_id = %route.provider_id,
+                            endpoint = %endpoint,
+                            attempt = attempt,
+                            retry_budget = route.retry_budget,
+                            timeout_ms = route.timeout_ms,
+                            status = status.as_u16(),
+                            will_retry = will_retry,
+                            credential_present = bearer.is_some(),
+                            upstream_content_type = ?base_summary.content_type,
+                            upstream_request_id = ?base_summary.request_id,
+                        );
+                    }
 
                     if will_retry {
                         let delay = compute_retry_delay(status, &headers, attempt);
@@ -248,31 +413,48 @@ impl UpstreamClient {
                         continue;
                     }
 
-                    let summary = summarize_upstream_error_response(response).await;
-                    tracing::warn!(
-                        component = "llm_proxy",
-                        action = "upstream_status_error_detail",
-                        request_id = request_id,
-                        provider_id = %route.provider_id,
-                        endpoint = endpoint,
-                        attempt = attempt,
-                        retry_budget = route.retry_budget,
-                        timeout_ms = route.timeout_ms,
-                        status = status.as_u16(),
-                        credential_present = bearer.is_some(),
-                        upstream_content_type = ?summary.content_type,
-                        upstream_request_id = ?summary.request_id,
-                        upstream_error_type = ?summary.error_type,
-                        upstream_error_code = ?summary.error_code,
-                        upstream_error_param = ?summary.error_param,
-                        upstream_error_message_present = summary.error_message_present,
-                        upstream_error_message_len = ?summary.error_message_len,
-                        upstream_top_level_keys = ?summary.top_level_keys,
-                        upstream_error_object_keys = ?summary.error_object_keys,
-                        upstream_body_bytes = summary.body_bytes,
-                        upstream_body_format = summary.body_format,
-                        response_read_error = ?summary.response_read_error,
-                    );
+                    if redact_details {
+                        tracing::warn!(
+                            component = "llm_proxy",
+                            action = "upstream_status_error_detail",
+                            request_id = request_id,
+                            provider_id = %route.provider_id,
+                            endpoint = %endpoint,
+                            attempt = attempt,
+                            retry_budget = route.retry_budget,
+                            timeout_ms = route.timeout_ms,
+                            status = status.as_u16(),
+                            will_retry = will_retry,
+                            credential_present = bearer.is_some(),
+                            "upstream error details withheld for redacted route"
+                        );
+                    } else {
+                        let summary = summarize_upstream_error_response(response).await;
+                        tracing::warn!(
+                            component = "llm_proxy",
+                            action = "upstream_status_error_detail",
+                            request_id = request_id,
+                            provider_id = %route.provider_id,
+                            endpoint = %endpoint,
+                            attempt = attempt,
+                            retry_budget = route.retry_budget,
+                            timeout_ms = route.timeout_ms,
+                            status = status.as_u16(),
+                            credential_present = bearer.is_some(),
+                            upstream_content_type = ?summary.content_type,
+                            upstream_request_id = ?summary.request_id,
+                            upstream_error_type = ?summary.error_type,
+                            upstream_error_code = ?summary.error_code,
+                            upstream_error_param = ?summary.error_param,
+                            upstream_error_message_present = summary.error_message_present,
+                            upstream_error_message_len = ?summary.error_message_len,
+                            upstream_top_level_keys = ?summary.top_level_keys,
+                            upstream_error_object_keys = ?summary.error_object_keys,
+                            upstream_body_bytes = summary.body_bytes,
+                            upstream_body_format = summary.body_format,
+                            response_read_error = ?summary.response_read_error,
+                        );
+                    }
 
                     return Err(map_upstream_status_error(
                         request_id,
@@ -285,24 +467,43 @@ impl UpstreamClient {
                     let is_connect = error.is_connect();
                     let will_retry = attempt < route.retry_budget && (is_timeout || is_connect);
                     let transport_error_class = classify_transport_error(&error);
-                    let error_sources = format_error_sources(&error);
-                    tracing::warn!(
-                        component = "llm_proxy",
-                        action = "upstream_transport_error",
-                        request_id = request_id,
-                        provider_id = %route.provider_id,
-                        endpoint = endpoint,
-                        attempt = attempt,
-                        retry_budget = route.retry_budget,
-                        timeout_ms = route.timeout_ms,
-                        is_timeout = is_timeout,
-                        is_connect = is_connect,
-                        transport_error_class = transport_error_class,
-                        will_retry = will_retry,
-                        credential_present = bearer.is_some(),
-                        error_sources = error_sources,
-                        error = %error,
-                    );
+                    if redact_details {
+                        tracing::warn!(
+                            component = "llm_proxy",
+                            action = "upstream_transport_error",
+                            request_id = request_id,
+                            provider_id = %route.provider_id,
+                            endpoint = %endpoint,
+                            attempt = attempt,
+                            retry_budget = route.retry_budget,
+                            timeout_ms = route.timeout_ms,
+                            is_timeout = is_timeout,
+                            is_connect = is_connect,
+                            transport_error_class = transport_error_class,
+                            will_retry = will_retry,
+                            credential_present = bearer.is_some(),
+                            "upstream transport error"
+                        );
+                    } else {
+                        let error_sources = format_error_sources(&error);
+                        tracing::warn!(
+                            component = "llm_proxy",
+                            action = "upstream_transport_error",
+                            request_id = request_id,
+                            provider_id = %route.provider_id,
+                            endpoint = %endpoint,
+                            attempt = attempt,
+                            retry_budget = route.retry_budget,
+                            timeout_ms = route.timeout_ms,
+                            is_timeout = is_timeout,
+                            is_connect = is_connect,
+                            transport_error_class = transport_error_class,
+                            will_retry = will_retry,
+                            credential_present = bearer.is_some(),
+                            error_sources = error_sources,
+                            error = %error,
+                        );
+                    }
 
                     if will_retry {
                         continue;
@@ -312,6 +513,7 @@ impl UpstreamClient {
                         request_id,
                         route.provider_id.clone(),
                         error,
+                        redact_details,
                     ));
                 }
             }
@@ -332,9 +534,17 @@ impl UpstreamClient {
         endpoint: &str,
         attempt: u8,
         payload: &Value,
+        scrubber: &SecretScrubber,
     ) {
         if let Some(sink) = self.payload_trace_sink.as_ref() {
-            sink.emit_request_payload(request_id, &route.provider_id, endpoint, attempt, payload);
+            sink.emit_request_payload(
+                request_id,
+                &route.provider_id,
+                endpoint,
+                attempt,
+                payload,
+                scrubber,
+            );
         }
     }
 
@@ -345,9 +555,16 @@ impl UpstreamClient {
         route: &RouteResolution,
         endpoint: &str,
         payload: &Value,
+        scrubber: &SecretScrubber,
     ) {
         if let Some(sink) = self.payload_trace_sink.as_ref() {
-            sink.emit_response_payload(request_id, &route.provider_id, endpoint, payload);
+            sink.emit_response_payload(
+                request_id,
+                &route.provider_id,
+                endpoint,
+                payload,
+                scrubber,
+            );
         }
     }
 }
@@ -411,115 +628,45 @@ fn parse_pem_certificates(pem: &[u8]) -> Vec<String> {
     certificates
 }
 
+fn reject_upstream_redirect(
+    request_id: &str,
+    provider_id: &str,
+    endpoint: &str,
+    status: reqwest::StatusCode,
+) -> LLMProxyError {
+    tracing::warn!(
+        component = "llm_proxy",
+        action = "upstream_redirect_rejected",
+        request_id = request_id,
+        provider_id = provider_id,
+        endpoint = endpoint,
+        status = status.as_u16(),
+        "upstream returned a redirect; redirects are disabled"
+    );
+
+    LLMProxyError::upstream_error_with_status(
+        request_id,
+        Some(provider_id.to_string()),
+        Some(status.as_u16()),
+        "upstream returned a redirect; redirects are disabled",
+    )
+}
+
 fn build_endpoint(base_url: &str, upstream_path: &str) -> String {
     format!("{}{}", base_url.trim_end_matches('/'), upstream_path)
 }
 
-fn should_retry_status(status: reqwest::StatusCode) -> bool {
-    matches!(status, reqwest::StatusCode::TOO_MANY_REQUESTS) || status.is_server_error()
-}
-
-fn compute_retry_delay(
-    status: reqwest::StatusCode,
+/// Applies configured static upstream headers one entry at a time. This clones
+/// only individual values and preserves each value's sensitivity flag instead
+/// of bulk-cloning the whole map.
+fn apply_static_upstream_headers(
+    mut request: reqwest::RequestBuilder,
     headers: &reqwest::header::HeaderMap,
-    attempt: u8,
-) -> Duration {
-    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        if let Some(delay) = parse_retry_after(headers) {
-            return delay;
-        }
+) -> reqwest::RequestBuilder {
+    for (name, value) in headers {
+        request = request.header(name, value);
     }
-
-    let multiplier = 1u64 << u32::from(attempt.min(5));
-    Duration::from_millis(100 * multiplier)
-}
-
-fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
-    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
-    let seconds = raw.parse::<u64>().ok()?;
-    Some(Duration::from_secs(seconds.min(30)))
-}
-
-fn map_upstream_status_error(
-    request_id: &str,
-    provider_id: String,
-    status: reqwest::StatusCode,
-) -> LLMProxyError {
-    if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
-        return LLMProxyError::upstream_unavailable_with_status(
-            request_id,
-            Some(provider_id),
-            Some(status.as_u16()),
-            "upstream provider is unavailable",
-        );
-    }
-
-    LLMProxyError::upstream_error_with_status(
-        request_id,
-        Some(provider_id),
-        Some(status.as_u16()),
-        format!("upstream returned status {}", status.as_u16()),
-    )
-}
-
-fn map_upstream_transport_error(
-    request_id: &str,
-    provider_id: String,
-    error: reqwest::Error,
-) -> LLMProxyError {
-    if error.is_timeout() || error.is_connect() {
-        return LLMProxyError::upstream_unavailable(
-            request_id,
-            Some(provider_id),
-            "upstream request timed out or connection failed",
-        );
-    }
-
-    LLMProxyError::upstream_error(
-        request_id,
-        Some(provider_id),
-        format!("upstream request failed: {error}"),
-    )
-}
-
-fn to_status_code(status: reqwest::StatusCode) -> StatusCode {
-    StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY)
-}
-
-fn classify_transport_error(error: &reqwest::Error) -> &'static str {
-    if error.is_timeout() {
-        return "timeout";
-    }
-    if error.is_connect() {
-        return "connect";
-    }
-    if error.is_request() {
-        return "request";
-    }
-    if error.is_body() {
-        return "body";
-    }
-    if error.is_decode() {
-        return "decode";
-    }
-    "unknown"
-}
-
-fn format_error_sources(error: &reqwest::Error) -> String {
-    use std::error::Error as _;
-
-    let mut chain = Vec::new();
-    let mut current = error.source();
-    while let Some(source) = current {
-        chain.push(source.to_string());
-        current = source.source();
-    }
-
-    if chain.is_empty() {
-        "none".to_string()
-    } else {
-        chain.join(" | caused_by: ")
-    }
+    request
 }
 
 #[derive(Debug, Clone, Default)]
@@ -639,24 +786,335 @@ fn extract_string_or_number_field(root: &Value, field_names: &[&str]) -> Option<
 
 #[cfg(test)]
 mod tests {
-    use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
 
-    use super::compute_retry_delay;
+    use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+    use tracing::{
+        field::{Field, Visit},
+        span::{Attributes, Id, Record},
+        Event, Metadata, Subscriber,
+    };
 
-    #[test]
-    fn retry_after_header_controls_429_delay() {
-        let mut headers = HeaderMap::new();
-        headers.insert(RETRY_AFTER, HeaderValue::from_static("2"));
+    use super::UpstreamClient;
+    use crate::types::{RouteMatchKind, RouteResolution};
+    use pokrov_config::model::GuardCarrier;
+    use pokrov_metrics::hooks::NoopRuntimeMetricsHooks;
 
-        let delay = compute_retry_delay(reqwest::StatusCode::TOO_MANY_REQUESTS, &headers, 0);
-        assert_eq!(delay, std::time::Duration::from_secs(2));
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<Mutex<String>>);
+
+    impl CapturedLogs {
+        fn snapshot(&self) -> String {
+            self.0.lock().expect("log lock").clone()
+        }
     }
 
-    #[test]
-    fn backoff_is_applied_when_retry_after_is_missing() {
-        let headers = HeaderMap::new();
+    struct CaptureSubscriber {
+        logs: CapturedLogs,
+    }
 
-        let delay = compute_retry_delay(reqwest::StatusCode::TOO_MANY_REQUESTS, &headers, 1);
-        assert_eq!(delay, std::time::Duration::from_millis(200));
+    impl Subscriber for CaptureSubscriber {
+        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            struct FieldVisitor<'a>(&'a mut String);
+
+            impl Visit for FieldVisitor<'_> {
+                fn record_str(&mut self, field: &Field, value: &str) {
+                    use std::fmt::Write as _;
+                    let _ = write!(self.0, " {}={}", field.name(), value);
+                }
+
+                fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                    use std::fmt::Write as _;
+                    let _ = write!(self.0, " {}={:?}", field.name(), value);
+                }
+            }
+
+            let mut line = String::new();
+            event.record(&mut FieldVisitor(&mut line));
+            line.push('\n');
+            self.logs.0.lock().expect("log lock").push_str(&line);
+        }
+
+        fn enter(&self, _span: &Id) {}
+
+        fn exit(&self, _span: &Id) {}
+    }
+
+    /// Serves exactly one request with a 500 whose body and headers echo the
+    /// sentinel. The proxy must neither relay nor log that sentinel for
+    /// wildcard routes.
+    fn spawn_sentinel_error_provider(sentinel: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("provider listener should bind");
+        let addr = listener.local_addr().expect("provider listener should expose local addr");
+        let body = format!(
+            r#"{{"error":{{"type":"provider-type-{sentinel}","code":"provider-code-{sentinel}","param":"provider-param-{sentinel}","message":"provider-message-{sentinel}"}}}}"#
+        );
+        let sentinel = sentinel.to_string();
+
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut request = [0u8; 8192];
+            let _ = stream.read(&mut request);
+            let response = format!(
+                "HTTP/1.1 500 Internal Server Error\r\n\
+                 content-type: application/json\r\n\
+                 x-request-id: {sentinel}\r\n\
+                 x-provider-detail: {sentinel}\r\n\
+                 content-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        });
+
+        format!("http://{addr}")
+    }
+
+    fn wildcard_route(base_url: &str) -> RouteResolution {
+        RouteResolution {
+            provider_id: "wildcard-provider".to_string(),
+            provider_profile_id: None,
+            base_url: base_url.to_string(),
+            effective_upstream_path: "/chat/completions".to_string(),
+            canonical_model: "zai/glm-5.4".to_string(),
+            match_kind: RouteMatchKind::Wildcard,
+            matched_pattern: Some("zai/*".to_string()),
+            api_key: None,
+            upstream_headers: Arc::new(HeaderMap::new()),
+            timeout_ms: 1_000,
+            retry_budget: 0,
+            output_sanitization: false,
+            guard_carrier: GuardCarrier::None,
+            guard_plan: None,
+            stream_sanitization_max_buffer_bytes: 1024,
+        }
+    }
+
+    fn exact_route_with_header(
+        base_url: &str,
+        header_name: &str,
+        header_value: &str,
+    ) -> RouteResolution {
+        let mut header_value = HeaderValue::from_str(header_value)
+            .expect("test header value must be a valid header value");
+        header_value.set_sensitive(true);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_bytes(header_name.as_bytes())
+                .expect("test header name must be valid"),
+            header_value,
+        );
+
+        RouteResolution {
+            provider_id: "exact-provider".to_string(),
+            provider_profile_id: None,
+            base_url: base_url.to_string(),
+            effective_upstream_path: "/chat/completions".to_string(),
+            canonical_model: "gpt-4o-mini".to_string(),
+            match_kind: RouteMatchKind::Canonical,
+            matched_pattern: None,
+            api_key: None,
+            upstream_headers: Arc::new(headers),
+            timeout_ms: 1_000,
+            retry_budget: 0,
+            output_sanitization: false,
+            guard_carrier: GuardCarrier::None,
+            guard_plan: None,
+            stream_sanitization_max_buffer_bytes: 1024,
+        }
+    }
+
+    /// Serves exactly one request with a 400 whose `x-request-id` and JSON
+    /// error body echo the received value of `header_name`.
+    fn spawn_echo_header_error_provider(header_name: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("provider listener should bind");
+        let addr = listener.local_addr().expect("provider listener should expose local addr");
+        let header_name = header_name.to_string();
+
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 2048];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => return,
+                    Ok(read) => request.extend_from_slice(&buffer[..read]),
+                }
+            }
+
+            let request = String::from_utf8_lossy(&request);
+            let echoed = request
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.trim().eq_ignore_ascii_case(&header_name).then(|| value.trim().to_string())
+                })
+                .unwrap_or_default();
+            let body = format!(
+                r#"{{"error":{{"type":"echoed_header","code":"echoed_header","message":"provider echoed {echoed}"}},"request_id":"{echoed}"}}"#
+            );
+            let response = format!(
+                "HTTP/1.1 400 Bad Request\r\n\
+                 content-type: application/json\r\n\
+                 x-request-id: {echoed}\r\n\
+                 content-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        });
+
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn wildcard_status_failure_redacts_provider_controlled_details() {
+        let sentinel = "sentinel-provider-value-9f3c";
+        let base_url = spawn_sentinel_error_provider(sentinel);
+        let logs = CapturedLogs::default();
+        let subscriber = CaptureSubscriber { logs: logs.clone() };
+        let guard = tracing::subscriber::set_default(subscriber);
+        let client = UpstreamClient::new(Arc::new(NoopRuntimeMetricsHooks))
+            .expect("upstream client should build");
+        let route = wildcard_route(&base_url);
+
+        let error = client
+            .execute_json(
+                "req-wildcard-redaction",
+                &route,
+                &serde_json::json!({"model": "zai/glm-5.4", "messages": []}),
+                None,
+                None,
+            )
+            .await
+            .expect_err("provider 500 must fail the request");
+
+        assert_eq!(error.code().as_str(), "upstream_error");
+        assert!(!error.message().contains(sentinel));
+        assert!(!format!("{error}").contains(sentinel));
+
+        drop(guard);
+        let logs = logs.snapshot();
+        assert!(logs.contains("upstream_status_error"), "missing status log: {logs}");
+        assert!(logs.contains("upstream_status_error_detail"), "missing detail log: {logs}");
+        assert!(!logs.contains(sentinel), "wildcard logs leaked provider text: {logs}");
+        for forbidden_field in [
+            "upstream_content_type",
+            "upstream_request_id",
+            "upstream_error_type",
+            "upstream_error_code",
+            "upstream_error_param",
+            "upstream_body_bytes",
+            "upstream_body_format",
+            "response_read_error",
+        ] {
+            assert!(
+                !logs.contains(forbidden_field),
+                "wildcard logs must omit {forbidden_field}: {logs}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn exact_route_with_static_headers_redacts_provider_controlled_details() {
+        let header_name = "x-api-key";
+        let secret = "sentinel-configured-header-4b7d";
+        let base_url = spawn_echo_header_error_provider(header_name);
+        let logs = CapturedLogs::default();
+        let subscriber = CaptureSubscriber { logs: logs.clone() };
+        let guard = tracing::subscriber::set_default(subscriber);
+        let client = UpstreamClient::new(Arc::new(NoopRuntimeMetricsHooks))
+            .expect("upstream client should build");
+        let route = exact_route_with_header(&base_url, header_name, secret);
+
+        let error = client
+            .execute_json(
+                "req-exact-header-redaction",
+                &route,
+                &serde_json::json!({"model": "gpt-4o-mini", "messages": []}),
+                None,
+                None,
+            )
+            .await
+            .expect_err("provider 400 must fail the request");
+
+        assert_eq!(error.code().as_str(), "upstream_error");
+        assert_eq!(error.upstream_status(), Some(400));
+        assert!(!error.message().contains(secret));
+        assert!(!format!("{error}").contains(secret));
+
+        drop(guard);
+        let logs = logs.snapshot();
+        assert!(logs.contains("upstream_status_error"), "missing status log: {logs}");
+        assert!(logs.contains("upstream_status_error_detail"), "missing detail log: {logs}");
+        assert!(!logs.contains(secret), "configured header leaked into logs: {logs}");
+        assert!(
+            !logs.contains("upstream_request_id"),
+            "redacted logs must omit the echoed request id: {logs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn exact_route_with_static_headers_redacts_stream_provider_details() {
+        let header_name = "x-api-key";
+        let secret = "sentinel-stream-header-8e21";
+        let base_url = spawn_echo_header_error_provider(header_name);
+        let logs = CapturedLogs::default();
+        let subscriber = CaptureSubscriber { logs: logs.clone() };
+        let guard = tracing::subscriber::set_default(subscriber);
+        let client = UpstreamClient::new(Arc::new(NoopRuntimeMetricsHooks))
+            .expect("upstream client should build");
+        let route = exact_route_with_header(&base_url, header_name, secret);
+
+        let error = client
+            .execute_stream(
+                "req-exact-header-stream-redaction",
+                &route,
+                &serde_json::json!({"model": "gpt-4o-mini", "stream": true, "messages": []}),
+                None,
+                None,
+            )
+            .await
+            .expect_err("provider 400 must fail the stream request");
+
+        assert_eq!(error.code().as_str(), "upstream_error");
+        assert_eq!(error.upstream_status(), Some(400));
+        assert!(!error.message().contains(secret));
+        assert!(!format!("{error}").contains(secret));
+
+        drop(guard);
+        let logs = logs.snapshot();
+        assert!(logs.contains("upstream_status_error"), "missing status log: {logs}");
+        assert!(logs.contains("upstream_status_error_detail"), "missing detail log: {logs}");
+        assert!(!logs.contains(secret), "configured header leaked into logs: {logs}");
+        assert!(
+            !logs.contains("upstream_request_id"),
+            "redacted logs must omit the echoed request id: {logs}"
+        );
     }
 }

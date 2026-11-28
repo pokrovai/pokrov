@@ -1,4 +1,5 @@
 mod auth;
+mod guards;
 mod llm;
 mod mcp;
 mod prompt_injection;
@@ -15,8 +16,12 @@ pub use auth::{
     AuthConfig, GatewayAuthMode, IdentityConfig, IdentitySource, InternalMtlsAuthConfig,
     MeshAuthConfig, UpstreamAuthMode,
 };
+pub use guards::{
+    GuardCarrier, GuardIdList, GuardPrecedence, PromptGuardConfig, PromptGuardDefinition,
+};
 pub use llm::{
     LlmConfig, LlmDefaultsConfig, LlmProviderAuthConfig, LlmProviderConfig, LlmRouteConfig,
+    ProviderHeaders,
 };
 pub use mcp::{
     McpConfig, McpDefaultsConfig, McpServerDefinition, McpToolPolicy, ToolArgumentConstraints,

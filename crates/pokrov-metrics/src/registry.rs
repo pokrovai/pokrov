@@ -8,7 +8,9 @@ use prometheus::{
     Encoder, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, Opts, Registry, TextEncoder,
 };
 
-use crate::hooks::{LifecycleEvent, RuntimeMetricsHooks};
+use crate::hooks::{
+    GuardDispatchOutcome, GuardDispatchReason, LifecycleEvent, RuntimeMetricsHooks,
+};
 
 #[derive(Debug)]
 pub struct RuntimeMetricsRegistry {
@@ -53,6 +55,7 @@ pub struct RuntimeMetricsRegistry {
     prompt_injection_detector_errors_total: IntCounterVec,
     prompt_injection_detector_duration_seconds: HistogramVec,
     prompt_injection_chunks_total: IntCounterVec,
+    prompt_guard_dispatches_total: IntCounterVec,
     force_render_failure: AtomicBool,
 }
 
@@ -159,6 +162,10 @@ impl RuntimeMetricsRegistry {
             ),
             &["source"],
         )?;
+        // Per-guard dispatch accounting is aggregated by bounded outcome and
+        // reason only; guard IDs, routes, models and requests stay out of
+        // labels so the series cardinality is fixed.
+        let prompt_guard_dispatches_total = crate::prompt_guard::counter()?;
 
         prometheus_registry.register(Box::new(requests_total.clone()))?;
         prometheus_registry.register(Box::new(blocked_total.clone()))?;
@@ -179,6 +186,7 @@ impl RuntimeMetricsRegistry {
         prometheus_registry
             .register(Box::new(prompt_injection_detector_duration_seconds.clone()))?;
         prometheus_registry.register(Box::new(prompt_injection_chunks_total.clone()))?;
+        prometheus_registry.register(Box::new(prompt_guard_dispatches_total.clone()))?;
 
         requests_total.with_label_values(&["other", "runtime", "2xx", "allowed"]);
         blocked_total.with_label_values(&["other", "policy", "strict"]);
@@ -192,6 +200,9 @@ impl RuntimeMetricsRegistry {
         prompt_injection_detector_errors_total.with_label_values(&["other", "fail_open"]);
         prompt_injection_detector_duration_seconds.with_label_values(&["none", "none"]);
         prompt_injection_chunks_total.with_label_values(&["other"]);
+        // Pre-seed the complete valid pair set so zero-dispatch runs render
+        // explicit zero series instead of an empty (vacuously passing) set.
+        crate::prompt_guard::preseed(&prompt_guard_dispatches_total);
 
         Ok(Self {
             starting_total: AtomicU64::new(0),
@@ -235,6 +246,7 @@ impl RuntimeMetricsRegistry {
             prompt_injection_detector_errors_total,
             prompt_injection_detector_duration_seconds,
             prompt_injection_chunks_total,
+            prompt_guard_dispatches_total,
             force_render_failure: AtomicBool::new(false),
         })
     }
@@ -439,6 +451,10 @@ impl RuntimeMetricsHooks for RuntimeMetricsRegistry {
                 .with_label_values(&[source, constrain_pi_fail_mode(outcome.fail_mode.as_str())])
                 .inc();
         }
+    }
+
+    fn on_prompt_guard_dispatch(&self, outcome: GuardDispatchOutcome, reason: GuardDispatchReason) {
+        crate::prompt_guard::record(&self.prompt_guard_dispatches_total, outcome, reason);
     }
 
     fn on_request_outcome(&self, route: &str, path_class: &str, status: u16, decision: &str) {

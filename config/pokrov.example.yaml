@@ -110,6 +110,7 @@ sanitization:
       mask_visible_suffix: 4
       max_hits_per_request: 4096
       ner_enabled: false
+      disabled_builtin_rules: []
       custom_rules:
         - id: custom.project_andromeda
           category: corporate_markers
@@ -202,14 +203,39 @@ prompt_injection:
     #   threshold: 0.85
 
 llm:
+  # Optional advisory prompt guards. Every guard key below is commented out, so
+  # this active configuration remains guard-free. Definitions are static
+  # operator text validated at startup under every configured profile;
+  # activation lists inherit defaults -> provider -> route, and an explicit
+  # `[]` disables composition. Guard text is not a security control: the
+  # provider and model can retain, log or echo it, so keep secrets and customer
+  # data out of definitions and restrict config authorship.
+  # prompt_guards:
+  #   definitions:
+  #     - id: repo-conventions
+  #       precedence: client-first
+  #       text: "Follow the repository conventions when they apply."
   providers:
     - id: openai
       base_url: https://api.openai.com/v1
       upstream_path: /chat/completions
       auth:
         api_key: env:OPENAI_API_KEY
+        # Static headers forwarded on every upstream request. Values must be
+        # env:VAR or file:/path references; reserved headers (including
+        # proxy-authorization) and duplicate keys are rejected. A provider with
+        # unresolved or invalid resolved headers stays selectable but returns
+        # 503 upstream_unavailable instead of falling back to another route.
+        # headers:
+        #   x-api-key: env:OPENAI_API_KEY
       timeout_ms: 30000
       retry_budget: 1
+      # Provider scope: inherited by routes without their own list. A nonempty
+      # list needs a carrier; omitted carriers default to `none`, which omits
+      # the guard bytes with reason `unsupported_carrier`. Guard text adds no
+      # client rate-limit units but still costs provider prompt tokens.
+      # guards: [repo-conventions]
+      # guard_carrier: single-system
       enabled: true
   routes:
     - model: gpt-4o-mini
@@ -218,11 +244,37 @@ llm:
         - openai/gpt-4o-mini
         - team-default-mini
       output_sanitization: true
+      # Route scope: the list replaces the provider list, the carrier overrides
+      # the provider carrier, and `[]` keeps this route guard-free. A carrier
+      # still selects the `/v1/responses` instruction baseline role when the
+      # list is empty (`system` for none/system/single-system, `developer` for
+      # developer/single-developer).
+      #
+      # Canary a compatible route with only the fixed built-in guard:
+      # guards: [preserve-pkv]
+      # guard_carrier: system
+      #
+      # Explicitly disable composition on one route:
+      # guards: []
+      # guard_carrier: system
       enabled: true
+    # Opt-in prefix wildcard with exactly one trailing '*'. Exact routes win;
+    # the longest prefix wins; aliases are not allowed. The requested model is
+    # forwarded trimmed and case-preserved only if policy leaves /model
+    # unchanged; otherwise the request fails with 403 policy_blocked. Wildcard
+    # models are not listed by /v1/models and are not logged from client text.
+    # - model: "zai/*"
+    #   provider_id: openai
+    #   output_sanitization: true
+    #   enabled: true
   defaults:
     profile_id: strict
     output_sanitization: true
     stream_sanitization_max_buffer_bytes: 1048576
+    # Default scope applies when neither the route nor its provider declares a
+    # list. Guards stay off unless this or a narrower scope opts in; `[]` here
+    # is the same as omitting the key. A provider or route list still wins.
+    # guards: []
 
 response_envelope:
   pokrov_metadata:

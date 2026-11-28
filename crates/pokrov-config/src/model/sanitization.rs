@@ -66,6 +66,9 @@ pub struct SanitizationProfile {
     pub max_hits_per_request: u32,
     #[serde(default)]
     pub custom_rules: Vec<CustomRuleConfig>,
+    /// Built-in detector IDs disabled for this profile.
+    #[serde(default)]
+    pub disabled_builtin_rules: Vec<String>,
     #[serde(default)]
     pub deterministic_recognizers: Vec<DeterministicRecognizerConfig>,
     #[serde(default)]
@@ -228,6 +231,7 @@ fn to_policy_profile(profile_id: &str, profile: &SanitizationProfile) -> PolicyP
         max_hits_per_request: profile.max_hits_per_request,
         custom_rules_enabled: true,
         custom_rules,
+        disabled_builtin_rules: profile.disabled_builtin_rules.clone(),
         ner_enabled: profile.ner_enabled,
     }
 }
@@ -375,6 +379,7 @@ fn default_minimal_profile() -> SanitizationProfile {
         mask_visible_suffix: 4,
         max_hits_per_request: default_max_hits_per_request(),
         custom_rules: Vec::new(),
+        disabled_builtin_rules: Vec::new(),
         deterministic_recognizers: Vec::new(),
         allow_empty_matches: false,
         ner_enabled: false,
@@ -393,6 +398,7 @@ fn default_strict_profile() -> SanitizationProfile {
         mask_visible_suffix: 4,
         max_hits_per_request: default_max_hits_per_request(),
         custom_rules: Vec::new(),
+        disabled_builtin_rules: Vec::new(),
         deterministic_recognizers: Vec::new(),
         allow_empty_matches: false,
         ner_enabled: true,
@@ -411,6 +417,7 @@ fn default_custom_profile() -> SanitizationProfile {
         mask_visible_suffix: 4,
         max_hits_per_request: default_max_hits_per_request(),
         custom_rules: Vec::new(),
+        disabled_builtin_rules: Vec::new(),
         deterministic_recognizers: Vec::new(),
         allow_empty_matches: false,
         ner_enabled: false,
@@ -467,11 +474,13 @@ sanitization:
         corporate_markers: mask
         custom: block
       mask_visible_suffix: 4
+      disabled_builtin_rules:
+        - builtin.pii.url
     custom:
       mode_default: dry_run
       categories:
         secrets: redact
-        pii: mask
+        pii: pkv
         corporate_markers: mask
       mask_visible_suffix: 4
 "#;
@@ -485,6 +494,13 @@ sanitization:
             .get("strict")
             .expect("strict profile must exist in evaluator config");
         assert_eq!(strict.category_actions.custom, PolicyAction::Block);
+        assert_eq!(strict.disabled_builtin_rules, vec!["builtin.pii.url".to_string()]);
+
+        let custom = evaluator
+            .profiles
+            .get("custom")
+            .expect("custom profile must exist in evaluator config");
+        assert_eq!(custom.category_actions.pii, PolicyAction::Replace);
     }
 
     #[test]
@@ -554,6 +570,7 @@ sanitization:
             mask_visible_suffix: 4,
             max_hits_per_request: default_max_hits_per_request(),
             custom_rules: Vec::new(),
+            disabled_builtin_rules: Vec::new(),
             deterministic_recognizers: vec![DeterministicRecognizerConfig {
                 id: "payment_card".to_string(),
                 category: pokrov_core::types::DetectionCategory::Secrets,
@@ -596,6 +613,7 @@ sanitization:
             mask_visible_suffix: 4,
             max_hits_per_request: default_max_hits_per_request(),
             custom_rules: Vec::new(),
+            disabled_builtin_rules: Vec::new(),
             deterministic_recognizers: vec![DeterministicRecognizerConfig {
                 id: "payment_card".to_string(),
                 category: pokrov_core::types::DetectionCategory::Secrets,

@@ -7,9 +7,9 @@ use crate::{
     detection::deterministic::validation::{validate_candidate, ValidatorKind},
     traversal::visit_string_leaves,
     types::{
-        DetectionCategory, DetectionHit, DeterministicNormalizationMode, DeterministicRuleKind,
-        DeterministicRuleMetadata, DeterministicValidatorKind, EvaluateError, PolicyAction,
-        PolicyProfile,
+        DetectionCategory, DetectionHit, DetectionScan, DeterministicNormalizationMode,
+        DeterministicRuleKind, DeterministicRuleMetadata, DeterministicValidatorKind, EvaluateError,
+        PolicyAction, PolicyProfile,
     },
 };
 use regex::{Regex, RegexBuilder};
@@ -93,6 +93,25 @@ mod runtime_builtins;
 use runtime_builtins::BUILTIN_RULES;
 const REGEX_SIZE_LIMIT_BYTES: usize = 1024 * 1024;
 
+// The generic domain detector otherwise treats file names such as
+// `architecture.md` or `preflight.go` as domains when a path/listing context
+// contains a positive term like `repo`. Keep file-like leaves untouched.
+const FILE_EXTENSIONS: &[&str] = &[
+    "bash", "c", "cc", "cfg", "class", "conf", "cpp", "cs", "css", "csv", "dll", "dylib", "env",
+    "exe", "fish", "gif", "go", "gz", "h", "hpp", "htm", "html", "ico", "ini", "java", "jpeg",
+    "jpg", "js", "json", "jsonl", "jsx", "kt", "kts", "less", "lock", "log", "m", "md", "mm",
+    "mod", "o", "pdf", "php", "plist", "png", "ps1", "py", "rb", "rs", "scss", "service", "sh",
+    "so", "sql", "svg", "swift", "tar", "timer", "toml", "ts", "tsv", "tsx", "txt", "wasm", "webp",
+    "xml", "xz", "yaml", "yml", "zip", "zsh",
+];
+
+fn is_file_like_domain(candidate: &str) -> bool {
+    let Some((_, extension)) = candidate.rsplit_once('.') else {
+        return false;
+    };
+    FILE_EXTENSIONS.iter().any(|known| extension.eq_ignore_ascii_case(known))
+}
+
 pub fn compile_custom_rules(
     profile: &PolicyProfile,
 ) -> Result<Vec<CompiledCustomRule>, EvaluateError> {
@@ -128,12 +147,14 @@ pub fn compile_custom_rules(
         })
         .collect()
 }
+/// Scans the payload once and returns the retained hits together with whether
+/// a qualifying match was discarded at the profile hit cap.
 pub fn detect_payload(
     payload: &Value,
     profile: &PolicyProfile,
     custom_rules: &[CompiledCustomRule],
     allowlist_additions: &[String],
-) -> Vec<DetectionHit> {
+) -> DetectionScan {
     let builtin_rules = builtin_rules();
     let allowlist = build_allowlist_set(allowlist_additions);
     let max_hits = usize::try_from(profile.max_hits_per_request).unwrap_or(usize::MAX);
@@ -146,6 +167,9 @@ pub fn detect_payload(
         for rule in builtin_rules {
             if hit_limit_reached {
                 break;
+            }
+            if profile.disabled_builtin_rules.iter().any(|id| id == rule.rule_id) {
+                continue;
             }
             emit_rule_matches(
                 json_pointer,
@@ -179,7 +203,7 @@ pub fn detect_payload(
             "detection hit limit reached; remaining payload leaves were skipped"
         );
     }
-    hits
+    DetectionScan { hits, hit_limit_reached }
 }
 fn emit_rule_matches(
     json_pointer: &str,
@@ -195,6 +219,9 @@ fn emit_rule_matches(
     }
     for matched in rule.matcher.find_iter(text) {
         if is_allowlisted_exact(allowlist, matched.as_str()) {
+            continue;
+        }
+        if rule.rule_id == "builtin.pii.domain" && is_file_like_domain(matched.as_str()) {
             continue;
         }
         let candidate = needs_normalized_candidate(rule)
@@ -246,12 +273,18 @@ fn builtin_rule_context<'a>(
     rule: &'a BuiltinRule,
     profile: &PolicyProfile,
 ) -> RuleMatchContext<'a> {
+    let action = rule.action_override.unwrap_or(profile.category_actions.action_for(rule.category));
+    // Built-ins have no per-rule template, so category-level `replace`/`pkv`
+    // selects the reversible token instead of the custom-rule `[REPLACED]`.
+    let replacement_template = rule.replacement_template.or_else(|| {
+        (action == PolicyAction::Replace).then_some(crate::rehydrate::REVERSIBLE_TEMPLATE)
+    });
     RuleMatchContext {
         rule_id: rule.rule_id,
         category: rule.category,
-        action: rule.action_override.unwrap_or(profile.category_actions.action_for(rule.category)),
+        action,
         priority: rule.priority,
-        replacement_template: rule.replacement_template,
+        replacement_template,
         matcher: &rule.matcher,
         validator: rule.validator,
         normalization: rule.normalization,
@@ -475,6 +508,7 @@ impl CompiledFieldGate {
         self.json_pointer_suffixes.iter().any(|suffix| json_pointer.ends_with(suffix))
     }
 }
+
 #[cfg(test)]
 #[path = "runtime_rules_tests.rs"]
 mod tests;

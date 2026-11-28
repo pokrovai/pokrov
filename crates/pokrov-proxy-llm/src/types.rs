@@ -1,15 +1,17 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use bytes::Bytes;
 use futures_util::stream::BoxStream;
-use http::StatusCode;
-use pokrov_config::UpstreamAuthMode;
+use http::{HeaderMap, StatusCode};
+use pokrov_config::{model::GuardCarrier, UpstreamAuthMode};
 use pokrov_core::types::PolicyAction;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::guards::CompiledGuardPlan;
+
 pub const CHAT_COMPLETIONS_UPSTREAM_PATH: &str = "/chat/completions";
-pub const ALLOWED_ROLES: [&str; 4] = ["system", "user", "assistant", "tool"];
+pub const ALLOWED_ROLES: [&str; 5] = ["system", "developer", "user", "assistant", "tool"];
 pub const RESPONSES_ENDPOINT: &str = "/v1/responses";
 
 #[derive(Debug, Clone)]
@@ -58,6 +60,13 @@ pub struct ContentBlock {
     pub json: Option<Value>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteMatchKind {
+    Canonical,
+    Alias,
+    Wildcard,
+}
+
 #[derive(Debug, Clone)]
 pub struct RouteResolution {
     pub provider_id: String,
@@ -65,11 +74,17 @@ pub struct RouteResolution {
     pub base_url: String,
     pub effective_upstream_path: String,
     pub canonical_model: String,
-    pub resolved_via_alias: bool,
+    pub match_kind: RouteMatchKind,
+    pub matched_pattern: Option<String>,
     pub api_key: Option<String>,
+    pub upstream_headers: Arc<HeaderMap>,
     pub timeout_ms: u64,
     pub retry_budget: u8,
     pub output_sanitization: bool,
+    /// Effective carrier even when no guard plan is compiled for the route.
+    pub guard_carrier: GuardCarrier,
+    /// Immutable plan; `None` keeps the route guard-free.
+    pub guard_plan: Option<Arc<CompiledGuardPlan>>,
     pub stream_sanitization_max_buffer_bytes: usize,
 }
 

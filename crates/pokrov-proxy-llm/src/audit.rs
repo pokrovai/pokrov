@@ -1,5 +1,6 @@
 use pokrov_core::types::PolicyAction;
 use pokrov_core::util::format_unix_ms_rfc3339;
+use pokrov_metrics::hooks::{GuardDispatchOutcome, GuardDispatchReason};
 use serde::Serialize;
 
 use crate::types::UpstreamCredentialOrigin;
@@ -16,6 +17,9 @@ pub struct LLMAuditEvent {
     pub final_action: PolicyAction,
     pub rule_hits_total: u32,
     pub blocked: bool,
+    /// Bounded private cause for the fail-closed input-completeness branches.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_reason: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upstream_status: Option<u16>,
     pub duration_ms: u64,
@@ -44,6 +48,7 @@ impl LLMAuditEvent {
             final_action = ?self.final_action,
             rule_hits_total = self.rule_hits_total,
             blocked = self.blocked,
+            block_reason = self.block_reason.unwrap_or("none"),
             upstream_status = ?self.upstream_status,
             duration_ms = self.duration_ms,
             estimated_token_units = self.estimated_token_units,
@@ -105,5 +110,56 @@ impl LLMRateLimitAuditEvent {
             reset_at_unix_ms = self.reset_at_unix_ms,
             reset_at_rfc3339 = %reset_at_rfc3339
         );
+    }
+}
+
+/// Metadata-only record of one effective guard in one actual upstream attempt.
+///
+/// The route is the configured canonical model or wildcard pattern, never the
+/// client-requested model text. `status` is `sent` when the approved guard was
+/// included in the attempted body (not an acceptance signal) and `omitted`
+/// with a bounded operational reason. No guard text, payload or provider
+/// content is ever carried here.
+#[derive(Debug, Clone)]
+pub struct GuardDispatchAudit<'a> {
+    pub request_id: &'a str,
+    pub route: &'a str,
+    pub provider_id: &'a str,
+    pub attempt: u8,
+    pub guard_id: &'a str,
+    pub status: GuardDispatchOutcome,
+    /// Bounded omission reason. A sent guard always carries
+    /// `GuardDispatchReason::None`, which `emit` omits from the event so the
+    /// dispatched record cannot imply a reason it does not have.
+    pub reason: GuardDispatchReason,
+}
+
+impl GuardDispatchAudit<'_> {
+    pub fn emit(&self) {
+        match self.status {
+            // A sent guard never carries a reason field; the metric pair uses
+            // the fixed `none` label instead.
+            GuardDispatchOutcome::Sent => tracing::info!(
+                component = "llm_proxy",
+                action = "guard_dispatch",
+                request_id = %self.request_id,
+                route = %self.route,
+                provider_id = %self.provider_id,
+                attempt = self.attempt,
+                guard_id = %self.guard_id,
+                status = self.status.as_str()
+            ),
+            GuardDispatchOutcome::Omitted => tracing::info!(
+                component = "llm_proxy",
+                action = "guard_dispatch",
+                request_id = %self.request_id,
+                route = %self.route,
+                provider_id = %self.provider_id,
+                attempt = self.attempt,
+                guard_id = %self.guard_id,
+                status = self.status.as_str(),
+                reason = self.reason.as_str()
+            ),
+        }
     }
 }

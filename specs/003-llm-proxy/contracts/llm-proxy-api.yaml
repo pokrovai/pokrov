@@ -6,6 +6,16 @@ info:
     OpenAI-compatible chat completions proxy contract with input/output
     sanitization, deterministic provider routing, streaming support, and
     metadata-only audit/explain extensions.
+    Compatibility: prompt guards are opt-in per resolved route. `guards: []`
+    or an omitted guard list disables guard composition only; it does not
+    restore an older client-instruction baseline or relax input policy. A
+    guarded route may prepend one operator guard message (or merge approved
+    framing into an eligible leading instruction) ahead of sanitized client
+    messages, and the effective carrier selects the `/v1/responses`
+    instruction baseline even when the route selects no guards. Disabling a
+    route, clearing a default list or rolling back binary and YAML does not
+    retract material already sent to a provider. See
+    `specs/016-prompt-guards/release-notes-guards.md`.
 servers:
   - url: http://localhost:8080
 paths:
@@ -118,6 +128,14 @@ components:
     ChatCompletionRequest:
       type: object
       additionalProperties: true
+      description: >-
+        Chat completion request. JSON decoding and gateway authentication run
+        before rate limiting, and semantic validation runs after it. Requests
+        that carry an explicit client `developer` message require a complete
+        input policy evaluation: an absent evaluator or a deterministic/custom
+        scan truncated at `max_hits_per_request` returns the generic `403`
+        `policy_blocked` envelope before any upstream attempt. A completed scan
+        at exactly the cap is not truncation.
       required:
         - model
         - messages
@@ -153,8 +171,13 @@ components:
       properties:
         role:
           type: string
+          description: >-
+            Explicit client role. `developer` is accepted and evaluated as
+            untrusted client content exactly like `system`; it is never
+            remapped by the proxy.
           enum:
             - system
+            - developer
             - user
             - assistant
             - tool
