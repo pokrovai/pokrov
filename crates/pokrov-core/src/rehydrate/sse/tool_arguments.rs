@@ -32,8 +32,8 @@ pub(crate) const MAX_INNER_DEPTH: usize = 32;
 /// complete token.
 pub(crate) const MAX_PENDING_PREFIX: usize = 81;
 
-/// Longest minted token: `__PKV_` + 64 hex + `_c<8hex>` + `__`.
-pub(crate) const MAX_TOKEN_BYTES: usize = 82;
+/// Longest minted token, shared with the top-level reversible tokenizer.
+pub(crate) use crate::rehydrate::MAX_TOKEN_BYTES;
 
 /// Combined choice and tool-call descriptors inspected per event.
 pub(crate) const MAX_EVENT_ENTRIES: usize = 128;

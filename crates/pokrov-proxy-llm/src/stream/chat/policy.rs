@@ -10,7 +10,9 @@ use std::ops::Range;
 
 use pokrov_core::{
     rehydrate::{event_boundary_end, has_ambiguous_chat_tool_members, MAX_EVENT_BUFFER_BYTES},
-    types::{EvaluateRequest, EvaluationMode, PathClass, PolicyAction},
+    types::{
+        EvaluateRequest, EvaluateWithBudgetError, EvaluationMode, PathClass, PolicyAction,
+    },
     SanitizationEngine,
 };
 use serde_json::Value;
@@ -35,6 +37,74 @@ pub(crate) struct PolicyPayloadOutcome {
     pub(crate) final_action: PolicyAction,
 }
 
+/// Decision metadata plus the transformed payload of one completed
+/// evaluation. A missing payload means the active policy blocked the event;
+/// the metadata is preserved so callers can report the block without
+/// reconstructing counts from an error string.
+pub(crate) struct PolicyEvaluation {
+    pub(crate) sanitized_payload: Option<Value>,
+    pub(crate) rule_hits_total: u32,
+    pub(crate) final_action: PolicyAction,
+}
+
+/// Evaluates one JSON `data:` payload with the same request settings used by
+/// every output sanitizer. Engine failures keep the buffered path's
+/// `LLMProxyError` contract; the live path drops the message and fails closed.
+pub(crate) fn evaluate_policy_frame_payload(
+    request_id: &str,
+    profile_id: &str,
+    payload: Value,
+    evaluator: &SanitizationEngine,
+) -> Result<PolicyEvaluation, LLMProxyError> {
+    evaluate_policy_frame_payload_with_output_budget(
+        request_id,
+        profile_id,
+        payload,
+        evaluator,
+        None,
+    )
+    .map_err(|error| {
+        LLMProxyError::invalid_request(
+            request_id,
+            format!("failed to sanitize stream event: {error}"),
+        )
+    })
+}
+
+/// Evaluates one JSON payload, optionally bounded by the live frame staging
+/// budget. Only this function can surface
+/// [`EvaluateWithBudgetError::OutputBudgetExceeded`]; the buffered wrapper
+/// above stays unbounded and keeps its error contract.
+pub(crate) fn evaluate_policy_frame_payload_with_output_budget(
+    request_id: &str,
+    profile_id: &str,
+    payload: Value,
+    evaluator: &SanitizationEngine,
+    max_output_bytes: Option<usize>,
+) -> Result<PolicyEvaluation, EvaluateWithBudgetError> {
+    let request = EvaluateRequest {
+        request_id: request_id.to_string(),
+        profile_id: profile_id.to_string(),
+        mode: EvaluationMode::Enforce,
+        payload,
+        path_class: PathClass::Llm,
+        effective_language: "en".to_string(),
+        entity_scope_filters: Vec::new(),
+        recognizer_family_filters: Vec::new(),
+        allowlist_additions: Vec::new(),
+    };
+    let result = match max_output_bytes {
+        Some(max_output_bytes) => evaluator.evaluate_with_output_budget(request, max_output_bytes)?,
+        None => evaluator.evaluate(request)?,
+    };
+
+    Ok(PolicyEvaluation {
+        sanitized_payload: result.transform.sanitized_payload,
+        rule_hits_total: result.decision.rule_hits_total,
+        final_action: result.decision.final_action,
+    })
+}
+
 /// Evaluates one JSON `data:` payload and re-encodes the transformed value.
 /// Shared by the default and Chat buffered sanitizers so their evaluation
 /// request, error mapping, and result aggregation cannot drift apart.
@@ -44,26 +114,8 @@ pub(crate) fn evaluate_policy_payload(
     payload: Value,
     evaluator: &SanitizationEngine,
 ) -> Result<PolicyPayloadOutcome, LLMProxyError> {
-    let result = evaluator
-        .evaluate(EvaluateRequest {
-            request_id: request_id.to_string(),
-            profile_id: profile_id.to_string(),
-            mode: EvaluationMode::Enforce,
-            payload,
-            path_class: PathClass::Llm,
-            effective_language: "en".to_string(),
-            entity_scope_filters: Vec::new(),
-            recognizer_family_filters: Vec::new(),
-            allowlist_additions: Vec::new(),
-        })
-        .map_err(|error| {
-            LLMProxyError::invalid_request(
-                request_id,
-                format!("failed to sanitize stream event: {error}"),
-            )
-        })?;
-
-    let sanitized = result.transform.sanitized_payload.ok_or_else(|| {
+    let evaluation = evaluate_policy_frame_payload(request_id, profile_id, payload, evaluator)?;
+    let sanitized = evaluation.sanitized_payload.ok_or_else(|| {
         LLMProxyError::policy_blocked(request_id, "stream output blocked by active profile policy")
     })?;
 
@@ -77,8 +129,8 @@ pub(crate) fn evaluate_policy_payload(
 
     Ok(PolicyPayloadOutcome {
         encoded,
-        rule_hits_total: result.decision.rule_hits_total,
-        final_action: result.decision.final_action,
+        rule_hits_total: evaluation.rule_hits_total,
+        final_action: evaluation.final_action,
     })
 }
 
@@ -198,7 +250,7 @@ fn sanitize_chat_frame(
 
 /// Splits one optional UTF-8 BOM from the very start of a body. The BOM is
 /// forwarded byte-for-byte but must not hide the first SSE field from parsing.
-fn split_initial_bom(body: &str) -> (&str, &str) {
+pub(crate) fn split_initial_bom(body: &str) -> (&str, &str) {
     if let Some(rest) = body.strip_prefix('\u{feff}') {
         ("\u{feff}", rest)
     } else {
@@ -208,7 +260,7 @@ fn split_initial_bom(body: &str) -> (&str, &str) {
 
 /// Splits one physical line from `start`, returning the content, its exact
 /// terminator (LF, CRLF, or lone CR), and the next line offset.
-fn next_frame_line(frame: &str, start: usize) -> (&str, &str, usize) {
+pub(crate) fn next_frame_line(frame: &str, start: usize) -> (&str, &str, usize) {
     let bytes = frame.as_bytes();
     let mut index = start;
     while index < bytes.len() {

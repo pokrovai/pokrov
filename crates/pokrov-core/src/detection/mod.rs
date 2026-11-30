@@ -3,6 +3,7 @@ pub mod deterministic;
 mod runtime_rules;
 
 pub use runtime_rules::{compile_custom_rules, detect_payload, CompiledCustomRule};
+pub(crate) use runtime_rules::detect_payload_with_output_budget;
 
 #[cfg(test)]
 mod tests {

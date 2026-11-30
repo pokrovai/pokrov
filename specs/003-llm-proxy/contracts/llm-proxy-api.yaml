@@ -46,8 +46,12 @@ paths:
               schema:
                 type: string
                 description: >-
-                  OpenAI-style SSE stream: data events with JSON payload and
-                  terminal `data: [DONE]` event.
+                  OpenAI-style SSE stream: data events with JSON payload.
+                  `data: [DONE]` is a success terminator when the provider
+                  completes, but not every stream promises it. After HTTP 200,
+                  a terminal gateway-owned `data:` error frame may end the
+                  stream instead; no provider data or `[DONE]` follows that
+                  error.
         '400':
           description: Invalid request format
           headers:

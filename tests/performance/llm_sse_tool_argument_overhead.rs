@@ -1,6 +1,7 @@
-//! Release-mode latency budget for buffered and passthrough Chat tool-argument
-//! restoration. The fixture is generated before timing; every measured request
-//! drains the complete SSE body.
+//! Release-mode latency budget for sanitized and unsanitized Chat tool-argument
+//! restoration. The `tool-perf-policy` route measures live incremental Chat
+//! delivery; the plain route is the unsanitized control. The fixture is
+//! generated before timing; every measured request drains the complete SSE body.
 
 use std::time::{Duration, Instant};
 
@@ -17,7 +18,9 @@ use super::{
     },
 };
 
+/// Sanitized live incremental Chat route under measurement.
 const POLICY_ROUTE: &str = "tool-perf-policy";
+/// Unsanitized transport control route.
 const PLAIN_ROUTE: &str = "tool-perf-plain";
 const TARGET_BYTES: usize = 32 * 1024;
 const WARMUPS: usize = 5;
@@ -341,6 +344,180 @@ async fn llm_sse_tool_argument_overhead_stays_within_budget() {
             p95.as_micros()
         );
     }
+
+    runtime.shutdown().await.expect("runtime should stop cleanly");
+    provider.shutdown().await;
+}
+
+const INCREMENTAL_WARMUPS: usize = 5;
+const INCREMENTAL_SAMPLES: usize = 20;
+
+fn incremental_delta(field: &str, value: &str) -> String {
+    let payload = json!({
+        "id": "chatcmpl-incremental-perf",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": TOOL_MODEL,
+        "choices": [{
+            "index": 0,
+            "delta": {field: value},
+            "finish_reason": null
+        }]
+    });
+    format!("data: {payload}\n\n")
+}
+
+fn incremental_body(token: &str) -> (String, String, String) {
+    let split = token.len() / 2;
+    let mut body = String::new();
+    body.push_str(&incremental_delta("content", "alpha "));
+    body.push_str(&incremental_delta("content", &token[..split]));
+    body.push_str(&incremental_delta("reasoning_content", "think "));
+    body.push_str(&incremental_delta("content", &token[split..]));
+    body.push_str(&incremental_delta("reasoning_content", &token[..split]));
+    body.push_str(&incremental_delta("content", " omega"));
+    body.push_str(&incremental_delta("reasoning_content", &token[split..]));
+    body.push_str(&incremental_delta("reasoning_content", " done"));
+    body.push_str("data: [DONE]\n\n");
+    let expected_content = format!("alpha {TOOL_FRAGMENT} omega");
+    let expected_reasoning = format!("think {TOOL_FRAGMENT} done");
+    (body, expected_content, expected_reasoning)
+}
+
+fn incremental_request() -> serde_json::Value {
+    json!({
+        "model": POLICY_ROUTE,
+        "stream": true,
+        "messages": [{
+            "role": "user",
+            "content": format!("please restore {TOOL_FRAGMENT} here")
+        }],
+        "metadata": {"profile": "custom"}
+    })
+}
+
+fn delta_values(body: &str, field: &str) -> String {
+    let mut out = String::new();
+    for line in body.lines() {
+        let Some(data) = line.strip_prefix("data:") else { continue };
+        let Ok(payload) = serde_json::from_str::<serde_json::Value>(data.trim()) else {
+            continue;
+        };
+        let Some(choices) = payload.get("choices").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        for choice in choices {
+            if let Some(value) = choice
+                .get("delta")
+                .and_then(|delta| delta.get(field))
+                .and_then(serde_json::Value::as_str)
+            {
+                out.push_str(value);
+            }
+        }
+    }
+    out
+}
+
+async fn timed_proxied(
+    client: &Client,
+    base_url: &str,
+    request: &serde_json::Value,
+) -> Duration {
+    let started = Instant::now();
+    let response = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {RUNTIME_API_KEY}"))
+        .json(request)
+        .send()
+        .await
+        .expect("proxied request should complete");
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = response.bytes().await.expect("proxied body should drain");
+    started.elapsed()
+}
+
+async fn timed_direct(client: &Client, direct_url: &str, request: &serde_json::Value) -> Duration {
+    let started = Instant::now();
+    let response = client
+        .post(direct_url)
+        .header("authorization", format!("Bearer {RUNTIME_API_KEY}"))
+        .json(request)
+        .send()
+        .await
+        .expect("direct provider request should complete");
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = response.bytes().await.expect("direct body should drain");
+    started.elapsed()
+}
+
+/// Measures end-to-end latency only. Incremental delivery causality is
+/// asserted by the gated integration test; this test drains complete bodies.
+#[tokio::test]
+async fn llm_incremental_chat_policy_overhead() {
+    let token = token_for(TOOL_FRAGMENT);
+    let (body, expected_content, expected_reasoning) = incremental_body(&token);
+    let provider = start_mock_provider(MockProviderMode::Sse { status: 200, body }).await;
+    let runtime_key = write_key_file(RUNTIME_API_KEY);
+    let provider_key = write_key_file(PROVIDER_API_KEY);
+    let rehydration_key = write_key_file(REHYDRATION_KEY);
+    let config_path = write_runtime_config(&runtime_config(
+        &runtime_key,
+        &provider_key,
+        &rehydration_key,
+        &provider.base_url,
+    ));
+    let runtime: RuntimeHandle = pokrov_runtime::bootstrap::spawn_runtime_for_tests(config_path)
+        .await
+        .expect("runtime should start");
+    let client =
+        Client::builder().timeout(Duration::from_secs(3)).build().expect("client should build");
+    let request = incremental_request();
+    let direct_url = format!("{}/chat/completions", provider.base_url);
+
+    for _ in 0..INCREMENTAL_WARMUPS {
+        let _ = timed_proxied(&client, &runtime.base_url(), &request).await;
+        let _ = timed_direct(&client, &direct_url, &request).await;
+    }
+
+    let mut proxied = Vec::with_capacity(INCREMENTAL_SAMPLES);
+    let mut direct = Vec::with_capacity(INCREMENTAL_SAMPLES);
+    for _ in 0..INCREMENTAL_SAMPLES {
+        proxied.push(timed_proxied(&client, &runtime.base_url(), &request).await);
+        direct.push(timed_direct(&client, &direct_url, &request).await);
+    }
+
+    let response = client
+        .post(format!("{}/v1/chat/completions", runtime.base_url()))
+        .header("authorization", format!("Bearer {RUNTIME_API_KEY}"))
+        .json(&request)
+        .send()
+        .await
+        .expect("verification request should complete");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.bytes().await.expect("verification body should drain");
+    let text = String::from_utf8_lossy(&body);
+    assert!(!text.contains("__PKV_"), "all known tokens must restore");
+    assert_eq!(delta_values(&text, "content"), expected_content);
+    assert_eq!(delta_values(&text, "reasoning_content"), expected_reasoning);
+
+    proxied.sort_unstable();
+    direct.sort_unstable();
+    let proxied_p95 = percentile(&proxied, 95);
+    let direct_p95 = percentile(&direct, 95);
+    let overhead = proxied_p95.saturating_sub(direct_p95);
+    println!(
+        "llm_incremental_chat_policy_overhead: samples={INCREMENTAL_SAMPLES} \
+         proxied_p95={}us direct_p95={}us overhead={}us",
+        proxied_p95.as_micros(),
+        direct_p95.as_micros(),
+        overhead.as_micros()
+    );
+    assert!(
+        overhead <= Duration::from_millis(P95_BUDGET_MS),
+        "incremental policy overhead must be <= {P95_BUDGET_MS}ms, got {}us",
+        overhead.as_micros()
+    );
 
     runtime.shutdown().await.expect("runtime should stop cleanly");
     provider.shutdown().await;

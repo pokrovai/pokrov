@@ -28,6 +28,7 @@ use pokrov_core::{
     },
     SanitizationEngine,
 };
+use futures_util::StreamExt;
 use pokrov_metrics::hooks::NoopRuntimeMetricsHooks;
 use serde_json::Value;
 
@@ -305,6 +306,42 @@ async fn send_chat(
 }
 
 #[tokio::test]
+async fn trace_fallback_without_evaluator_fails_before_provider() {
+    let path = trace_path();
+    let provider = start_raw_provider(Vec::new());
+    let handler = handler_with_trace(
+        &path,
+        guarded_routes(&provider.base_url, GuardCarrier::None, 0, true, false),
+        None,
+    );
+
+    let error = match handler
+        .handle_chat_completion(
+            "req-trace-no-evaluator".to_string(),
+            serde_json::json!({
+                "model": TRACE_MODEL,
+                "stream": true,
+                "messages": [{"role": "user", "content": "hello"}]
+            }),
+            "strict",
+            UpstreamAuthMode::Static,
+            None,
+        )
+        .await
+    {
+        Ok(_) => panic!("buffered trace fallback without an evaluator must fail closed"),
+        Err(error) => error,
+    };
+    assert_eq!(error.status_code().as_u16(), 502);
+    assert_eq!(error.code().as_str(), "upstream_error");
+    assert!(provider.captured_requests().is_empty(), "no upstream request may be sent");
+
+    provider.join();
+    drop(handler);
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
 async fn prompt_guard_trace_suppresses_guarded_exchanges() {
     let path = trace_path();
 
@@ -381,7 +418,8 @@ async fn prompt_guard_trace_suppresses_guarded_exchanges() {
     provider.join();
     drop(handler);
 
-    // Buffered SSE response on a guarded route.
+    // Guarded SSE response: guards suppress tracing, so the route stays on the
+    // live sanitized driver even though a real sink is active.
     let provider = start_raw_provider(vec![RawResponse {
         status: 200,
         content_type: "text/event-stream",
@@ -390,13 +428,17 @@ async fn prompt_guard_trace_suppresses_guarded_exchanges() {
     let handler = handler_with_trace(
         &path,
         guarded_routes(&provider.base_url, GuardCarrier::System, 0, true, true),
-        None,
+        Some(Arc::new(blocking_engine())),
     );
-    let response = send_chat(&handler, "guarded-buffered-sse", true, "hello").await;
-    let LLMProxyBody::Sse(body) = response.body else {
-        panic!("buffered SSE request must return a buffered SSE body");
+    let response = send_chat(&handler, "guarded-live-sse", true, "hello").await;
+    let LLMProxyBody::SseStream(mut stream) = response.body else {
+        panic!("guarded SSE request must return a live SSE stream");
     };
-    assert!(!body.is_empty(), "buffered SSE body should carry provider bytes");
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        body.extend_from_slice(&chunk.expect("live SSE chunk should be readable"));
+    }
+    assert!(!body.is_empty(), "live SSE body should carry provider bytes");
     let captured = provider.captured_requests();
     assert_eq!(captured.len(), 1);
     assert!(captured[0].contains(GUARD_TEXT));
@@ -470,7 +512,7 @@ async fn prompt_guard_trace_suppresses_guarded_exchanges() {
         "guarded-sent-json",
         "guarded-omitted-json",
         "guarded-retry-json",
-        "guarded-buffered-sse",
+        "guarded-live-sse",
         "guarded-blocked",
     ] {
         assert!(

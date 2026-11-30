@@ -166,3 +166,47 @@ fn chat_feed_complete_event_keeps_opaque_frames_raw() {
         assert!(String::from_utf8_lossy(&out).contains(rest.as_str()));
     }
 }
+
+#[test]
+fn chat_overflow_flush_keeps_response_envelope() {
+    let (map, token) = map_with("envelope-carry");
+    let mut rehydrator = SseStreamRehydrator::new_chat_completions(map);
+    rehydrator.feed(format!("{}\n\n", envelope_text_event(&token[..20])).as_bytes());
+    let flood = vec![b'x'; MAX_EVENT_BUFFER_BYTES + 8];
+    rehydrator.feed(&flood);
+    rehydrator.feed(b"\n\n");
+    rehydrator.feed(format!("{}\n\n", text_event(&token[..12])).as_bytes());
+    let out = rehydrator.feed(b"data: [DONE]\n\n");
+    let text = String::from_utf8(out).unwrap();
+    let synthetic = text.split("\n\n").next().expect("synthetic before [DONE]");
+    let parsed: serde_json::Value =
+        serde_json::from_str(synthetic.strip_prefix("data: ").unwrap()).unwrap();
+    assert_eq!(parsed["id"], "chatcmpl-envelope");
+    assert_eq!(parsed["model"], "gpt-envelope");
+    assert_eq!(parsed["created"].as_u64(), Some(7));
+    assert_eq!(parsed["choices"][0]["delta"]["content"], &token[..12]);
+}
+
+#[test]
+fn chat_drain_keeps_response_envelope() {
+    let (map, token) = map_with("drain-envelope");
+    // The default driver still restores Chat chunks.
+    let mut rehydrator = SseStreamRehydrator::new(map);
+    rehydrator.feed(format!("{}\n\n", envelope_text_event(&token[..20])).as_bytes());
+    let drained = String::from_utf8(rehydrator.drain()).unwrap();
+    let block = drained.split("\n\n").next().expect("drained carry");
+    let synthetic: serde_json::Value =
+        serde_json::from_str(block.strip_prefix("data: ").unwrap()).unwrap();
+    assert_eq!(synthetic["id"], "chatcmpl-envelope");
+    assert_eq!(synthetic["choices"][0]["delta"]["content"], &token[..20]);
+
+    rehydrator.feed(format!("{}\n\n", text_event(&token[..12])).as_bytes());
+    let out = rehydrator.feed(b"data: [DONE]\n\n");
+    let text = String::from_utf8(out).unwrap();
+    let synthetic = text.split("\n\n").next().expect("synthetic before [DONE]");
+    let parsed: serde_json::Value =
+        serde_json::from_str(synthetic.strip_prefix("data: ").unwrap()).unwrap();
+    assert_eq!(parsed["id"], "chatcmpl-envelope");
+    assert_eq!(parsed["model"], "gpt-envelope");
+    assert_eq!(parsed["choices"][0]["delta"]["content"], &token[..12]);
+}

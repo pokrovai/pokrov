@@ -20,6 +20,23 @@ pub(crate) enum BarrierKind {
     Oversize,
 }
 
+/// Restores one complete approved frame through the shared dispatcher:
+/// ordinary frames feed as complete events, ambiguous frames bypass with
+/// tool-carry semantics, and source-oversized frames flush tool and text
+/// carries. Buffered Chat and the live driver use this same operation so a
+/// barrier decision cannot drift between paths.
+pub(crate) fn restore_complete_frame(
+    rehydrator: &mut SseStreamRehydrator,
+    bytes: &[u8],
+    barrier: Option<BarrierKind>,
+) -> Vec<u8> {
+    match barrier {
+        Some(BarrierKind::Ambiguous) => rehydrator.bypass_complete_event(bytes),
+        Some(BarrierKind::Oversize) => rehydrator.bypass_source_oversize_event(bytes),
+        None => rehydrator.feed_complete_event(bytes),
+    }
+}
+
 /// Restores Chat tool arguments after policy evaluation. Complete frames are
 /// fed as complete events so policy normalization growth cannot push them over
 /// the size-based `feed` budget. Ambiguous barriers use tool-carry bypass;
@@ -54,15 +71,7 @@ pub(crate) fn rehydrate_chat_sse_stream(
             }
             _ => None,
         };
-        match barrier_kind {
-            Some(BarrierKind::Ambiguous) => {
-                output.extend(rehydrator.bypass_complete_event(&bytes[cursor..end]))
-            }
-            Some(BarrierKind::Oversize) => {
-                output.extend(rehydrator.bypass_source_oversize_event(&bytes[cursor..end]))
-            }
-            None => output.extend(rehydrator.feed_complete_event(&bytes[cursor..end])),
-        }
+        output.extend(restore_complete_frame(&mut rehydrator, &bytes[cursor..end], barrier_kind));
         cursor = end;
     }
     assert_eq!(barrier_index, barriers.len(), "every source barrier must be visited");

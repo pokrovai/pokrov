@@ -3,8 +3,10 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::{
-    rehydrate::{RehydrationContext, REVERSIBLE_PLACEHOLDER, REVERSIBLE_TEMPLATE},
-    traversal::map_string_leaves,
+    rehydrate::{
+        RehydrationContext, MAX_TOKEN_BYTES, REVERSIBLE_PLACEHOLDER, REVERSIBLE_TEMPLATE,
+    },
+    traversal::{map_string_leaves, string_leaf_bytes},
     types::{PolicyAction, ResolvedSpan, TransformResult},
 };
 
@@ -58,6 +60,43 @@ pub fn apply_transforms(
             vec!["json_string_leaf_mutation".to_string(), "reversible_tokenization".to_string()]
         } else {
             vec!["json_string_leaf_mutation".to_string()]
+        },
+    }
+}
+
+/// Conservative upper bound for the string-leaf bytes rendered by
+/// `apply_transforms`: every input string byte plus, for each resolved span,
+/// the largest replacement the transform can emit. Replaced fragments remain
+/// counted in the input term, so the bound is intentionally loose but never
+/// smaller than the actual output.
+pub(crate) fn output_upper_bound(
+    payload: &Value,
+    spans: &[ResolvedSpan],
+    final_action: PolicyAction,
+    mints_tokens: bool,
+) -> usize {
+    if final_action == PolicyAction::Block {
+        return 0;
+    }
+    let input_bytes = string_leaf_bytes(payload);
+    let replacement_bytes = spans.iter().fold(0usize, |total, span| {
+        total.saturating_add(replacement_upper_bound(span, mints_tokens))
+    });
+    input_bytes.saturating_add(replacement_bytes)
+}
+
+fn replacement_upper_bound(span: &ResolvedSpan, mints_tokens: bool) -> usize {
+    let fragment_bytes = span.end.saturating_sub(span.start);
+    match span.effective_action {
+        PolicyAction::Allow | PolicyAction::Mask => fragment_bytes,
+        PolicyAction::Redact => "[REDACTED]".len(),
+        PolicyAction::Block => "[BLOCKED]".len(),
+        PolicyAction::Replace => match span.replacement_template.as_deref() {
+            Some(REVERSIBLE_TEMPLATE) if mints_tokens => MAX_TOKEN_BYTES,
+            Some(REVERSIBLE_TEMPLATE) => REVERSIBLE_PLACEHOLDER.len(),
+            Some("[ID_HASH]") => "[ID_HASH:".len() + 16 + 1,
+            Some(template) => template.len(),
+            None => "[REPLACED]".len(),
         },
     }
 }

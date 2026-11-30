@@ -1,4 +1,5 @@
-//! Shared fixtures for buffered Chat Completions output-policy tests.
+//! Shared fixtures for Chat Completions output-policy tests; the policy
+//! route is live, while the plain route remains passthrough.
 
 use std::{path::Path, time::Duration};
 
@@ -18,8 +19,8 @@ use crate::{
     },
 };
 
-pub(super) const POLICY_ROUTE: &str = "tool-buffered-policy";
-pub(super) const PLAIN_ROUTE: &str = "tool-buffered-plain";
+pub(super) const POLICY_ROUTE: &str = "tool-live-policy";
+pub(super) const PLAIN_ROUTE: &str = "tool-plain";
 
 fn runtime_config(
     runtime_key: &Path,
@@ -145,13 +146,13 @@ llm:
     )
 }
 
-pub(super) struct BufferedHarness {
+pub(super) struct PolicyHarness {
     pub(super) provider: MockProviderHandle,
     runtime: RuntimeHandle,
     client: Client,
 }
 
-impl BufferedHarness {
+impl PolicyHarness {
     pub(super) async fn start(body: String) -> Self {
         Self::start_with_mode(MockProviderMode::Sse { status: 200, body }).await
     }
@@ -312,7 +313,7 @@ pub(super) fn json_payloads(body: &str) -> Vec<Value> {
         .collect()
 }
 
-/// Splits a buffered body into complete frames and the unterminated raw tail.
+/// Splits a response body into complete frames and the unterminated raw tail.
 pub(super) fn split_complete_frames(body: &str) -> (Vec<&str>, &str) {
     let bytes = body.as_bytes();
     let mut frames = Vec::new();
@@ -432,7 +433,7 @@ pub(super) fn plain_stream(ending: &str) -> String {
 
 pub(super) async fn assert_policy_parity(body: String, ending: &str, expect_token: bool) {
     let token = token_for(TOOL_FRAGMENT);
-    let harness = BufferedHarness::start(body).await;
+    let harness = PolicyHarness::start(body).await;
     let policy = harness.post(POLICY_ROUTE, "strict").await;
     let plain = harness.post(PLAIN_ROUTE, "strict").await;
     assert_eq!(policy.status(), StatusCode::OK, "policy route must succeed");
@@ -468,7 +469,7 @@ pub(super) async fn assert_policy_parity(body: String, ending: &str, expect_toke
 }
 
 pub(super) async fn assert_event_budget_parity(body: String, expect_bom: bool) {
-    let harness = BufferedHarness::start(body).await;
+    let harness = PolicyHarness::start(body).await;
     let policy = harness.post(POLICY_ROUTE, "strict").await;
     let plain = harness.post(PLAIN_ROUTE, "strict").await;
     assert_eq!(policy.status(), StatusCode::OK, "policy route must succeed");

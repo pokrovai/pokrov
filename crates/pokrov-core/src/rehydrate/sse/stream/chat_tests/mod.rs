@@ -41,6 +41,17 @@ fn text_event(content: &str) -> String {
     )
 }
 
+fn envelope_text_event(content: &str) -> String {
+    let payload = serde_json::json!({
+        "id": "chatcmpl-envelope",
+        "object": "chat.completion.chunk",
+        "created": 7,
+        "model": "gpt-envelope",
+        "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": null}]
+    });
+    format!("data: {payload}")
+}
+
 fn feed_chunks(rehydrator: &mut SseStreamRehydrator, chunks: &[&[u8]]) -> Vec<u8> {
     let mut out = Vec::new();
     for chunk in chunks {

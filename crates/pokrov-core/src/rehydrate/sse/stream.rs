@@ -291,6 +291,7 @@ impl SseStreamRehydrator {
                 out.extend_from_slice(&tail);
                 self.at_frame_boundary = ends_with_blank_line(&tail);
             }
+            self.inner.clear_chat_envelope();
             return out;
         }
         if self.overflow_passthrough {
@@ -300,6 +301,8 @@ impl SseStreamRehydrator {
             self.emit_block(&tail, &mut out);
         }
         self.append_carry_flush(&mut out);
+        // Clean end of stream ends the response identity.
+        self.inner.clear_chat_envelope();
         out
     }
 
@@ -403,7 +406,8 @@ impl SseStreamRehydrator {
     }
 
     fn flush_chat_carries(&mut self, out: &mut Vec<u8>) {
-        let events = self.inner.finish();
+        // Barrier flush: a continuing stream keeps its response identity.
+        let events = self.inner.drain_carries();
         self.append_event_chunks(out, events);
     }
 
@@ -454,9 +458,10 @@ impl SseStreamRehydrator {
     }
 
     /// Appends synthetic text-carry events for the default driver, keeping
-    /// the pre-existing separator rule.
+    /// the pre-existing separator rule. This is a barrier flush: the caller
+    /// resets the envelope only at a clean terminal boundary.
     fn append_carry_flush(&mut self, out: &mut Vec<u8>) {
-        let events = self.inner.finish();
+        let events = self.inner.drain_carries();
         if events.is_empty() {
             return;
         }

@@ -35,7 +35,18 @@ pub struct LLMAuditEvent {
 }
 
 impl LLMAuditEvent {
+    /// Emits the public audit event without a stream terminal transition.
     pub fn emit(&self) {
+        self.emit_with_terminal_outcome(None);
+    }
+
+    /// Emits the same public audit record with a bounded terminal transition
+    /// as a tracing-only field. The event's serialized public layout is
+    /// unchanged; legacy callers omit the field and log `none`.
+    pub(crate) fn emit_with_terminal_outcome(
+        &self,
+        terminal_outcome: Option<&'static str>,
+    ) {
         tracing::info!(
             component = "llm_proxy",
             action = "audit",
@@ -49,6 +60,7 @@ impl LLMAuditEvent {
             rule_hits_total = self.rule_hits_total,
             blocked = self.blocked,
             block_reason = self.block_reason.unwrap_or("none"),
+            terminal_outcome = terminal_outcome.unwrap_or("none"),
             upstream_status = ?self.upstream_status,
             duration_ms = self.duration_ms,
             estimated_token_units = self.estimated_token_units,

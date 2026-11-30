@@ -157,6 +157,21 @@ so `h2` debug/trace events stay suppressed even when a target-specific
 `RUST_LOG` directive enables a submodule. Use Pokrov's own `llm_proxy` events
 for request-level upstream diagnostics instead.
 
+### Logging timestamps and startup failures
+
+- Service logs use RFC 3339 timestamps in the host's local timezone. When the
+  local UTC offset cannot be determined, Pokrov falls back to UTC rather than
+  omitting the timestamp.
+- The runtime enables the `time` crate's `local-offset` feature. That feature
+  brings the transitive `num_threads` dependency used by the local-offset
+  lookup; operators building with a locked dependency graph may see it in
+  `cargo tree`.
+- Fatal startup errors are emitted as one timestamped JSON record on stderr
+  before the normal service-log subscriber is available. The record carries
+  `timestamp`, `level` and the error message in `fields.message`; unlike
+  service audit and lifecycle records it has no `component`, `action` or
+  `target` fields.
+
 ---
 
 ## observability
@@ -172,6 +187,12 @@ observability:
 |-------|------|---------|-------------|
 | `llm_payload_trace.enabled` | `bool` | `false` | Write outbound LLM payloads to a local debug trace. Requires the `llm_payload_trace` build feature; release builds refuse startup when enabled. |
 | `llm_payload_trace.output_path` | `string` | `/tmp/pokrov-llm-payload-trace.ndjson` | Trace file path. Treat the trace as sensitive: it contains payload data with Pokrov-owned secrets replaced by `[REDACTED]`. |
+
+An actually configured response trace sink on an unguarded route keeps
+sanitized Chat on the legacy buffered whole-response path, because the trace
+finalizer needs the complete body. A route with a nonempty guard plan
+suppresses this trace and remains on live sanitized Chat delivery. See
+[Streaming output sanitization](#streaming-output-sanitization).
 
 ---
 
@@ -441,7 +462,8 @@ matched fragment with a deterministic keyed pseudonym (`__PKV_<hex64>__`,
 optionally `_c<hex>` collision suffix) before the payload leaves for the LLM
 provider or MCP server. On the response path the proxy restores original
 values after output policy evaluation, on all LLM response shapes (JSON,
-buffered SSE, raw SSE passthrough) and for MCP tool outputs.
+buffered or live sanitized Chat SSE, raw SSE passthrough) and for MCP tool
+outputs.
 
 ```yaml
 sanitization:
@@ -473,29 +495,65 @@ Notes:
 - A fragment the client never sent is never restored: values first observed
   in upstream output stay governed by the output policy.
 - Restoration is literal-only: only an exact known token byte sequence is
-  replaced. In streaming Chat Completions tool arguments
-  (`choices[].delta.tool_calls[].function.arguments`), a known token split
-  across any number of deltas is restored in both buffered
-  (`output_sanitization: true`) and raw SSE passthrough modes, after output
-  policy evaluation and any configured payload trace. Only string values of
-  the inner argument JSON are eligible; keys and structural bytes stay
-  literal.
+  replaced. A restored original is never scanned again, so a request value
+  that itself resembles a token cannot trigger a second replacement.
+- Restoration runs after output policy evaluation and any permitted payload
+  trace. A token transformed or blocked by policy is not restored. A token
+  created only in upstream output was never in the request map and is not
+  guessed or restored.
+- Chat SSE eligibility is field-specific. `choices[].delta.content` and
+  `choices[].delta.reasoning_content` use a separate text carry per
+  `(choice index, field)`, so interleaved choices and the two fields cannot
+  borrow each other's fragments. A finishing choice flushes that choice's
+  fields; `[DONE]` and a clean EOF flush all remaining carries.
+- The carry requires a numeric choice `index`. If the index is missing, no
+  cross-event text carry starts for that field: a token split across events
+  stays visible as a literal `__PKV_...__` marker rather than being assigned
+  to a guessed choice position. A complete token inside one event still
+  restores normally. This is a behavior change for existing buffered and
+  passthrough Chat clients: unindexed split tokens are no longer joined
+  positionally.
+- `reasoning` and `thinking` aliases are ordinary string leaves. An exact
+  token wholly inside one value restores, but those aliases do not receive
+  the cross-event `reasoning_content` carry.
+- Streaming Chat tool arguments are unchanged: a known token split across
+  any number of `choices[].delta.tool_calls[].function.arguments` deltas is
+  restored in buffered and live sanitized modes after policy and any
+  configured trace. Only string values of the inner argument JSON are
+  eligible; keys and structural bytes stay literal.
+- Transport chunk boundaries are not policy or restoration boundaries. The
+  proxy buffers bytes until a complete SSE event is available. A credential
+  or token split across transport chunks is reassembled. Detection is per
+  complete SSE event: a policy match split across separate SSE events is
+  **not** detected (pre-existing behavior), even though a reversible token
+  split across those events can still be restored by the text carry.
 - Model-mutated tokens (for example case changes or extra characters),
   incomplete markers, and markers inside opaque or bypassed SSE frames stay
   visible as `__PKV_...__`; fuzzy restoration is out of scope. The
   `unrestored_tokens_total` metric and audit field count recognizable literal
   `__PKV_` markers, not every case-mutated token; markers split across raw
-  segments are counted best-effort. Restoration state is bounded: when a
-  frame exceeds the event budget or can no longer be associated safely,
-  received bytes pass through unchanged and later fragments are not joined
-  across the gap.
+  segments are counted best-effort.
+- For a source-ambiguous frame (for example duplicate JSON members or
+  unsupported multiple application data lines), the frame is forwarded
+  unchanged and is never restored. Pending tool-argument association is
+  flushed and closed, so later tool fragments are not joined across the gap.
+  Text carries may remain pending: later `content` or `reasoning_content` text
+  can still complete a token across the ambiguous frame.
+- For a source-oversize frame (the core restoration event budget), pending
+  tool-argument and text carries are flushed before the raw frame and are not
+  joined across the gap. The frame itself is never restored.
+- An empty request token map skips restoration only. Output policy evaluation,
+  credential scrubbing and terminal audit still run for every live frame.
+- Buffered Chat with `output_sanitization: true` and the permitted debug-trace
+  fallback use the same shared Chat restorer, so they also gain split
+  `reasoning_content` restoration. `/v1/responses` restoration and all policy
+  semantics are unchanged.
 - Buffered output policy evaluates parseable `data:` lines before restoration
   decides whether a frame is opaque. A frame later forwarded opaquely for
   ambiguity, multiple data lines, or size may therefore already reflect
   policy rewrites even though its arguments were not restored.
-- Output policy and payload tracing run before restoration, so a token
-  transformed or blocked by policy is not restored. Configuration keys and
-  defaults are unchanged.
+- See [release-notes-incremental-chat-sse.md](../specs/003-llm-proxy/release-notes-incremental-chat-sse.md)
+  for the live-delivery contract, late-block behavior and safe rollback.
 - NER-derived hits do not participate in reversible tokenization in v1.
 
 ### deterministic_recognizers
@@ -836,7 +894,123 @@ llm:
 | `profile_id` | `string` | _required_ | Default sanitization profile for LLM input/output. |
 | `output_sanitization` | `bool` | `true` | Whether to sanitize LLM responses. |
 | `guards` | `array?` | `null` (no guards) | Order of precedence: route list, then provider list, then this list. `[]` is equivalent to omitting the key at defaults; it does not override a narrower provider or route list. |
-| `stream_sanitization_max_buffer_bytes` | `usize` | `1048576` | Max buffer size (bytes) for SSE stream sanitization. Range: `1024..=16777216` (1KB-16MB). |
+| `stream_sanitization_max_buffer_bytes` | `usize` | `1048576` | Cumulative upstream byte budget for SSE output sanitization, including SSE framing. Range: `1024..=16777216` (1 KiB-16 MiB). It is not reset per event. See [Streaming output sanitization](#streaming-output-sanitization). |
+
+### Streaming output sanitization
+
+Sanitized Chat Completions streams can now deliver approved events while the
+provider is still generating. This is a delivery change; the evaluator,
+profiles, token map and policy actions are the same as buffered mode. There is
+no new configuration key and `output_sanitization: true` keeps its default and
+inheritance.
+
+#### Path selection
+
+- **Live sanitized Chat:** `/v1/chat/completions` with effective
+  `output_sanitization: true`, a configured evaluator, and either no active
+  whole-response debug trace or a route with an active guard plan. Guarded
+  routes suppress whole-response tracing and stay live even when a trace sink
+  is configured.
+- **Buffered:** sanitized `/v1/responses` (including Chat-to-Responses
+  conversion); an unguarded Chat route with an actually configured, permitted
+  `observability.llm_payload_trace` response sink; non-stream Chat JSON; and
+  every route with `output_sanitization: false`. These paths keep their
+  previous behavior.
+- A live-eligible sanitized Chat route with no evaluator fails closed before
+  response headers with the normal JSON error. It never commits `200` SSE
+  first and discovers the missing evaluator later.
+
+In live mode, the first client-visible event is the first complete provider
+SSE frame that passes policy; bytes may arrive while the provider is still
+generating. If the first complete frame blocks, the first visible event is the
+terminal policy error frame instead. In buffered fallback mode, no client event
+is visible until the provider body has been fully read and sanitized.
+
+#### Policy and restoration granularity
+
+- The policy unit is one parseable `data:` JSON payload. A transport chunk is
+  not a policy unit and does not change detection. String leaves in content,
+  reasoning, refusal, tool arguments, audio and unknown provider fields use the
+  same evaluator as before.
+- A frame is released only if every data payload in that frame passes. A block
+  on a later payload suppresses the earlier payloads in the same frame too.
+- Detection does not span separate SSE events. A policy match split across two
+  `data:` events is not detected; this matches the pre-existing buffered
+  sanitizer. Do not treat event boundaries as transport boundaries or assume
+  cross-event detection.
+- De-tokenization is separate from detection. Chat restoration carries an
+  exact known token across events for `choices[].delta.content` and
+  `choices[].delta.reasoning_content` per `(choice index, field)`; see
+  [Reversible tokenization](#reversible-tokenization-pkv_token). A token split
+  across events can therefore restore even though a policy match split across
+  those events would not be detected.
+- Provider credentials are scrubbed before policy. Output policy runs before
+  restoration. A restored original is not sent back through policy or
+  restoration, so it is never re-scanned.
+- An empty request token map skips only restoration. Every live frame is still
+  inspected, evaluated and audited.
+
+#### Late block on a committed stream
+
+HTTP `200` and `text/event-stream` are committed before the first approved
+frame. A later block stops delivery but cannot retract earlier events or change
+the status code. The client receives the earlier approved events, then exactly
+this gateway-owned terminal frame, then EOF:
+
+```text
+HTTP/1.1 200 OK
+Content-Type: text/event-stream
+X-Request-Id: req-example
+
+data: {"id":"chatcmpl-example","object":"chat.completion.chunk","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"delta":{"content":"visible prefix"},"finish_reason":null}]}
+
+data: {"error":{"code":"policy_blocked","message":"Stream output blocked by policy."}}
+
+```
+
+The terminal frame is exact; it contains no provider text, offending frame,
+rule details or `[DONE]`. No later provider data is forwarded. `[DONE]` is held
+until successful finalization and is dropped on a block, malformed input,
+input-limit overflow, transport failure or client cancellation. It is never
+sent before or after an error.
+
+Clients must treat a terminal gateway-owned error frame as failure even after
+HTTP `200`, must discard incomplete tool-call arguments, and must not execute a
+tool call whose arguments were not finalized. If the application requires
+all-or-nothing output, use a non-stream request or retain the prior binary;
+there is no retroactive retraction on a streaming response.
+
+#### Malformed and mixed application data
+
+- Live application data that is malformed or cannot be inspected fails closed
+  with the fixed generic `upstream_error` terminal frame. It is not treated as
+  a keepalive or forwarded for the provider to sort out. The terminal audit
+  records `invalid_frame` where the frame is rejected as invalid.
+- Application data combined with `[DONE]` in the same SSE frame fails closed as
+  `invalid_frame`. This is a deliberate narrowing for the live path: mixing a
+  success marker with unsupported multi-data application content is not
+  forwarded. Legacy buffered redaction behavior is unchanged.
+- A block is not retried, replayed or drained, and a failed stream never emits
+  a success marker. A transport or input-limit failure emits one fixed bounded
+  terminal error; the input-limit message retains its existing wording.
+
+#### Limits
+
+- `llm.defaults.stream_sanitization_max_buffer_bytes` (default
+  `1048576`, range `1024..=16777216`) is the cumulative upstream byte budget,
+  counted in wire order including SSE framing. It is not a per-event cap. A
+  stream that exceeds it terminates with the fixed bounded
+  `upstream_error` frame; earlier approved events may already have been
+  delivered.
+- Live sanitized Chat has a separate per-frame transformed-output staging
+  budget of `admitted_frame_bytes * 8 + 64 KiB`. Exceeding it fails closed with
+  the fixed generic `upstream_error` frame. This is separate from the core
+  1 MiB restoration event threshold, and policy replacement sizes still
+  determine actual growth.
+- No new key, default or schema field is introduced. Buffered fallback paths
+  retain their existing caps. See
+  [release-notes-incremental-chat-sse.md](../specs/003-llm-proxy/release-notes-incremental-chat-sse.md)
+  for the migration, canary and rollback guidance.
 
 ### Admission, client roles and Responses instructions
 
@@ -1006,7 +1180,7 @@ Guard IDs are 1-64 ASCII lowercase letters, digits, `_` or `-`, starting with a 
 ### Credential redaction in client responses
 
 - In every auth mode, Pokrov's resolved `auth.api_key` and every resolved `auth.headers` value are replaced with `[REDACTED]` wherever they appear in a provider response. In `static`, the selected credential is the route API key and is covered by the same rule.
-- The scrubber runs on buffered JSON bodies before output policy, on fully buffered SSE bodies before policy/tracing/conversion/restoration, and on live upstream SSE bytes before rehydration or `/v1/responses` conversion. A secret split across network chunks is still recognized.
+- The scrubber runs on buffered JSON bodies before output policy; on fully buffered SSE bodies before policy, permitted tracing, `/v1/responses` conversion and restoration; and in live sanitized Chat on each complete SSE frame before policy and restoration. Transport chunks are reassembled into complete events, so a secret split across network chunks is still recognized. Scrubbing never re-scans a restored original.
 - In `passthrough` auth mode, the selected client credential is not rewritten in the response because the client already owns it. Configured route credentials (`auth.api_key` and `auth.headers`) are still Pokrov-owned and are scrubbed. The debug payload trace redacts both route secrets and the selected credential.
 - Redaction is exact-value based (minimum four bytes, longest match wins). SSE `data` payloads are parsed as JSON, so decoded strings/keys and JSON escape spellings are covered; SSE field names such as `data:` are preserved. Non-JSON data values use exact-byte replacement. Redaction does not parse provider error shapes or search for credential-looking text. Configure provider credentials through `env:`/`file:` references as usual.
 

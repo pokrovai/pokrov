@@ -413,3 +413,89 @@ pub enum EvaluateError {
     #[error("runtime failure: {0}")]
     RuntimeFailure(String),
 }
+
+/// Error returned by the budgeted evaluation entry point.
+///
+/// The public [`EvaluateError`] enum intentionally keeps its original
+/// variants so existing exhaustive callers keep compiling. Budget exhaustion
+/// is reported only by `evaluate_with_output_budget`, which fails closed before
+/// another replacement template or transformed payload is materialized.
+#[derive(Debug)]
+pub enum EvaluateWithBudgetError {
+    /// The underlying evaluation failed before a budget was exhausted.
+    Evaluation(EvaluateError),
+    /// A retained replacement template or the transformed output bound would
+    /// exceed the caller-provided budget.
+    OutputBudgetExceeded,
+}
+
+impl std::fmt::Display for EvaluateWithBudgetError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Evaluation(error) => std::fmt::Display::fmt(error, formatter),
+            Self::OutputBudgetExceeded => formatter.write_str("output budget exceeded"),
+        }
+    }
+}
+
+impl std::error::Error for EvaluateWithBudgetError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Evaluation(error) => Some(error),
+            Self::OutputBudgetExceeded => None,
+        }
+    }
+}
+
+impl From<EvaluateError> for EvaluateWithBudgetError {
+    fn from(error: EvaluateError) -> Self {
+        Self::Evaluation(error)
+    }
+}
+
+/// Private marker for an exhausted caller budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OutputBudgetExceeded;
+
+/// Caller-supplied cap for output expansion materialized by one evaluation.
+///
+/// Detection charges every configured replacement template it retains before
+/// copying it. The pre-transform check then charges the portion of the
+/// conservative rendered-string upper bound not already covered by those
+/// copies, so the limit bounds each materialization phase without
+/// double-counting template bytes that later appear in the output. It is a
+/// peak-phase cap, not the sum of transient copies and the rendered payload.
+#[derive(Debug)]
+pub(crate) struct OutputBudget {
+    limit: usize,
+    used: usize,
+}
+
+impl OutputBudget {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self { limit, used: 0 }
+    }
+
+    /// Charges bytes that are about to be materialized as one hit's
+    /// configured replacement template.
+    pub(crate) fn charge(&mut self, bytes: usize) -> Result<(), OutputBudgetExceeded> {
+        let next = self.used.checked_add(bytes).ok_or(OutputBudgetExceeded)?;
+        if next > self.limit {
+            return Err(OutputBudgetExceeded);
+        }
+        self.used = next;
+        Ok(())
+    }
+
+    /// Charges a conservative transformed-output bound, counting only the
+    /// portion above bytes already charged for retained template copies.
+    pub(crate) fn charge_output_bound(&mut self, bound: usize) -> Result<(), OutputBudgetExceeded> {
+        let already_charged = self.used.min(bound);
+        self.charge(bound - already_charged)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn used(&self) -> usize {
+        self.used
+    }
+}

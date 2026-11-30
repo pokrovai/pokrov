@@ -4,11 +4,13 @@ use regex::Regex;
 use serde_json::json;
 
 use crate::types::{
-    CategoryActions, DetectionCategory, EvaluationMode, PolicyAction, PolicyProfile,
+    CategoryActions, DetectionCategory, EvaluationMode, OutputBudget,
+    PolicyAction, PolicyProfile,
 };
 
 use super::{
-    detect_payload, emit_rule_matches, CompiledCustomRule, CompiledFieldGate, RuleMatchContext,
+    detect_payload, detect_payload_with_output_budget, emit_rule_matches, CompiledCustomRule,
+    CompiledFieldGate, DetectionState, RuleMatchContext,
 };
 
 fn probe_profile(max_hits_per_request: u32) -> PolicyProfile {
@@ -120,19 +122,55 @@ fn shared_rule_executor_respects_field_gate_before_matching() {
         field_gate: Some(&field_gate),
     };
     let allowlist = BTreeSet::new();
-    let mut hit_limit_reached = false;
-    let mut hits = Vec::new();
+    let mut state = DetectionState {
+        allowlist: &allowlist,
+        max_hits: usize::MAX,
+        hit_limit_reached: false,
+        hits: Vec::new(),
+        output_budget: None,
+        budget_exceeded: false,
+    };
 
-    emit_rule_matches(
-        "/tool_args/display_name",
-        "Alice",
-        rule,
-        &allowlist,
-        usize::MAX,
-        &mut hit_limit_reached,
-        &mut hits,
+    emit_rule_matches("/tool_args/display_name", "Alice", rule, &mut state)
+        .expect("unbounded detection cannot fail");
+
+    assert!(state.hits.is_empty());
+    assert!(!state.hit_limit_reached);
+}
+
+#[test]
+fn detection_charges_templates_before_copying_and_stops_at_the_budget() {
+    let template = "L".repeat(64);
+    let mut rule = probe_rule(None);
+    rule.replacement_template = Some(template.clone());
+    let profile = probe_profile(4096);
+    let payload = json!({"probe": "QONE QTWO QTHREE"});
+
+    let mut short_budget = OutputBudget::new(2 * template.len());
+    let outcome = detect_payload_with_output_budget(
+        &payload,
+        &profile,
+        &[rule.clone()],
+        &[],
+        Some(&mut short_budget),
+    );
+    assert!(outcome.budget_exceeded);
+    assert_eq!(outcome.scan.hits.len(), 2, "retained hits survive the budget stop");
+    assert_eq!(
+        short_budget.used(),
+        2 * template.len(),
+        "the failing template is rejected before its copy is charged"
     );
 
-    assert!(hits.is_empty());
-    assert!(!hit_limit_reached);
+    let mut enough_budget = OutputBudget::new(3 * template.len());
+    let outcome = detect_payload_with_output_budget(
+        &payload,
+        &profile,
+        &[rule],
+        &[],
+        Some(&mut enough_budget),
+    );
+    assert!(!outcome.budget_exceeded);
+    assert_eq!(outcome.scan.hits.len(), 3);
+    assert!(!outcome.scan.hit_limit_reached);
 }

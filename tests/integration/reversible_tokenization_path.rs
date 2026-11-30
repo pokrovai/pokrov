@@ -87,7 +87,7 @@ llm:
       provider_id: openai
       output_sanitization: false
       enabled: true
-    - model: gpt-4o-mini-buffered
+    - model: gpt-4o-mini-policy
       provider_id: openai
       output_sanitization: true
       enabled: true
@@ -412,7 +412,7 @@ async fn llm_sse_passthrough_restores_tokens_split_per_choice_index() {
 }
 
 #[tokio::test]
-async fn llm_sse_buffered_path_restores_tokens_after_output_policy() {
+async fn llm_sse_live_path_restores_tokens_after_output_policy() {
     let token = token_for(ORG_MARKER);
     let provider = start_mock_provider(MockProviderMode::Sse {
         status: 200,
@@ -444,7 +444,7 @@ async fn llm_sse_buffered_path_restores_tokens_after_output_policy() {
         .post(format!("{}/v1/chat/completions", handle.base_url()))
         .header("authorization", "Bearer llm-test-key")
         .json(&serde_json::json!({
-            "model": "gpt-4o-mini-buffered",
+            "model": "gpt-4o-mini-policy",
             "stream": true,
             "messages": [{
                 "role": "user",
@@ -458,7 +458,7 @@ async fn llm_sse_buffered_path_restores_tokens_after_output_policy() {
 
     assert_eq!(response.status(), StatusCode::OK);
     let body = response.text().await.expect("stream body expected");
-    assert!(body.contains(ORG_MARKER), "buffered stream must restore originals");
+    assert!(body.contains(ORG_MARKER), "sanitized stream must restore originals");
     assert!(!body.contains("__PKV_"), "stream must not leak tokens to the client");
 
     handle.shutdown().await.expect("shutdown should succeed");

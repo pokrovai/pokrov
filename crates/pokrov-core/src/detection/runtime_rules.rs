@@ -9,7 +9,7 @@ use crate::{
     types::{
         DetectionCategory, DetectionHit, DetectionScan, DeterministicNormalizationMode,
         DeterministicRuleKind, DeterministicRuleMetadata, DeterministicValidatorKind, EvaluateError,
-        PolicyAction, PolicyProfile,
+        OutputBudget, OutputBudgetExceeded, PolicyAction, PolicyProfile,
     },
 };
 use regex::{Regex, RegexBuilder};
@@ -92,7 +92,6 @@ struct RuleMatchContext<'a> {
 mod runtime_builtins;
 use runtime_builtins::BUILTIN_RULES;
 const REGEX_SIZE_LIMIT_BYTES: usize = 1024 * 1024;
-
 // The generic domain detector otherwise treats file names such as
 // `architecture.md` or `preflight.go` as domains when a path/listing context
 // contains a positive term like `repo`. Keep file-like leaves untouched.
@@ -104,14 +103,12 @@ const FILE_EXTENSIONS: &[&str] = &[
     "so", "sql", "svg", "swift", "tar", "timer", "toml", "ts", "tsv", "tsx", "txt", "wasm", "webp",
     "xml", "xz", "yaml", "yml", "zip", "zsh",
 ];
-
 fn is_file_like_domain(candidate: &str) -> bool {
     let Some((_, extension)) = candidate.rsplit_once('.') else {
         return false;
     };
     FILE_EXTENSIONS.iter().any(|known| extension.eq_ignore_ascii_case(known))
 }
-
 pub fn compile_custom_rules(
     profile: &PolicyProfile,
 ) -> Result<Vec<CompiledCustomRule>, EvaluateError> {
@@ -155,70 +152,106 @@ pub fn detect_payload(
     custom_rules: &[CompiledCustomRule],
     allowlist_additions: &[String],
 ) -> DetectionScan {
+    let outcome = detect_payload_with_output_budget(
+        payload,
+        profile,
+        custom_rules,
+        allowlist_additions,
+        None,
+    );
+    debug_assert!(!outcome.budget_exceeded, "unbounded detection cannot exceed a budget");
+    outcome.scan
+}
+/// Detection result that retains partial hits when an output budget stops a
+/// scan. `budget_exceeded` is internal to the evaluator; public unbounded
+/// detection always leaves it false.
+pub(crate) struct BudgetedDetectionScan {
+    pub(crate) scan: DetectionScan,
+    pub(crate) budget_exceeded: bool,
+}
+pub(crate) fn detect_payload_with_output_budget(
+    payload: &Value,
+    profile: &PolicyProfile,
+    custom_rules: &[CompiledCustomRule],
+    allowlist_additions: &[String],
+    output_budget: Option<&mut OutputBudget>,
+) -> BudgetedDetectionScan {
     let builtin_rules = builtin_rules();
     let allowlist = build_allowlist_set(allowlist_additions);
-    let max_hits = usize::try_from(profile.max_hits_per_request).unwrap_or(usize::MAX);
-    let mut hit_limit_reached = false;
-    let mut hits = Vec::new();
+    let mut state = DetectionState {
+        allowlist: &allowlist,
+        max_hits: usize::try_from(profile.max_hits_per_request).unwrap_or(usize::MAX),
+        hit_limit_reached: false,
+        hits: Vec::new(),
+        output_budget,
+        budget_exceeded: false,
+    };
     visit_string_leaves(payload, &mut |json_pointer, text| {
-        if hit_limit_reached {
+        if state.hit_limit_reached || state.budget_exceeded {
             return;
         }
         for rule in builtin_rules {
-            if hit_limit_reached {
+            if state.hit_limit_reached {
                 break;
             }
             if profile.disabled_builtin_rules.iter().any(|id| id == rule.rule_id) {
                 continue;
             }
-            emit_rule_matches(
+            if emit_rule_matches(
                 json_pointer,
                 text,
                 builtin_rule_context(rule, profile),
-                &allowlist,
-                max_hits,
-                &mut hit_limit_reached,
-                &mut hits,
-            );
+                &mut state,
+            )
+            .is_err()
+            {
+                state.budget_exceeded = true;
+                return;
+            }
         }
         for rule in custom_rules {
-            if hit_limit_reached {
+            if state.hit_limit_reached {
                 break;
             }
-            emit_rule_matches(
-                json_pointer,
-                text,
-                custom_rule_context(rule),
-                &allowlist,
-                max_hits,
-                &mut hit_limit_reached,
-                &mut hits,
-            );
+            if emit_rule_matches(json_pointer, text, custom_rule_context(rule), &mut state)
+                .is_err()
+            {
+                state.budget_exceeded = true;
+                return;
+            }
         }
     });
-    if hit_limit_reached {
+    if state.hit_limit_reached {
         tracing::warn!(
             profile_id = %profile.profile_id,
             max_hits_per_request = profile.max_hits_per_request,
             "detection hit limit reached; remaining payload leaves were skipped"
         );
     }
-    DetectionScan { hits, hit_limit_reached }
+    BudgetedDetectionScan {
+        scan: DetectionScan { hits: state.hits, hit_limit_reached: state.hit_limit_reached },
+        budget_exceeded: state.budget_exceeded,
+    }
+}
+struct DetectionState<'a> {
+    allowlist: &'a BTreeSet<String>,
+    max_hits: usize,
+    hit_limit_reached: bool,
+    hits: Vec<DetectionHit>,
+    output_budget: Option<&'a mut OutputBudget>,
+    budget_exceeded: bool,
 }
 fn emit_rule_matches(
     json_pointer: &str,
     text: &str,
     rule: RuleMatchContext<'_>,
-    allowlist: &BTreeSet<String>,
-    max_hits: usize,
-    hit_limit_reached: &mut bool,
-    hits: &mut Vec<DetectionHit>,
-) {
+    state: &mut DetectionState<'_>,
+) -> Result<(), OutputBudgetExceeded> {
     if rule.field_gate.is_some_and(|field_gate| !field_gate.matches_json_pointer(json_pointer)) {
-        return;
+        return Ok(());
     }
     for matched in rule.matcher.find_iter(text) {
-        if is_allowlisted_exact(allowlist, matched.as_str()) {
+        if is_allowlisted_exact(state.allowlist, matched.as_str()) {
             continue;
         }
         if rule.rule_id == "builtin.pii.domain" && is_file_like_domain(matched.as_str()) {
@@ -250,13 +283,20 @@ fn emit_rule_matches(
             }
             priority = score.max(0) as u16;
         }
-
-        if hits.len() >= max_hits {
-            *hit_limit_reached = true;
+        if state.hits.len() >= state.max_hits {
+            state.hit_limit_reached = true;
             break;
         }
-
-        hits.push(DetectionHit {
+        let replacement_template = match rule.replacement_template {
+            Some(template) => {
+                if let Some(budget) = state.output_budget.as_deref_mut() {
+                    budget.charge(template.len())?;
+                }
+                Some(template.to_string())
+            }
+            None => None,
+        };
+        state.hits.push(DetectionHit {
             rule_id: rule.rule_id.to_string(),
             category: rule.category,
             json_pointer: json_pointer.to_string(),
@@ -264,11 +304,11 @@ fn emit_rule_matches(
             end: matched.end(),
             action: rule.action,
             priority,
-            replacement_template: rule.replacement_template.map(str::to_string),
+            replacement_template,
         });
     }
+    Ok(())
 }
-
 fn builtin_rule_context<'a>(
     rule: &'a BuiltinRule,
     profile: &PolicyProfile,
@@ -293,7 +333,6 @@ fn builtin_rule_context<'a>(
         field_gate: rule.field_gate.as_ref(),
     }
 }
-
 fn builtin_action_override(rule_id: &str) -> Option<PolicyAction> {
     if rule_id == "builtin.pii.person_id_field" {
         Some(PolicyAction::Replace)
@@ -301,7 +340,6 @@ fn builtin_action_override(rule_id: &str) -> Option<PolicyAction> {
         None
     }
 }
-
 fn builtin_replacement_template(rule_id: &str) -> Option<&'static str> {
     if rule_id == "builtin.pii.person_id_field" {
         Some("[ID_HASH]")
@@ -309,7 +347,6 @@ fn builtin_replacement_template(rule_id: &str) -> Option<&'static str> {
         None
     }
 }
-
 fn custom_rule_context<'a>(rule: &'a CompiledCustomRule) -> RuleMatchContext<'a> {
     let (validator, normalization) = match rule.deterministic.as_ref().map(|meta| &meta.rule) {
         Some(DeterministicRuleKind::Pattern { validator, normalization, .. }) => {
@@ -317,7 +354,6 @@ fn custom_rule_context<'a>(rule: &'a CompiledCustomRule) -> RuleMatchContext<'a>
         }
         _ => (DeterministicValidatorKind::None, DeterministicNormalizationMode::Preserve),
     };
-
     RuleMatchContext {
         rule_id: &rule.rule_id,
         category: rule.category,
