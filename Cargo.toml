@@ -32,7 +32,7 @@ serde_json = "1.0.140"
 serde_yaml = "0.9.34"
 sha2 = "0.10.8"
 hex = "0.4.3"
-time = { version = "0.3.44", features = ["formatting"] }
+time = { version = "0.3.44", features = ["formatting", "local-offset"] }
 thiserror = "2.0.12"
 tokio = { version = "1.44.2", features = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tower = { version = "0.5.2", features = ["util"] }

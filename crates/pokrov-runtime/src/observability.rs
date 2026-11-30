@@ -1,7 +1,8 @@
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tracing::Metadata;
 use tracing_subscriber::{
     fmt,
-    fmt::MakeWriter,
+    fmt::{time::FormatTime, MakeWriter},
     layer::{Context, Layer, SubscriberExt},
     registry, EnvFilter,
 };
@@ -29,6 +30,19 @@ impl<S: tracing::Subscriber> Layer<S> for H2DenyLayer {
     }
 }
 
+// Operator-facing logs are read in the host's local timezone, while every
+// record must still carry a timestamp: fall back to UTC when the local offset
+// cannot be determined instead of dropping the timestamp.
+struct LocalTimer;
+
+impl FormatTime for LocalTimer {
+    fn format_time(&self, writer: &mut fmt::format::Writer<'_>) -> std::fmt::Result {
+        let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
+        let formatted = now.format(&Rfc3339).map_err(|_| std::fmt::Error)?;
+        write!(writer, "{formatted}")
+    }
+}
+
 fn json_subscriber<W>(
     env_filter: EnvFilter,
     writer: W,
@@ -44,6 +58,7 @@ where
                 .json()
                 .with_current_span(false)
                 .with_target(false)
+                .with_timer(LocalTimer)
                 .with_writer(writer),
         )
 }
@@ -69,6 +84,22 @@ where
     W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
 {
     json_subscriber(EnvFilter::new(default_level), writer)
+}
+
+/// Writes one fatal startup diagnostic as a structured JSON record on stderr.
+///
+/// Fatal startup failures occur before the global subscriber exists, or before
+/// startup reaches the subscriber's stdout sink, so plain stderr output would
+/// arrive untimestamped. This emits a single timestamped JSON record on stderr.
+/// It shares the local-time formatter and standard JSON envelope with service
+/// logs, but unlike audit/lifecycle records it has only `timestamp`, `level`
+/// and `fields.message`: `component`, `action` and `target` are not available
+/// before startup completes.
+pub fn log_fatal_error(error: &dyn std::fmt::Display) {
+    let subscriber = json_subscriber(EnvFilter::new("error"), std::io::stderr);
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::error!(target: "pokrov_runtime::bootstrap", "{error}");
+    });
 }
 
 pub fn log_lifecycle_event(component: &str, action: &str, request_id: Option<&str>, state: &str) {

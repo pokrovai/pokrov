@@ -120,7 +120,7 @@ async fn prompt_guard_startup_process_probe() {
     let error = pokrov_runtime::bootstrap::run(args)
         .await
         .expect_err("probe configuration must fail startup");
-    eprintln!("{error}");
+    pokrov_runtime::observability::log_fatal_error(&error);
     std::process::exit(1);
 }
 
@@ -218,6 +218,10 @@ fn prompt_guard_full_startup_error_never_echoes_yaml() {
             stderr.contains("invalid YAML configuration")
                 || stderr.contains("config validation failed"),
             "{case_name} must report a fixed startup diagnostic: {stderr}"
+        );
+        assert!(
+            stderr.contains("\"timestamp\":"),
+            "{case_name} fatal startup diagnostics must stay timestamped: {stderr}"
         );
         for sentinel in &sentinels {
             assert!(

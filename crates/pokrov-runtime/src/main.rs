@@ -1,4 +1,7 @@
 use pokrov_runtime::bootstrap::{parse_args, run};
+use pokrov_runtime::observability::log_fatal_error;
+
+const USAGE: &str = "usage: cargo run -p pokrov-runtime -- --config <path>\n   or: cargo run -p pokrov-runtime -- --release-evidence-output <path> [--release-id <id>] [--artifact <path> ...]";
 
 #[tokio::main]
 async fn main() {
@@ -6,15 +9,12 @@ async fn main() {
     match parse_args(&args) {
         Ok(parsed) => {
             if let Err(error) = run(parsed).await {
-                eprintln!("{error}");
+                log_fatal_error(&error);
                 std::process::exit(1);
             }
         }
         Err(error) => {
-            eprintln!("{error}");
-            eprintln!(
-                "usage: cargo run -p pokrov-runtime -- --config <path>\n   or: cargo run -p pokrov-runtime -- --release-evidence-output <path> [--release-id <id>] [--artifact <path> ...]"
-            );
+            log_fatal_error(&format!("{error}\n{USAGE}"));
             std::process::exit(2);
         }
     }
