@@ -337,13 +337,28 @@ async fn llm_sse_tool_argument_overhead_stays_within_budget() {
         results.push((model, p95, p99));
     }
 
-    for (model, p95, _) in &results {
-        assert!(
-            *p95 <= Duration::from_millis(P95_BUDGET_MS),
-            "{model}: p95 latency must be <= {P95_BUDGET_MS}ms, got {}us",
-            p95.as_micros()
-        );
-    }
+    // The budget applies to proxy plus sanitization overhead, not to the
+    // absolute end-to-end latency: the plain control shares the same runtime,
+    // mock provider, client and CI runner baseline. Measuring the delta keeps
+    // the test meaningful on slower shared runners.
+    let policy_p95 = results
+        .iter()
+        .find(|(model, _, _)| *model == POLICY_ROUTE)
+        .map(|(_, p95, _)| *p95)
+        .expect("policy route must be measured");
+    let plain_p95 = results
+        .iter()
+        .find(|(model, _, _)| *model == PLAIN_ROUTE)
+        .map(|(_, p95, _)| *p95)
+        .expect("plain control route must be measured");
+    let overhead = policy_p95.saturating_sub(plain_p95);
+    assert!(
+        overhead <= Duration::from_millis(P95_BUDGET_MS),
+        "{POLICY_ROUTE}: p95 overhead over {PLAIN_ROUTE} must be <= {P95_BUDGET_MS}ms, got {}us (policy {}us, plain {}us)",
+        overhead.as_micros(),
+        policy_p95.as_micros(),
+        plain_p95.as_micros()
+    );
 
     runtime.shutdown().await.expect("runtime should stop cleanly");
     provider.shutdown().await;
