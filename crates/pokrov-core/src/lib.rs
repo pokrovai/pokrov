@@ -6,19 +6,22 @@ use std::{
 };
 
 use audit::{build_audit_summary, build_explain_summary};
-use detection::{compile_custom_rules, detect_payload, CompiledCustomRule};
+use detection::{
+    compile_custom_rules, detect_payload, detect_payload_with_output_budget, CompiledCustomRule,
+};
 use dry_run::is_execution_enabled;
 use policy::{category_hit_counts, resolve_overlaps, select_final_action};
 use rehydrate::{
     EvaluateOutcome, RehydrationContext, RehydrationMap, TokenDeriver, REVERSIBLE_TEMPLATE,
 };
-use transform::apply_transforms;
+use transform::{apply_transforms, output_upper_bound};
 
 use crate::types::{
     DegradedSummary, EvaluateDecision, EvaluateError, EvaluateRequest, EvaluateResult,
     EvaluatorConfig, ExecutedSummary, FoundationExecutionTrace, FoundationTransformResult,
-    NormalizedHit, PolicyAction, PolicyProfile, ResolvedHit, ResolvedLocationKind,
-    ResolvedLocationRecord, ResolvedSpan, TransformPlan,
+    EvaluateWithBudgetError, NormalizedHit, OutputBudget, OutputBudgetExceeded, PolicyAction,
+    PolicyProfile, ResolvedHit, ResolvedLocationKind, ResolvedLocationRecord, ResolvedSpan,
+    TransformPlan,
 };
 
 pub mod audit;
@@ -62,6 +65,44 @@ struct EvaluationArtifacts {
     executed: ExecutedSummary,
     degraded: DegradedSummary,
     rehydration: RehydrationMap,
+}
+
+/// Internal pipeline failure that keeps budget exhaustion out of the public
+/// `EvaluateError` enum. Only the budgeted entry point can observe the marker.
+enum EvaluationPipelineError {
+    Evaluation(EvaluateError),
+    OutputBudgetExceeded,
+}
+
+impl From<EvaluateError> for EvaluationPipelineError {
+    fn from(error: EvaluateError) -> Self {
+        Self::Evaluation(error)
+    }
+}
+
+impl From<OutputBudgetExceeded> for EvaluationPipelineError {
+    fn from(_: OutputBudgetExceeded) -> Self {
+        Self::OutputBudgetExceeded
+    }
+}
+
+impl EvaluationPipelineError {
+    fn into_evaluate_error(self) -> EvaluateError {
+        match self {
+            Self::Evaluation(error) => error,
+            // Unbounded callers never install a budget, so this cannot occur.
+            Self::OutputBudgetExceeded => EvaluateError::RuntimeFailure(
+                "output budget exceeded without a caller budget".to_string(),
+            ),
+        }
+    }
+
+    fn into_budget_error(self) -> EvaluateWithBudgetError {
+        match self {
+            Self::Evaluation(error) => EvaluateWithBudgetError::Evaluation(error),
+            Self::OutputBudgetExceeded => EvaluateWithBudgetError::OutputBudgetExceeded,
+        }
+    }
 }
 
 /// Evaluates sanitization requests against the configured policy profiles.
@@ -356,8 +397,32 @@ impl SanitizationEngine {
     /// be an unrestorable orphan. Use `evaluate_with_rehydration` on paths
     /// that restore responses.
     pub fn evaluate(&self, request: EvaluateRequest) -> Result<EvaluateResult, EvaluateError> {
-        let artifacts = self.evaluate_internal(&request, false, true)?;
-        Ok(EvaluateResult {
+        let artifacts = self.evaluate_internal_unbounded(&request, false, true)?;
+        Ok(Self::result_from_artifacts(request, artifacts))
+    }
+
+    /// Evaluates one payload with a caller-supplied output expansion budget.
+    /// The budget bounds configured replacement templates retained by detection
+    /// and the conservative rendered-string upper bound checked before
+    /// transformations materialize. JSON escaping and framing remain the
+    /// caller's responsibility. Other evaluation paths stay unbounded.
+    pub fn evaluate_with_output_budget(
+        &self,
+        request: EvaluateRequest,
+        max_output_bytes: usize,
+    ) -> Result<EvaluateResult, EvaluateWithBudgetError> {
+        let mut output_budget = OutputBudget::new(max_output_bytes);
+        let artifacts = self
+            .evaluate_internal(&request, false, true, Some(&mut output_budget))
+            .map_err(EvaluationPipelineError::into_budget_error)?;
+        Ok(Self::result_from_artifacts(request, artifacts))
+    }
+
+    fn result_from_artifacts(
+        request: EvaluateRequest,
+        artifacts: EvaluationArtifacts,
+    ) -> EvaluateResult {
+        EvaluateResult {
             request_id: request.request_id,
             profile_id: artifacts.profile_id,
             mode: request.mode,
@@ -367,7 +432,17 @@ impl SanitizationEngine {
             audit: artifacts.audit,
             executed: artifacts.executed,
             degraded: artifacts.degraded,
-        })
+        }
+    }
+
+    fn evaluate_internal_unbounded(
+        &self,
+        request: &EvaluateRequest,
+        mint_tokens: bool,
+        log_ner_failure: bool,
+    ) -> Result<EvaluationArtifacts, EvaluateError> {
+        self.evaluate_internal(request, mint_tokens, log_ner_failure, None)
+            .map_err(EvaluationPipelineError::into_evaluate_error)
     }
 
     /// Evaluates one payload and returns the result together with the
@@ -376,7 +451,7 @@ impl SanitizationEngine {
         &self,
         request: EvaluateRequest,
     ) -> Result<EvaluateOutcome, EvaluateError> {
-        let artifacts = self.evaluate_internal(&request, true, true)?;
+        let artifacts = self.evaluate_internal_unbounded(&request, true, true)?;
 
         Ok(EvaluateOutcome {
             result: EvaluateResult {
@@ -400,7 +475,7 @@ impl SanitizationEngine {
         &self,
         request: EvaluateRequest,
     ) -> Result<FoundationExecutionTrace, EvaluateError> {
-        let artifacts = self.evaluate_internal(&request, false, true)?;
+        let artifacts = self.evaluate_internal_unbounded(&request, false, true)?;
         let resolved_hits = artifacts
             .resolved_spans
             .iter()
@@ -438,9 +513,12 @@ impl SanitizationEngine {
         request: &EvaluateRequest,
         mint_tokens: bool,
         log_ner_failure: bool,
-    ) -> Result<EvaluationArtifacts, EvaluateError> {
+        mut output_budget: Option<&mut OutputBudget>,
+    ) -> Result<EvaluationArtifacts, EvaluationPipelineError> {
         if request.request_id.trim().is_empty() {
-            return Err(EvaluateError::InvalidInput("request_id must not be empty".to_string()));
+            return Err(
+                EvaluateError::InvalidInput("request_id must not be empty".to_string()).into(),
+            );
         }
 
         // Used only on the NER failure path; keep it referenced when the
@@ -448,9 +526,10 @@ impl SanitizationEngine {
         let _ = log_ner_failure;
 
         if request.effective_language.trim().is_empty() {
-            return Err(EvaluateError::InvalidInput(
-                "effective_language must not be empty".to_string(),
-            ));
+            return Err(
+                EvaluateError::InvalidInput("effective_language must not be empty".to_string())
+                    .into(),
+            );
         }
 
         let profile_id = if request.profile_id.trim().is_empty() {
@@ -460,16 +539,34 @@ impl SanitizationEngine {
         };
 
         let Some(compiled_profile) = self.profiles.get(&profile_id) else {
-            return Err(EvaluateError::InvalidProfile(profile_id));
+            return Err(EvaluateError::InvalidProfile(profile_id).into());
         };
 
         let started = Instant::now();
-        let scan = detect_payload(
-            &request.payload,
-            &compiled_profile.profile,
-            &compiled_profile.custom_rules,
-            &request.allowlist_additions,
-        );
+        let (scan, budget_exceeded) = match output_budget.as_deref_mut() {
+            Some(budget) => {
+                let outcome = detect_payload_with_output_budget(
+                    &request.payload,
+                    &compiled_profile.profile,
+                    &compiled_profile.custom_rules,
+                    &request.allowlist_additions,
+                    Some(budget),
+                );
+                (outcome.scan, outcome.budget_exceeded)
+            }
+            None => (
+                detect_payload(
+                    &request.payload,
+                    &compiled_profile.profile,
+                    &compiled_profile.custom_rules,
+                    &request.allowlist_additions,
+                ),
+                false,
+            ),
+        };
+        if budget_exceeded && !scan.hits.iter().any(|hit| hit.action == PolicyAction::Block) {
+            return Err(OutputBudgetExceeded.into());
+        }
         #[allow(unused_mut)]
         let mut hits = scan.hits;
         #[allow(unused_mut)]
@@ -567,6 +664,17 @@ impl SanitizationEngine {
         } else {
             None
         };
+        if !budget_exceeded {
+            if let Some(budget) = output_budget {
+                let bound = output_upper_bound(
+                    &request.payload,
+                    &resolved_spans,
+                    decision.final_action,
+                    rehydration_context.is_some(),
+                );
+                budget.charge_output_bound(bound)?;
+            }
+        }
         let transform = apply_transforms(
             &request.payload,
             &resolved_spans,
@@ -904,3 +1012,7 @@ fn is_sensitive_token_char(ch: char) -> bool {
 #[cfg(test)]
 #[path = "lib/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "lib/output_budget_tests.rs"]
+mod output_budget_tests;

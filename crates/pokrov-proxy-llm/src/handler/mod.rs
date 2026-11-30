@@ -65,6 +65,10 @@ pub struct LLMProxyHandler {
     routes: Arc<ProviderRouteTable>,
     upstream: UpstreamClient,
     response_metadata_mode: ResponseMetadataMode,
+    /// True only when the response trace sink is actually configured. Live
+    /// sanitized Chat delivery must be selected before headers, so this
+    /// capability is retained at construction instead of inferred later.
+    response_trace_active: bool,
 }
 
 impl LLMProxyHandler {
@@ -78,8 +82,16 @@ impl LLMProxyHandler {
         let upstream = UpstreamClient::new(metrics.clone())?;
         #[cfg(feature = "llm_payload_trace")]
         let upstream = upstream.with_payload_trace_sink(payload_trace_sink);
+        let response_trace_active = upstream.response_trace_active();
 
-        Ok(Self { evaluator, metrics, routes: Arc::new(routes), upstream, response_metadata_mode })
+        Ok(Self {
+            evaluator,
+            metrics,
+            routes: Arc::new(routes),
+            upstream,
+            response_metadata_mode,
+            response_trace_active,
+        })
     }
 
     pub fn routes_loaded(&self) -> bool {

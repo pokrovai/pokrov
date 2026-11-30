@@ -1,6 +1,7 @@
 //! Per-event Chat Completions pipeline: line partitioning, detached-argument
 //! planning, restoration, and synthetic suffix placement.
 
+use super::super::chat_text::ChatTextPass;
 use super::shape::{self, EventPlan, ProcessPlan};
 use super::streams::{flush_all_and_close, EnvelopeCandidate};
 use super::{has_ambiguous_chat_tool_members, ArgumentStreams};
@@ -132,7 +133,7 @@ fn chat_event(
     if payload == "[DONE]" {
         let mut prelude = flush_arguments(rehydrator, streams);
         prelude.extend(rehydrator.flush_all_carries());
-        return prepend(prelude, block);
+        return render_chat_event(prelude, block, Vec::new());
     }
     let mut json: Value = match serde_json::from_str(payload) {
         Ok(json) => json,
@@ -147,8 +148,13 @@ fn chat_event(
         EventPlan::Process(plan) => plan,
         EventPlan::Opaque => return raw_event(rehydrator, streams, block),
     };
+    // Detach text after planning so a malformed tool-call frame keeps its
+    // existing behaviour (the detached delta bypasses restoration); for every
+    // parsed choice the writeback position and field stay available.
+    let text = ChatTextPass::detach(&mut json);
     let content = &block[data.content_start..data.content_end];
-    let (data_rendered, prelude) = chat_json_event(rehydrator, streams, content, json, plan);
+    let (data_rendered, prelude, trailing) =
+        chat_json_event(rehydrator, streams, content, json, plan, text);
     let body = if data_rendered == content {
         block.to_string()
     } else {
@@ -158,16 +164,17 @@ fn chat_event(
         out.push_str(&block[data.content_end..]);
         out
     };
-    prepend(prelude, &body)
+    render_chat_event(prelude, &body, trailing)
 }
 
 fn chat_json_event(
     rehydrator: &mut EventRehydrator,
     streams: &mut ArgumentStreams,
     line: &str,
-    mut json: Value,
+    json: Value,
     mut plan: ProcessPlan,
-) -> (String, Vec<String>) {
+    text: ChatTextPass,
+) -> (String, Vec<String>, Vec<String>) {
     let mut prelude = Vec::new();
     let mut report = RehydrateReport::default();
     let mut changed = false;
@@ -264,37 +271,9 @@ fn chat_json_event(
     if plan.global_gap {
         streams.envelope = None;
     }
-    let mut terminal_keys = Vec::new();
-    let mut saved_contents = Vec::new();
-    if let Some(choices) = json.get_mut("choices").and_then(Value::as_array_mut) {
-        for (position, choice) in choices.iter_mut().enumerate() {
-            let key = super::super::CarryKey::ChatChoice(
-                choice.get("index").and_then(Value::as_i64).unwrap_or(position as i64),
-            );
-            if choice.get("finish_reason").is_some_and(|reason| !reason.is_null()) {
-                terminal_keys.push(key);
-            }
-            let content = choice
-                .pointer_mut("/delta/content")
-                .and_then(|value| value.as_str().map(str::to_string));
-            if let Some(content) = content {
-                if let Some(slot) = choice.pointer_mut("/delta/content") {
-                    *slot = Value::String(String::new());
-                }
-                saved_contents.push((position, key, content));
-            }
-        }
-    }
     let (mut restored, leaf) = crate::rehydrate::rehydrate_value(json, &rehydrator.map);
     add_report(&mut report, leaf);
     changed |= leaf.restored > 0;
-    for (position, key, content) in saved_contents {
-        let processed = rehydrator.process_delta_content(key, &content);
-        changed |= processed != content;
-        if let Some(target) = restored.pointer_mut(&format!("/choices/{position}/delta/content")) {
-            *target = Value::String(processed);
-        }
-    }
     for entry in detached {
         let path =
             format!("/choices/{}/delta/tool_calls/{}/function/arguments", entry.choice, entry.tool);
@@ -318,13 +297,17 @@ fn chat_json_event(
         }
     }
     rehydrator.accumulate(report);
-    prelude.extend(rehydrator.flush_carries(&terminal_keys));
+    // Restored text is written back last so it never re-enters the generic
+    // pass; every tool writeback has already restored its slot.
+    let text_outcome = text.restore(rehydrator, &mut restored);
+    changed |= text_outcome.changed;
+    prelude.extend(text_outcome.before);
     if !changed {
-        return (line.to_string(), prelude);
+        return (line.to_string(), prelude, text_outcome.after);
     }
     match serde_json::to_string(&restored) {
-        Ok(encoded) => (format!("data: {encoded}"), prelude),
-        Err(_) => (line.to_string(), prelude),
+        Ok(encoded) => (format!("data: {encoded}"), prelude, text_outcome.after),
+        Err(_) => (line.to_string(), prelude, text_outcome.after),
     }
 }
 
@@ -335,7 +318,7 @@ fn raw_event(
 ) -> String {
     let prelude = flush_arguments(rehydrator, streams);
     rehydrator.note_unrestored_markers(block.as_bytes());
-    prepend(prelude, block)
+    render_chat_event(prelude, block, Vec::new())
 }
 
 fn flush_arguments(rehydrator: &mut EventRehydrator, streams: &mut ArgumentStreams) -> Vec<String> {
@@ -349,10 +332,16 @@ fn add_report(target: &mut RehydrateReport, source: RehydrateReport) {
     target.unrestored = target.unrestored.saturating_add(source.unrestored);
 }
 
-fn prepend(prelude: Vec<String>, body: &str) -> String {
-    if prelude.is_empty() {
+/// Joins a restored event body with synthetic events before and after it.
+fn render_chat_event(prelude: Vec<String>, body: &str, trailing: Vec<String>) -> String {
+    let body = if prelude.is_empty() {
         body.to_string()
     } else {
-        format!("{}\n\n{}", prelude.join("\n\n"), body)
+        format!("{}\n\n{body}", prelude.join("\n\n"))
+    };
+    if trailing.is_empty() {
+        body
+    } else {
+        format!("{body}\n\n{}", trailing.join("\n\n"))
     }
 }

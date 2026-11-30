@@ -71,7 +71,7 @@ impl SanitizationEngine {
             recognizer_family_filters: Vec::new(),
             allowlist_additions: Vec::new(),
         };
-        let artifacts = self.evaluate_internal(&request, false, false)?;
+        let artifacts = self.evaluate_internal_unbounded(&request, false, false)?;
 
         let content_pointer = "/messages/0/content";
         let content_hit = artifacts

@@ -42,6 +42,8 @@ mod llm_proxy_chat_completions_regression;
 mod llm_proxy_gateway_auth_failure_path;
 #[path = "integration/llm_proxy_happy_path.rs"]
 mod llm_proxy_happy_path;
+#[path = "integration/llm_proxy_incremental_policy.rs"]
+mod llm_proxy_incremental_policy;
 #[path = "integration/llm_proxy_output_sanitization_path.rs"]
 mod llm_proxy_output_sanitization_path;
 #[path = "integration/llm_proxy_provider_headers_path.rs"]

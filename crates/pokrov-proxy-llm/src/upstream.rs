@@ -77,6 +77,20 @@ impl UpstreamClient {
         self
     }
 
+    /// Whether a real response payload trace sink is configured. This is a
+    /// construction-time capability, not merely a compiled feature: a route
+    /// may only fall back to the legacy buffered order when the sink exists.
+    pub(crate) fn response_trace_active(&self) -> bool {
+        #[cfg(feature = "llm_payload_trace")]
+        {
+            self.payload_trace_sink.is_some()
+        }
+        #[cfg(not(feature = "llm_payload_trace"))]
+        {
+            false
+        }
+    }
+
     pub async fn execute_json(
         &self,
         request_id: &str,

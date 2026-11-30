@@ -1,17 +1,15 @@
 use std::{ops::Range, sync::Arc, time::Instant};
-
 use futures_util::StreamExt;
 use pokrov_config::UpstreamAuthMode;
 use pokrov_core::{rehydrate::RehydrationMap, types::PolicyAction};
 use serde_json::Value;
-
 use crate::{
     errors::LLMProxyError,
     guards::GuardPlacement,
     redaction::{redact_sse_body, redact_sse_stream, SecretScrubber},
     stream::{
         convert_chat_sse_to_responses_sse, rehydrate_chat_sse_stream, rehydrate_sse_stream,
-        sanitize_chat_sse_stream, sanitize_sse_stream, BarrierKind, ChatPolicyBody,
+        sanitize_chat_sse_stream, sanitize_sse_stream, BarrierKind, ChatPolicyBody, FrameReader,
         ResponsesChunkConverter,
     },
     types::{
@@ -20,12 +18,10 @@ use crate::{
     },
     upstream::route_redacts_details,
 };
-
 use super::{
     support::{max_action, mode_as_str, TerminalEvent},
     ErrorEventContext, LLMProxyHandler,
 };
-
 /// Endpoint that carries modern Chat Completions tool calls. The Responses
 /// compatibility endpoint reuses this handler but must keep the default
 /// buffered restoration shape.
@@ -44,10 +40,14 @@ struct BufferedPolicyOutcome {
 /// through.
 mod passthrough;
 
+/// Live sanitized Chat driver.
+mod sanitized;
+
 /// Buffered body reading and response-trace finalization.
 mod buffered;
 
 use self::buffered::read_stream_body_with_limit;
+use self::sanitized::{sanitized_chat_stream, LiveChatPolicy};
 
 #[cfg(all(test, feature = "llm_payload_trace"))]
 mod trace_tests;
@@ -77,6 +77,35 @@ impl LLMProxyHandler {
         rehydration_map: RehydrationMap,
     ) -> Result<LLMProxyResponse, LLMProxyError> {
         let tokenized_spans_total = rehydration_map.spans_total();
+        if route.output_sanitization && self.evaluator.is_none() {
+            let error = LLMProxyError::upstream_error(
+                request_id.clone(),
+                Some(route.provider_id.clone()),
+                "output sanitization requires a configured evaluator",
+            );
+            self.emit_error_event(
+                ErrorEventContext {
+                    started,
+                    endpoint,
+                    request_id: &request_id,
+                    profile_id: &profile_id,
+                    provider_id: Some(route.provider_id.clone()),
+                    model: &model,
+                    stream: true,
+                    final_action,
+                    total_hits,
+                    block_reason: None,
+                    upstream_status: None,
+                    auth_mode: mode_as_str(auth_mode),
+                    credential_origin,
+                    tokenized_spans_total,
+                    rehydrated_tokens_total: 0,
+                    unrestored_tokens_total: 0,
+                },
+                &error,
+            );
+            return Err(error);
+        }
         let upstream = self
             .upstream
             .execute_stream(
@@ -115,7 +144,51 @@ impl LLMProxyHandler {
                 return Err(error);
             }
         };
-
+        // Live sanitized Chat delivery is chosen before any commit. A real
+        // response trace sink keeps the legacy buffered order unless the route
+        // guards suppress tracing; guarded routes stay live. Sanitized
+        // Responses, ordinary JSON, and unsanitized routes keep their existing
+        // paths.
+        let live_chat_candidate = endpoint == CHAT_COMPLETIONS_ENDPOINT
+            && route.output_sanitization
+            && (!self.response_trace_active || route.guard_plan.is_some());
+        if live_chat_candidate {
+            let evaluator = self
+                .evaluator
+                .as_ref()
+                .expect("preflight requires an evaluator for sanitized streams");
+            let audit = self.stream_audit(
+                endpoint,
+                &request_id,
+                &profile_id,
+                &model,
+                &route,
+                final_action,
+                total_hits,
+                status.as_u16(),
+                started,
+                estimated_token_units,
+                auth_mode,
+                credential_origin,
+                tokenized_spans_total,
+            );
+            let policy = LiveChatPolicy::new(
+                Arc::clone(evaluator),
+                request_id.clone(),
+                profile_id.clone(),
+                SecretScrubber::from_route(&route, None),
+            );
+            let reader = FrameReader::new(
+                upstream_body.bytes_stream().boxed(),
+                route.stream_sanitization_max_buffer_bytes,
+            );
+            let stream = sanitized_chat_stream(reader, policy, rehydration_map, audit);
+            return Ok(LLMProxyResponse {
+                request_id,
+                status,
+                body: LLMProxyBody::SseStream(stream),
+            });
+        }
         let route_scrubber = SecretScrubber::from_route(&route, None);
         let redact_details = route_redacts_details(&route);
 

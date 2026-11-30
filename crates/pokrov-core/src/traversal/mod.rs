@@ -8,6 +8,20 @@ pub fn visit_string_leaves(value: &Value, visitor: &mut dyn FnMut(&str, &str)) {
 /// Concatenates every string leaf into one newline-joined text block.
 /// Whole-text classifiers (e.g. prompt injection) consume content as data
 /// regardless of field boundaries, so leaf order is preserved verbatim.
+/// Sums the byte lengths of all string leaves without building JSON pointers.
+pub(crate) fn string_leaf_bytes(value: &Value) -> usize {
+    match value {
+        Value::String(text) => text.len(),
+        Value::Array(items) => items
+            .iter()
+            .fold(0usize, |total, item| total.saturating_add(string_leaf_bytes(item))),
+        Value::Object(map) => map
+            .values()
+            .fold(0usize, |total, item| total.saturating_add(string_leaf_bytes(item))),
+        _ => 0,
+    }
+}
+
 pub fn collect_string_leaves_text(value: &Value) -> String {
     let mut out = String::new();
     visit_string_leaves(value, &mut |_, text| {

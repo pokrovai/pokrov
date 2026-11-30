@@ -266,7 +266,7 @@ async fn static_provider_live_sse_echo_is_redacted_for_client_and_logs() {
 }
 
 #[tokio::test]
-async fn static_provider_buffered_sse_echo_is_redacted_for_client_and_logs() {
+async fn sanitized_chat_without_evaluator_fails_closed_without_leaking_secrets() {
     let provider =
         start_mock_provider(MockProviderMode::EchoAuth { status: 200, stream: true }).await;
 
@@ -299,10 +299,16 @@ async fn static_provider_buffered_sse_echo_is_redacted_for_client_and_logs() {
         .await
         .expect("request should complete");
 
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = response.text().await.expect("sse body expected");
-    assert_no_static_secrets(&body, "client buffered SSE body");
-    assert!(body.contains("data: [DONE]"), "SSE framing must survive scrubbing: {body}");
+    assert_eq!(
+        response.status(),
+        StatusCode::BAD_GATEWAY,
+        "sanitized Chat must fail closed when no evaluator is configured"
+    );
+    let body = response.text().await.expect("json error body expected");
+    assert!(body.contains("\"code\":\"upstream_error\""), "bounded setup error expected: {body}");
+    assert!(!body.contains(PROVIDER_KEY), "the fail-closed body leaked the provider key");
+    assert!(!body.contains(PROVIDER_HEADER), "the fail-closed body leaked a header value");
+    assert!(!body.contains("[DONE]"), "a setup failure must not commit SSE success");
 
     let logs = captured_logs(&logs);
     assert!(!logs.contains(PROVIDER_KEY), "ordinary logs leaked the resolved API key");

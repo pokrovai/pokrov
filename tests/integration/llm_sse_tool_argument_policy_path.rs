@@ -1,17 +1,16 @@
-//! Buffered Chat Completions tool-argument restoration after output policy.
+//! Chat Completions tool-argument restoration after output policy.
 //!
-//! These tests exercise the buffered `/v1/chat/completions` route with and
-//! without output sanitization: source-level duplicate members must not
-//! become trusted association, both policy modes must reconstruct the same
-//! arguments when policy leaves fragments intact, and a policy transform or
-//! block must win over restoration.
+//! The policy route now uses the live sanitized driver while the plain route
+//! keeps passthrough restoration. Source-level duplicate members must not
+//! become trusted association, both modes must reconstruct the same arguments
+//! when policy leaves fragments intact, and a policy transform or block must
+//! win over restoration.
 
 use pokrov_core::rehydrate::MAX_EVENT_BUFFER_BYTES;
-use reqwest::{header::CONTENT_TYPE, StatusCode};
+use reqwest::StatusCode;
 use serde_json::{json, Value};
 
 use super::{
-    llm_proxy_test_support::MockProviderMode,
     sse_tool_argument_test_support::{
         counter_value, token_for, TOOL_CALL_ID, TOOL_EVENT_ID, TOOL_FRAGMENT, TOOL_MODEL, TOOL_NAME,
     },
@@ -20,15 +19,18 @@ use super::{
 #[path = "llm_sse_tool_argument_policy_support.rs"]
 mod support;
 
+#[path = "llm_sse_tool_argument_policy_terminal.rs"]
+mod terminal_errors;
+
 use support::{
     argument_event, assembled_arguments, assembled_arguments_for, assert_event_budget_parity,
     assert_policy_parity, done_event, first_frame_at_event_budget, frame_payloads, json_payloads,
-    plain_stream, split_complete_frames, sse_event, token_stream, BufferedHarness, PLAIN_ROUTE,
+    plain_stream, split_complete_frames, sse_event, token_stream, PolicyHarness, PLAIN_ROUTE,
     POLICY_ROUTE,
 };
 
 #[tokio::test]
-async fn buffered_duplicate_member_frame_cannot_complete_pending_argument() {
+async fn duplicate_member_frame_cannot_complete_pending_argument() {
     let token = token_for(TOOL_FRAGMENT);
     let split = 30;
     let rest = format!("{}\"}}", &token[split..]);
@@ -65,7 +67,7 @@ async fn buffered_duplicate_member_frame_cannot_complete_pending_argument() {
     body.push_str(&sse_event(&duplicate, "\r\n"));
     body.push_str(&format!("data: {tail}"));
 
-    let harness = BufferedHarness::start(body).await;
+    let harness = PolicyHarness::start(body).await;
     let response = harness.post(POLICY_ROUTE, "strict").await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = response.text().await.expect("stream body expected");
@@ -135,7 +137,7 @@ async fn oversized_source_frame_closes_argument_admissions() {
     body.push_str(&oversized);
     body.push_str(&argument_event(&format!("{{\"later\":\"{token}\"}}"), 1, 0, "\r\n"));
 
-    let harness = BufferedHarness::start(body).await;
+    let harness = PolicyHarness::start(body).await;
     let response = harness.post(POLICY_ROUTE, "strict").await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = response.text().await.expect("stream body expected");
@@ -222,7 +224,7 @@ async fn text_carry_across_second_oversized_frame_stays_literal() {
     body.push_str(&text_event(&continuation));
     body.push_str(&done_event("\n"));
 
-    let harness = BufferedHarness::start(body).await;
+    let harness = PolicyHarness::start(body).await;
     let policy = harness.post(POLICY_ROUTE, "strict").await;
     let plain = harness.post(PLAIN_ROUTE, "strict").await;
     assert_eq!(policy.status(), StatusCode::OK, "policy route must succeed");
@@ -266,58 +268,8 @@ async fn text_carry_across_second_oversized_frame_stays_literal() {
 
     harness.shutdown().await;
 }
-
 #[tokio::test]
-async fn terminal_errors_prevent_restoration() {
-    let token = token_for(TOOL_FRAGMENT);
-    let restorable = argument_event(&format!("{{\"q\":\"{token}\"}}"), 0, 0, "\n");
-
-    let mut block_body = restorable.clone();
-    block_body.push_str(&argument_event("{\"text\":\"block-me\"}", 0, 1, "\n"));
-    let block_harness = BufferedHarness::start(block_body).await;
-    let blocked = block_harness.post(POLICY_ROUTE, "minimal").await;
-    assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
-    assert_eq!(
-        blocked.headers().get(CONTENT_TYPE).and_then(|value| value.to_str().ok()),
-        Some("application/json"),
-        "a blocked buffered stream must not expose an SSE body"
-    );
-    let error: Value = blocked.json().await.expect("policy error body expected");
-    assert_eq!(error["error"]["code"], "policy_blocked");
-    let metrics = block_harness.metrics().await;
-    assert_eq!(
-        counter_value(&metrics, "pokrov_rehydrated_tokens_total"),
-        Some(0),
-        "blocked output must not report a restoration"
-    );
-    block_harness.shutdown().await;
-
-    let abort_harness = BufferedHarness::start_with_mode(MockProviderMode::SseAbort {
-        status: 200,
-        chunks: vec![restorable],
-        delay_ms: 10,
-    })
-    .await;
-    let aborted = abort_harness.post(POLICY_ROUTE, "strict").await;
-    assert_eq!(aborted.status(), StatusCode::BAD_GATEWAY);
-    assert_eq!(
-        aborted.headers().get(CONTENT_TYPE).and_then(|value| value.to_str().ok()),
-        Some("application/json"),
-        "an aborted buffered stream must not expose an SSE body"
-    );
-    let error: Value = aborted.json().await.expect("upstream error body expected");
-    assert_eq!(error["error"]["code"], "upstream_error");
-    let metrics = abort_harness.metrics().await;
-    assert_eq!(
-        counter_value(&metrics, "pokrov_rehydrated_tokens_total"),
-        Some(0),
-        "an aborted body must not report a restoration"
-    );
-    abort_harness.shutdown().await;
-}
-
-#[tokio::test]
-async fn buffered_chat_policy_preserves_control_lines_and_separators() {
+async fn live_chat_policy_preserves_control_lines_and_separators() {
     let spaced = format!(
         concat!(
             "{{ \"id\" : \"chatcmpl-framing\", \"object\" : \"chat.completion.chunk\",",
@@ -338,7 +290,7 @@ async fn buffered_chat_policy_preserves_control_lines_and_separators() {
             "event: message{ending}id: 7{ending}data: {compact}{ending}: keepalive{ending}{ending}\
              data: [DONE]{ending}{ending}"
         );
-        let harness = BufferedHarness::start(body).await;
+        let harness = PolicyHarness::start(body).await;
         let response = harness.post(POLICY_ROUTE, "strict").await;
         assert_eq!(response.status(), StatusCode::OK);
         let body = response.text().await.expect("stream body expected");
@@ -348,7 +300,7 @@ async fn buffered_chat_policy_preserves_control_lines_and_separators() {
 }
 
 #[tokio::test]
-async fn buffered_chat_policy_handles_leading_bom() {
+async fn live_chat_policy_handles_leading_bom() {
     let token = token_for(TOOL_FRAGMENT);
     let split = 30;
     let first_payload = json!({
@@ -374,7 +326,7 @@ async fn buffered_chat_policy_handles_leading_bom() {
         argument_event(&format!("{}\"}}", &token[split..]), 0, 0, "\n"),
     );
 
-    let harness = BufferedHarness::start(body).await;
+    let harness = PolicyHarness::start(body).await;
     let response = harness.post(POLICY_ROUTE, "strict").await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = response.text().await.expect("stream body expected");
@@ -426,7 +378,7 @@ async fn double_bom_before_done_keeps_later_token_restorable() {
         argument_event(&format!("{}\"}}", &token[split..]), 0, 0, "\n"),
     );
 
-    let harness = BufferedHarness::start(body).await;
+    let harness = PolicyHarness::start(body).await;
     let policy = harness.post(POLICY_ROUTE, "strict").await;
     let plain = harness.post(PLAIN_ROUTE, "strict").await;
     assert_eq!(policy.status(), StatusCode::OK, "policy route must succeed");
@@ -453,7 +405,7 @@ async fn double_bom_before_done_keeps_later_token_restorable() {
 }
 
 #[tokio::test]
-async fn buffered_policy_ignores_bom_only_at_stream_start() {
+async fn live_policy_ignores_bom_only_at_stream_start() {
     let first = json!({
         "id": "bom-first",
         "object": "chat.completion.chunk",
@@ -476,7 +428,7 @@ async fn buffered_policy_ignores_bom_only_at_stream_start() {
         sse_event(&second.to_string(), "\n"),
     );
 
-    let harness = BufferedHarness::start(body).await;
+    let harness = PolicyHarness::start(body).await;
     let response = harness.post(POLICY_ROUTE, "strict").await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = response.text().await.expect("stream body expected");
@@ -499,48 +451,4 @@ async fn policy_modes_agree_when_fragments_survive() {
         assert_policy_parity(token_stream(ending, &token), ending, true).await;
         assert_policy_parity(plain_stream(ending), ending, false).await;
     }
-}
-
-#[tokio::test]
-async fn output_policy_transform_and_block_win() {
-    let token = token_for(TOOL_FRAGMENT);
-
-    let transform_harness = BufferedHarness::start(token_stream("\n", &token)).await;
-    let transformed = transform_harness.post(POLICY_ROUTE, "custom").await;
-    assert_eq!(transformed.status(), StatusCode::OK);
-    let transformed = transformed.text().await.expect("transformed body expected");
-    assert!(transformed.contains("[POLICY]"), "transform rule must rewrite the token");
-    assert!(!transformed.contains("acme"), "a transformed token must not restore");
-    let metrics = transform_harness.metrics().await;
-    assert_eq!(counter_value(&metrics, "pokrov_rehydrated_tokens_total"), Some(0));
-    assert_eq!(counter_value(&metrics, "pokrov_unrestored_tokens_total"), Some(0));
-    transform_harness.shutdown().await;
-
-    let block_body = argument_event("{\"text\":\"block-me\"}", 0, 0, "\n");
-    let block_harness = BufferedHarness::start(block_body).await;
-    let blocked = block_harness.post(POLICY_ROUTE, "minimal").await;
-    assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
-    let error: Value = blocked.json().await.expect("policy error body expected");
-    assert_eq!(error["error"]["code"], "policy_blocked");
-    let metrics = block_harness.metrics().await;
-    assert_eq!(counter_value(&metrics, "pokrov_rehydrated_tokens_total"), Some(0));
-    block_harness.shutdown().await;
-
-    let ambiguous = sse_event(
-        concat!(
-            "{\"id\":\"chatcmpl-block\",\"choices\":[{\"index\":0,",
-            "\"delta\":{\"tool_calls\":[{\"index\":0,\"index\":0,",
-            "\"function\":{\"arguments\":\"block-me\"}}]},",
-            "\"finish_reason\":null}]}"
-        ),
-        "\n",
-    );
-    let ambiguous_harness = BufferedHarness::start(ambiguous).await;
-    let blocked = ambiguous_harness.post(POLICY_ROUTE, "minimal").await;
-    assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
-    let error: Value = blocked.json().await.expect("policy error body expected");
-    assert_eq!(error["error"]["code"], "policy_blocked");
-    let metrics = ambiguous_harness.metrics().await;
-    assert_eq!(counter_value(&metrics, "pokrov_rehydrated_tokens_total"), Some(0));
-    ambiguous_harness.shutdown().await;
 }

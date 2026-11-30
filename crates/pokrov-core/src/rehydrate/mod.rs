@@ -28,6 +28,11 @@ const TOKEN_HEX_LEN: usize = 64;
 /// domain of one base token instead of scanning every known token.
 const TOKEN_BASE_LEN: usize = TOKEN_PREFIX.len() + TOKEN_HEX_LEN;
 
+/// Maximum bytes a collision-disambiguated token can occupy: the base token
+/// without its suffix, `_c`, eight hex digits, and the closing `__`.
+pub(crate) const MAX_TOKEN_BYTES: usize =
+    TOKEN_BASE_LEN + "_c".len() + 8 + TOKEN_SUFFIX.len();
+
 mod sse;
 
 pub use sse::{

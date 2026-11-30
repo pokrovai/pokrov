@@ -28,13 +28,13 @@ fn event_rehydrator_restores_token_split_across_delta_events() {
 
     // First delta ends mid-token: the carry holds the prefix back and the
     // client sees nothing yet.
-    let out1 = rehydrator.rehydrate_event(&delta_event(first));
+    let out1 = rehydrator.rehydrate_event(&indexed_delta_event(0, first));
     let parsed1: Value = serde_json::from_str(out1.strip_prefix("data: ").unwrap().trim()).unwrap();
     assert_eq!(parsed1["choices"][0]["delta"]["content"], "");
     assert_eq!(rehydrator.report().unrestored, 0);
 
     // Second delta completes the token: client receives the fragment.
-    let out2 = rehydrator.rehydrate_event(&delta_event(second));
+    let out2 = rehydrator.rehydrate_event(&indexed_delta_event(0, second));
     let parsed2: Value = serde_json::from_str(out2.strip_prefix("data: ").unwrap().trim()).unwrap();
     assert_eq!(parsed2["choices"][0]["delta"]["content"], "acme-corp");
     assert_eq!(rehydrator.report().restored, 1);
@@ -143,7 +143,7 @@ fn event_rehydrator_flushes_carry_before_done() {
     let partial = &token[..10];
     let mut rehydrator = EventRehydrator::new(map);
 
-    rehydrator.rehydrate_event(&delta_event(partial));
+    rehydrator.rehydrate_event(&indexed_delta_event(0, partial));
     let out = rehydrator.rehydrate_event("data: [DONE]");
 
     // The held prefix is delivered as its own delta event ahead of [DONE].
@@ -220,7 +220,7 @@ fn stream_rehydrator_drain_returns_tail_and_pending_carry() {
 
     // A complete event holding a partial token (carry pending) followed
     // by an unterminated event fragment.
-    rehydrator.feed(format!("{}\n\n", delta_event(partial)).as_bytes());
+    rehydrator.feed(format!("{}\n\n", indexed_delta_event(0, partial)).as_bytes());
     rehydrator.feed(b"data: {\"cho");
 
     let drained = rehydrator.drain();
@@ -266,7 +266,7 @@ fn stream_rehydrator_carry_flush_counts_unrestored_markers() {
     let (map, token) = map_with("acme-corp");
     let partial = &token[..12];
     let mut rehydrator = SseStreamRehydrator::new(map);
-    rehydrator.feed(format!("{}\n\n", delta_event(partial)).as_bytes());
+    rehydrator.feed(format!("{}\n\n", indexed_delta_event(0, partial)).as_bytes());
     assert_eq!(rehydrator.report().unrestored, 0);
 
     // The flushed carry emits a visible incomplete token marker — it is
@@ -382,11 +382,169 @@ fn stream_rehydrator_finish_flushes_carry_as_synthetic_delta() {
     let (map, token) = map_with("acme-corp");
     let partial = &token[..12];
     let mut rehydrator = SseStreamRehydrator::new(map);
-    rehydrator.feed(format!("{}\n\n", delta_event(partial)).as_bytes());
+    rehydrator.feed(format!("{}\n\n", indexed_delta_event(0, partial)).as_bytes());
 
     let tail = rehydrator.finish();
     let text = String::from_utf8(tail).unwrap();
     let event: Value =
         serde_json::from_str(text.strip_prefix("data: ").unwrap().trim_end()).unwrap();
     assert_eq!(event["choices"][0]["delta"]["content"], partial);
+}
+
+fn provider_chunk(content: &str, finish: bool) -> String {
+    let reason = if finish { serde_json::json!("stop") } else { Value::Null };
+    format!("data: {}", serde_json::json!({
+        "id": "chatcmpl-envelope", "object": "chat.completion.chunk",
+        "created": 1_700_000_000u64, "model": "gpt-4o-mini",
+        "system_fingerprint": "fp_task_one",
+        "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": reason}],
+        "usage": {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5},
+    }))
+}
+
+fn payload_events(output: &str) -> Vec<Value> {
+    output.split("\n\n").filter(|b| b.starts_with("data: "))
+        .map(|b| serde_json::from_str(&b[6..]).expect("JSON payloads")).collect()
+}
+
+fn assert_envelope(event: &Value) {
+    assert_eq!(event["object"], "chat.completion.chunk");
+    assert_eq!(event["id"], "chatcmpl-envelope");
+    assert_eq!(event["model"], "gpt-4o-mini");
+    assert_eq!(event["created"].as_u64(), Some(1_700_000_000));
+    assert_eq!(event["system_fingerprint"], "fp_task_one");
+}
+
+fn chat_rehydrator(map: &RehydrationMap, chat: bool) -> EventRehydrator {
+    let make: fn(RehydrationMap) -> EventRehydrator =
+        if chat { EventRehydrator::new_chat_completions } else { EventRehydrator::new };
+    make(map.clone())
+}
+
+fn unindexed_choice(field: &str, text: &str) -> Value {
+    let mut delta = serde_json::Map::new();
+    delta.insert(field.to_string(), Value::String(text.to_string()));
+    serde_json::json!({"delta": delta})
+}
+
+fn unindexed_event(field: &str, text: &str) -> String {
+    format!("data: {}", serde_json::json!({"choices": [unindexed_choice(field, text)]}))
+}
+
+#[test]
+fn event_rehydrator_synthetic_chunks_preserve_provider_envelope() {
+    let (map, token) = map_with("envelope-fragment");
+    let content = format!("tail {}", &token[..20]);
+    for chat in [false, true] {
+        let mut rehydrator = chat_rehydrator(&map, chat);
+        let events = payload_events(&rehydrator.rehydrate_event(&provider_chunk(&content, true)));
+        for event in &events {
+            assert_envelope(event);
+        }
+        for synthetic in &events[1..] {
+            assert!(synthetic.get("usage").is_none(), "usage must never be copied");
+        }
+        assert_eq!(events[2]["choices"][0]["finish_reason"], "stop");
+    }
+}
+
+#[test]
+fn event_rehydrator_cached_envelope_reaches_done_and_eof_flushes() {
+    let (map, token) = map_with("cached-envelope");
+    for chat in [false, true] {
+        let mut rehydrator = chat_rehydrator(&map, chat);
+        rehydrator.rehydrate_event(&provider_chunk("prefix ", false));
+        rehydrator.rehydrate_event(&indexed_delta_event(0, &token[..20]));
+        let out = rehydrator.rehydrate_event("data: [DONE]");
+        let (flush, _) = out.split_once("\n\n").expect("carry flush precedes [DONE]");
+        let events = payload_events(flush);
+        assert_envelope(&events[0]);
+        assert!(rehydrator.chat_envelope.is_none(), "terminal boundary clears the envelope");
+
+        let mut rehydrator = chat_rehydrator(&map, chat);
+        rehydrator.rehydrate_event(&provider_chunk("", false));
+        rehydrator.rehydrate_event(&indexed_delta_event(0, &token[..20]));
+        let events = payload_events(&rehydrator.finish()[0]);
+        assert_envelope(&events[0]);
+
+        // A rejected identity member must not revive an older envelope.
+        let mut rehydrator = chat_rehydrator(&map, chat);
+        rehydrator.rehydrate_event(&provider_chunk("prefix ", false));
+        let rejected = format!("data: {}", serde_json::json!({
+            "model": "m".repeat(257),
+            "choices": [{"index": 0, "delta": {"content": &token[..20]}, "finish_reason": "stop"}],
+        }));
+        let synthetic = payload_events(&rehydrator.rehydrate_event(&rejected));
+        assert!(synthetic[1]["model"].is_null() && synthetic[2]["model"].is_null());
+    }
+}
+
+#[test]
+fn event_rehydrator_omits_over_long_envelope_fields() {
+    let (map, token) = map_with("bounded-envelope");
+    let event = format!("data: {}", serde_json::json!({
+        "id": "i".repeat(256), "model": "m".repeat(257), "created": 5,
+        "system_fingerprint": "s".repeat(257),
+        "choices": [{"index": 0, "delta": {"content": &token[..20]}}],
+    }));
+    let mut rehydrator = EventRehydrator::new(map);
+    rehydrator.rehydrate_event(&event);
+    let events = payload_events(&rehydrator.finish()[0]);
+    assert_eq!(events[0]["id"].as_str().map(str::len), Some(256));
+    assert!(events[0].get("model").is_none() && events[0].get("system_fingerprint").is_none());
+}
+
+#[test]
+fn event_rehydrator_synthetic_chunks_use_restored_identity() {
+    let (mut map, model_token) = map_with("restored-model");
+    let content_token = map.token_for(&TokenDeriver::new(b"test-key"), "content-fragment");
+    let event = format!("data: {}", serde_json::json!({
+        "id": "chatcmpl-identity", "model": model_token, "created": 7,
+        "choices": [{"index": 0, "finish_reason": "stop",
+                     "delta": {"content": format!("x {}", &content_token[..20])}}],
+    }));
+    let mut rehydrator = EventRehydrator::new(map);
+    for event in payload_events(&rehydrator.rehydrate_event(&event)) {
+        assert_eq!(event["model"], "restored-model");
+    }
+}
+
+#[test]
+fn event_rehydrator_positional_fallback_does_not_join_explicit_index() {
+    let (map, token) = map_with("positional-fragment");
+    let (head, tail) = token.split_at(20);
+    for chat in [false, true] {
+        let mut rehydrator = chat_rehydrator(&map, chat);
+        let event = format!("data: {}", serde_json::json!({"choices": [
+            {"index": 1, "delta": {"reasoning_content": head}},
+            unindexed_choice("reasoning_content", tail),
+        ]}));
+        let out = rehydrator.rehydrate_event(&event);
+        let events = payload_events(&out);
+        assert_eq!(events[0]["choices"][1]["delta"]["reasoning_content"], tail);
+
+        let flushed = rehydrator.finish();
+        let synthetic = payload_events(&flushed[0]);
+        let choices = synthetic[0]["choices"].as_array().unwrap();
+        assert_eq!(choices.len(), 1, "no synthetic entry for the positional choice");
+        assert_eq!(choices[0]["index"], 1);
+        let wire = format!("{out}\n\n{}", flushed[0]);
+        assert!(!wire.contains(&token), "explicit and positional legs must not join");
+    }
+}
+
+#[test]
+fn event_rehydrator_positional_fallback_stays_literal_without_a_carry() {
+    let (map, token) = map_with("positional-literal");
+    let (head, tail) = token.split_at(20);
+    for chat in [false, true] {
+        let mut rehydrator = chat_rehydrator(&map, chat);
+        let out = rehydrator.rehydrate_event(&unindexed_event("content", head));
+        assert_eq!(payload_events(&out)[0]["choices"][0]["delta"]["content"], head);
+        assert_eq!(rehydrator.report().restored, 0);
+        assert_eq!(rehydrator.report().unrestored, 1);
+        let out = rehydrator.rehydrate_event(&unindexed_event("content", tail));
+        assert_eq!(payload_events(&out)[0]["choices"][0]["delta"]["content"], tail);
+        assert!(rehydrator.finish().is_empty(), "a missing index owns no synthetic chunk");
+    }
 }

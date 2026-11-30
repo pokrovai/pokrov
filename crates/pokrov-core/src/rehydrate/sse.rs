@@ -6,10 +6,11 @@
 //! be restored leaf-wise and re-serialized — a restored fragment containing
 //! `"`, `\`, or a newline is correctly escaped by serde and can never inject
 //! a phantom SSE event. `choices[].delta.content` and
-//! `response.output_text.delta` strings join a per-stream carry keyed by
-//! choice index, so a token the model splits across two delta events still
-//! resolves before reaching the client and interleaved `n`-choice streams
-//! never cross-contaminate. Chat Completions mode additionally parses
+//! `choices[].delta.reasoning_content` strings join per-`(choice, field)`
+//! carries, so a token the model splits across two delta events still
+//! resolves into its original field and interleaved `n`-choice streams never
+//! cross-contaminate. `response.output_text.delta` text uses its own carry.
+//! Chat Completions mode additionally parses
 //! `choices[].delta.tool_calls[].function.arguments` as inner JSON and holds
 //! only a bounded trailing token prefix per `(choice, tool)` pair. Non-JSON
 //! lines restore as plain text under a newline guard that reverts any
@@ -20,12 +21,14 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use super::{
-    count_unrestored_markers, holdback_index, rehydrate_text, rehydrate_value, RehydrateReport,
-    RehydrationMap,
+    count_unrestored_markers, rehydrate_text, rehydrate_value, RehydrateReport, RehydrationMap,
 };
 
+mod chat_text;
 mod stream;
 mod tool_arguments;
+
+use chat_text::{ChatEnvelope, ChatTextPass};
 
 pub use stream::SseStreamRehydrator;
 pub use tool_arguments::has_ambiguous_chat_tool_members;
@@ -36,10 +39,34 @@ pub use tool_arguments::has_ambiguous_chat_tool_members;
 /// stay unresolved (fail-visible) and count as unrestored markers.
 pub const MAX_EVENT_BUFFER_BYTES: usize = 1 << 20;
 
-/// Distinct delta legs (`choices[].index`, responses text) tracked
-/// simultaneously. Beyond the cap content is restored without carry join —
-/// tokens split across extra legs stay visible and count as unrestored.
+/// Distinct text legs (`choices[].index` × `content`/`reasoning_content`,
+/// responses text) tracked simultaneously. Beyond the cap text is restored
+/// without carry join — tokens split across extra legs stay visible and count
+/// as unrestored. Choices without an explicit index never own a carry.
 const MAX_CARRY_KEYS: usize = 128;
+
+/// Chat Completions delta text leg restored through an independent token
+/// carry. The field name also selects the writeback member and the synthetic
+/// event field, so a reasoning fragment can never surface as visible content.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ChatTextField {
+    /// `choices[].delta.content`.
+    Content,
+    /// `choices[].delta.reasoning_content`.
+    ReasoningContent,
+}
+
+impl ChatTextField {
+    const ALL: [Self; 2] = [Self::Content, Self::ReasoningContent];
+
+    /// JSON member name of the field inside a chunk delta.
+    fn key(self) -> &'static str {
+        match self {
+            Self::Content => "content",
+            Self::ReasoningContent => "reasoning_content",
+        }
+    }
+}
 
 /// End index (exclusive) of the first complete SSE event in `buffer`:
 /// content lines terminated by a blank line. Recognizes LF, CRLF, and
@@ -74,22 +101,19 @@ pub fn event_boundary_end(buffer: &[u8]) -> Option<usize> {
 
 /// Identity of a text stream whose token carry is tracked independently.
 /// Multi-choice (`n > 1`) chat chunks share one event but stream one delta
-/// per `choices[].index`; mixing their carries would corrupt both.
+/// per `choices[].index` and text field; mixing their carries would corrupt
+/// both. A choice without an explicit index cannot be mapped safely on the
+/// wire, so it never owns a carry.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum CarryKey {
-    /// `choices[].index` of a `chat.completion.chunk` stream.
-    ChatChoice(i64),
+    /// One text field of a choice with an explicit `choices[].index`.
+    ChatText {
+        choice: i64,
+        field: ChatTextField,
+    },
     /// Top-level `delta` text of `response.output_text.delta` events
     /// emitted by the buffered `/v1/responses` conversion.
     ResponsesText,
-}
-
-/// Where a detached content string must be written back after restore.
-enum Slot {
-    /// `choices[<position>].delta.content` inside the same JSON event.
-    Choice(usize),
-    /// Top-level `delta` of a `response.output_text.delta` event.
-    ResponsesDelta,
 }
 
 /// Stateful per-event rehydrator. Owns the request map so it can live inside
@@ -100,6 +124,10 @@ pub struct EventRehydrator {
     delta_carry: BTreeMap<CarryKey, String>,
     restored_total: u32,
     unrestored_total: u32,
+    /// Identity envelope of the last restored Chat chunk, reused by
+    /// `[DONE]`/end-of-stream carry flushes and cleared at those terminal
+    /// boundaries so a reused restorer cannot leak it to another response.
+    chat_envelope: Option<ChatEnvelope>,
     /// Present only for streaming Chat Completions responses; holds the
     /// bounded per-pair inner-JSON parsers and suffix envelope.
     chat_arguments: Option<tool_arguments::ArgumentStreams>,
@@ -112,6 +140,7 @@ impl EventRehydrator {
             delta_carry: BTreeMap::new(),
             restored_total: 0,
             unrestored_total: 0,
+            chat_envelope: None,
             chat_arguments: None,
         }
     }
@@ -140,16 +169,18 @@ impl EventRehydrator {
     }
 
     /// Processes one SSE event block (without its blank-line terminator) and
-    /// returns the event text. When a stream leg terminates (`[DONE]`, a
-    /// `finish_reason` choice, or a responses `*.done`/lifecycle event) the
-    /// pending token-prefix carries for the terminated legs are flushed ahead
-    /// of it as synthetic delta events.
+    /// returns the event text. Text carries of a terminating choice are
+    /// flushed with that choice's `finish_reason`: ahead of the frame when it
+    /// carries no text, after its last text and before a re-emitted finish
+    /// notification otherwise. `[DONE]` and a responses terminal type flush
+    /// their carries ahead of the marker.
     pub fn rehydrate_event(&mut self, block: &str) -> String {
         if self.chat_arguments.is_some() {
             return tool_arguments::rehydrate_chat_event(self, block);
         }
         let mut terminal = false;
         let mut prelude: Vec<String> = Vec::new();
+        let mut trailing: Vec<String> = Vec::new();
         let mut lines = Vec::new();
 
         for line in block.lines() {
@@ -165,9 +196,10 @@ impl EventRehydrator {
             }
             match serde_json::from_str::<Value>(payload) {
                 Ok(json) => {
-                    let (rendered, flushed) = self.rehydrate_json_event(line, json);
-                    prelude.extend(flushed);
-                    lines.push(rendered);
+                    let rendered = self.rehydrate_json_event(line, json);
+                    prelude.extend(rendered.prelude);
+                    trailing.extend(rendered.trailing);
+                    lines.push(rendered.line);
                 }
                 Err(_) => lines.push(self.rehydrate_plain_line(line)),
             }
@@ -177,11 +209,7 @@ impl EventRehydrator {
             prelude.extend(self.flush_all_carries());
         }
 
-        let event = lines.join("\n");
-        if prelude.is_empty() {
-            return event;
-        }
-        format!("{}\n\n{event}", prelude.join("\n\n"))
+        render_event(prelude, lines.join("\n"), trailing)
     }
 
     /// Emits every pending token-prefix carry as synthetic delta events when
@@ -193,126 +221,77 @@ impl EventRehydrator {
         self.flush_all_carries()
     }
 
-    /// Restores a JSON `data:` payload leaf-wise. Delta content strings are
+    /// Drains pending argument suffixes and text carries without ending the
+    /// response identity. Mid-stream barriers (oversize/ambiguous bypass,
+    /// error drains) use this so later synthetic chunks keep the cached
+    /// envelope; only `[DONE]` and clean EOF reset it.
+    pub(crate) fn drain_carries(&mut self) -> Vec<String> {
+        if self.chat_arguments.is_some() {
+            let mut events = tool_arguments::flush_pending_arguments(self);
+            events.extend(chat_text::drain_all_carries(self));
+            events
+        } else {
+            chat_text::drain_all_carries(self)
+        }
+    }
+
+    /// Ends the response identity at a clean terminal boundary.
+    pub(crate) fn clear_chat_envelope(&mut self) {
+        self.chat_envelope = None;
+    }
+
+    /// Restores a JSON `data:` payload leaf-wise. Chat delta text fields are
     /// detached before the generic pass so carry-merged output is never
-    /// re-scanned, then reattached afterwards. Returns the rendered line and
-    /// any carry flushes triggered by terminal legs in this event.
-    fn rehydrate_json_event(&mut self, line: &str, mut json: Value) -> (String, Vec<String>) {
-        let mut terminal_keys: Vec<CarryKey> = Vec::new();
-        let mut saved_contents: Vec<(Slot, CarryKey, String)> = Vec::new();
-
-        if let Some(choices) = json.get_mut("choices").and_then(Value::as_array_mut) {
-            for (position, choice) in choices.iter_mut().enumerate() {
-                let key = CarryKey::ChatChoice(
-                    choice.get("index").and_then(Value::as_i64).unwrap_or(position as i64),
-                );
-                if choice.get("finish_reason").is_some_and(|reason| !reason.is_null()) {
-                    terminal_keys.push(key);
-                }
-                let content = choice
-                    .pointer_mut("/delta/content")
-                    .and_then(|value| value.as_str().map(str::to_string));
-                if let Some(content) = content {
-                    if let Some(slot) = choice.pointer_mut("/delta/content") {
-                        *slot = Value::String(String::new());
-                    }
-                    saved_contents.push((Slot::Choice(position), key, content));
-                }
-            }
-        } else if json.get("type").and_then(Value::as_str) == Some("response.output_text.delta") {
-            let content = json.get("delta").and_then(|value| value.as_str().map(str::to_string));
-            if let Some(content) = content {
-                if let Some(slot) = json.get_mut("delta") {
-                    *slot = Value::String(String::new());
-                }
-                saved_contents.push((Slot::ResponsesDelta, CarryKey::ResponsesText, content));
+    /// re-scanned, then reattached afterwards; Responses text keeps its own
+    /// carry. Returns the rendered line plus synthetic events that must
+    /// precede (`prelude`) or follow (`trailing`) it.
+    fn rehydrate_json_event(&mut self, line: &str, mut json: Value) -> RenderedEvent {
+        let has_choices = json.get("choices").and_then(Value::as_array).is_some();
+        let mut responses_text = None;
+        if !has_choices
+            && json.get("type").and_then(Value::as_str) == Some("response.output_text.delta")
+        {
+            if let Some(Value::String(delta)) = json.get_mut("delta") {
+                responses_text = Some(std::mem::take(delta));
             }
         }
-        if let Some(event_type) = json.get("type").and_then(Value::as_str) {
-            if is_terminal_responses_type(event_type) {
-                terminal_keys.push(CarryKey::ResponsesText);
-            }
-        }
+        let responses_terminal =
+            json.get("type").and_then(Value::as_str).is_some_and(is_terminal_responses_type);
 
+        let text = ChatTextPass::detach(&mut json);
         let (mut restored, leaf) = rehydrate_value(json, &self.map);
         self.accumulate(leaf);
         let mut changed = leaf.restored > 0;
 
-        for (slot, key, content) in saved_contents {
-            let processed = self.process_delta_content(key, &content);
+        let outcome = text.restore(self, &mut restored);
+        changed |= outcome.changed;
+        let mut prelude = outcome.before;
+        let trailing = outcome.after;
+
+        if let Some(content) = responses_text {
+            let processed =
+                chat_text::process_delta_content(self, CarryKey::ResponsesText, &content);
             changed |= processed != content;
-            let target = match slot {
-                Slot::Choice(position) => {
-                    restored.pointer_mut(&format!("/choices/{position}/delta/content"))
-                }
-                Slot::ResponsesDelta => restored.pointer_mut("/delta"),
-            };
-            if let Some(target) = target {
+            if let Some(target) = restored.pointer_mut("/delta") {
                 *target = Value::String(processed);
             }
         }
+        if responses_terminal {
+            prelude.extend(chat_text::flush_carries(self, &[CarryKey::ResponsesText]));
+        }
 
-        let flushed = self.flush_carries(&terminal_keys);
-        match serde_json::to_string(&restored) {
-            Ok(encoded) if changed => (format!("data: {encoded}"), flushed),
+        let line = match serde_json::to_string(&restored) {
+            Ok(encoded) if changed => format!("data: {encoded}"),
             // Byte-faithful output when nothing was restored.
-            _ => (line.to_string(), flushed),
-        }
-    }
-
-    /// Joins the carry for `key` with the next delta `content`, holds back
-    /// the trailing proper token prefix, and restores complete tokens in the
-    /// emittable part. Restoring the carried merge would otherwise expose a
-    /// token that spans two SSE delta events as unrestored. Past
-    /// `MAX_CARRY_KEYS` distinct legs the carry join is skipped so a hostile
-    /// index spray cannot grow the map without bound.
-    fn process_delta_content(&mut self, key: CarryKey, content: &str) -> String {
-        if !self.delta_carry.contains_key(&key) && self.delta_carry.len() >= MAX_CARRY_KEYS {
-            let (restored, report) = rehydrate_text(content, &self.map);
-            self.accumulate(report);
-            return restored;
-        }
-        let mut combined = self.delta_carry.remove(&key).unwrap_or_default();
-        combined.push_str(content);
-        let cut = holdback_index(combined.as_bytes(), &self.map);
-        let (emit, tail) = combined.split_at(cut);
-        if !tail.is_empty() {
-            self.delta_carry.insert(key, tail.to_string());
-        }
-        let (restored, report) = rehydrate_text(emit, &self.map);
-        self.accumulate(report);
-        restored
-    }
-
-    /// Drains the carries of the given (terminated) legs into synthetic
-    /// events; chat legs share one `chat.completion.chunk` carrying every
-    /// pending index, responses text flushes as `response.output_text.delta`.
-    /// Flushed carries are incomplete token prefixes — markers emitted
-    /// unrestored, so they are counted as such.
-    fn flush_carries(&mut self, keys: &[CarryKey]) -> Vec<String> {
-        let mut carries = Vec::new();
-        for key in keys {
-            if let Some(carry) = self.delta_carry.remove(key) {
-                if !carry.is_empty() {
-                    self.note_unrestored_markers(carry.as_bytes());
-                    carries.push((*key, carry));
-                }
-            }
-        }
-        synthesize_carry_events(carries)
+            _ => line.to_string(),
+        };
+        RenderedEvent { line, prelude, trailing }
     }
 
     /// Drains every pending carry — used at `[DONE]`, end of stream, and
     /// ahead of a forwarded upstream error.
     fn flush_all_carries(&mut self) -> Vec<String> {
-        let carries: Vec<(CarryKey, String)> = std::mem::take(&mut self.delta_carry)
-            .into_iter()
-            .filter(|(_, carry)| !carry.is_empty())
-            .collect();
-        for (_, carry) in &carries {
-            self.note_unrestored_markers(carry.as_bytes());
-        }
-        synthesize_carry_events(carries)
+        chat_text::flush_all_carries(self)
     }
 
     /// Counts `__PKV_` markers in bytes emitted unrestored (verbatim
@@ -349,27 +328,23 @@ fn is_terminal_responses_type(event_type: &str) -> bool {
         || matches!(event_type, "response.completed" | "response.failed" | "response.incomplete")
 }
 
-/// Wraps pending carry bytes in synthetic delta events so they reach the
-/// client as ordinary content instead of vanishing.
-fn synthesize_carry_events(carries: Vec<(CarryKey, String)>) -> Vec<String> {
-    let mut chat_choices = Vec::new();
-    let mut events = Vec::new();
-    for (key, carry) in carries {
-        match key {
-            CarryKey::ChatChoice(index) => {
-                chat_choices.push(serde_json::json!({"index": index, "delta": {"content": carry}}))
-            }
-            CarryKey::ResponsesText => events.push(format!(
-                "data: {}",
-                serde_json::json!({"type": "response.output_text.delta", "delta": carry})
-            )),
-        }
+/// One restored event line plus synthetic events the shared Chat text pass
+/// placed before or after it.
+struct RenderedEvent {
+    line: String,
+    prelude: Vec<String>,
+    trailing: Vec<String>,
+}
+
+/// Joins a rendered event line with its before/after synthetic events.
+fn render_event(prelude: Vec<String>, line: String, trailing: Vec<String>) -> String {
+    let body =
+        if prelude.is_empty() { line } else { format!("{}\n\n{line}", prelude.join("\n\n")) };
+    if trailing.is_empty() {
+        body
+    } else {
+        format!("{body}\n\n{}", trailing.join("\n\n"))
     }
-    if !chat_choices.is_empty() {
-        let event = serde_json::json!({"object": "chat.completion.chunk", "choices": chat_choices});
-        events.insert(0, format!("data: {}", event));
-    }
-    events
 }
 
 #[cfg(test)]
