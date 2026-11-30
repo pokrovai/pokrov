@@ -497,7 +497,7 @@ async fn prompt_guard_trace_suppresses_guarded_exchanges() {
     let handler = handler_with_trace(
         &path,
         guarded_routes(&provider.base_url, GuardCarrier::System, 0, true, false),
-        None,
+        Some(Arc::new(blocking_engine())),
     );
     let response = send_chat(&handler, "control-free-buffered-sse", true, "hello").await;
     let LLMProxyBody::Sse(body) = response.body else {
