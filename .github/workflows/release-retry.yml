@@ -1,0 +1,65 @@
+name: Release Retry
+
+# GitHub-hosted macOS runners can fail to be acquired: the job waits in the
+# queue with no steps and is cancelled after about 15 minutes (see
+# https://github.com/actions/runner/issues/4833). Retry such a Release run up
+# to two times, and only when a macOS job was cancelled before it started; a
+# real test, build, or docker failure is not retried.
+on:
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: release-retry-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check for a runner-acquisition failure
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          jobs="$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100")"
+          cancelled_macos="$(
+            jq -r '[.jobs[] | select(
+              .conclusion == "cancelled" and
+              (.name | test("macos"; "i")) and
+              (.steps | length == 0)
+            )] | length' <<<"$jobs"
+          )"
+          if [ "$cancelled_macos" -eq 0 ]; then
+            echo "retry=false" >> "$GITHUB_OUTPUT"
+            echo "no cancelled macOS job without steps; not retrying"
+            exit 0
+          fi
+          echo "retry=true" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for hosted runner capacity
+        if: steps.check.outputs.retry == 'true'
+        run: sleep 120
+
+      - name: Re-run the release
+        if: steps.check.outputs.retry == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          # A cancelled job is not reliably reclaimed by the failed-jobs
+          # endpoint, so re-run the whole workflow with the original tag
+          # input. The run_attempt guard above bounds the retries.
+          gh run rerun "$RUN_ID"
