@@ -62,13 +62,13 @@ fn duplicate_members_forward_raw() {
     let mut harness = Harness::new(map.clone());
     harness.rehydrator.rehydrate_event(&event(
         0,
-        &[(0, &format!("{{\"v\":\"{}", &tokens[1][..40]))],
+        &[(0, &format!("{{\"v\":\"{}", &tokens[1][..12]))],
         false,
     ));
     let raw = "data: {\"choices\":[{\"index\":0,\"index\":1,\"delta\":{}}]}";
     let out = harness.rehydrator.rehydrate_event(raw);
     let (prelude, body) = out.split_once("\n\n").expect("held prefix flushes first");
-    assert!(prelude.contains(&tokens[1][..40]));
+    assert!(prelude.contains(&tokens[1][..12]));
     assert_eq!(body, raw);
     let arguments = serde_json::to_string(&format!("{{\"v\":\"{}\"}}", tokens[1])).unwrap();
     let malformed = format!("data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"function\":{{\"arguments\":{arguments}}}}},\"bad\"]}}}}]}}");
@@ -85,12 +85,12 @@ fn syntax_and_depth_faults_pass_through() {
     let mut harness = Harness::new(map.clone());
     harness.rehydrator.rehydrate_event(&event(
         0,
-        &[(0, &format!("{{\"v\":\"{}", &token[..40]))],
+        &[(0, &format!("{{\"v\":\"{}", &token[..12]))],
         false,
     ));
     let out = harness.rehydrator.rehydrate_event(&event(
         0,
-        &[(0, &format!("{}\\q", &token[40..]))],
+        &[(0, &format!("{}\\q", &token[12..]))],
         false,
     ));
     assert_eq!(arg_for(&parse_events(&out)[0], 0, 0), Some(&*format!("{token}\\q")));
@@ -195,10 +195,10 @@ fn event_value_removes_only_one_leading_space() {
         let mut harness = Harness::new(map.clone());
         let first = harness.rehydrator.rehydrate_event(&event(
             0,
-            &[(0, &format!("{{\"v\":\"{}", &token[..40]))],
+            &[(0, &format!("{{\"v\":\"{}", &token[..12]))],
             false,
         ));
-        let complete = event(0, &[(0, &format!("{}\"}}", &token[40..]))], false);
+        let complete = event(0, &[(0, &format!("{}\"}}", &token[12..]))], false);
         let out = harness.rehydrator.rehydrate_event(&format!("{prefix}{complete}"));
         let line = out.lines().find(|line| line.starts_with("data: ")).expect("data line");
         let parsed: Value = serde_json::from_str(line.strip_prefix("data: ").unwrap()).unwrap();

@@ -24,7 +24,7 @@ fn map_for(fragments: &[&str]) -> (RehydrationMap, Vec<String>) {
     (map, tokens)
 }
 fn collision_map(fragment: &str) -> (RehydrationMap, String) {
-    let (deriver, mut map) = (deriver(), RehydrationMap::new());
+    let (deriver, mut map) = (deriver(), RehydrationMap::with_token_hex_len(64));
     let base = format!("{TOKEN_PREFIX}{}{TOKEN_SUFFIX}", hex_encode(&deriver.digest_for(fragment)));
     map.token_to_fragment.insert(base.clone(), "occupant".to_string());
     map.fragment_to_token.insert("occupant".to_string(), base);

@@ -75,7 +75,7 @@ fn leaves_keys_unknown_tokens_and_ambiguous_indices_literal() {
     let mut harness = Harness::new(map);
     let first = harness.rehydrator.rehydrate_event(&event(
         0,
-        &[(0, &format!("{{\"v\":\"{}", &tokens[0][..40]))],
+        &[(0, &format!("{{\"v\":\"{}", &tokens[0][..12]))],
         false,
     ));
     let metadata = format!(
@@ -85,8 +85,8 @@ fn leaves_keys_unknown_tokens_and_ambiguous_indices_literal() {
     let out = harness.rehydrator.rehydrate_event(&metadata);
     let (_, body) = out.split_once("\n\n").expect("held suffix flushes first");
     assert_eq!(body, metadata);
-    assert_eq!(out.matches(&tokens[0][..40]).count(), 1);
-    let complete = event(0, &[(0, &format!("{}\"}}", &tokens[0][40..]))], false);
+    assert_eq!(out.matches(&tokens[0][..12]).count(), 1);
+    let complete = event(0, &[(0, &format!("{}\"}}", &tokens[0][12..]))], false);
     let complete_out = harness.rehydrator.rehydrate_event(&complete);
     assert_eq!(complete_out, complete);
     let inner: String = [&first, &out, &complete_out]
@@ -122,8 +122,8 @@ fn rejects_invalid_and_repeated_indices() {
             json!({"choices": [{"index": 0, "delta": {"tool_calls": [tool]}}]})
         );
         let mut harness = Harness::new(map.clone());
-        let prefix = format!("{{\"v\":\"{}", &token[..40]);
-        let tail = format!("{}\"}}", &token[40..]);
+        let prefix = format!("{{\"v\":\"{}", &token[..12]);
+        let tail = format!("{}\"}}", &token[12..]);
         for choice in [0, 1] {
             harness.feed(&event(choice, &[(0, &prefix)], false));
         }
@@ -132,7 +132,7 @@ fn rejects_invalid_and_repeated_indices() {
         assert_eq!(body, gap);
         let chunks = parse_events(flush);
         assert_eq!(chunks[0]["choices"].as_array().unwrap().len(), 1);
-        assert_eq!(arg_for(&chunks[0], 0, 0), Some(&token[..40]));
+        assert_eq!(arg_for(&chunks[0], 0, 0), Some(&token[..12]));
         let affected = event(0, &[(0, &tail)], false);
         assert_eq!(harness.rehydrator.rehydrate_event(&affected), affected);
         let unaffected = harness.feed(&event(1, &[(0, &tail)], false));
@@ -145,10 +145,10 @@ fn rejects_invalid_and_repeated_indices() {
         (format!("data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"function\":{{\"arguments\":{bad_args}}}}},{{\"index\":0,\"function\":{{\"arguments\":{bad_args}}}}}]}}}}]}}"), "tool"),
     ] {
         let mut harness = Harness::new(map.clone());
-        harness.feed(&event(0, &[(0, &format!("{{\"v\":\"{}", &token[..40]))], false));
+        harness.feed(&event(0, &[(0, &format!("{{\"v\":\"{}", &token[..12]))], false));
         let out = harness.rehydrator.rehydrate_event(&repeated);
         let (prelude, body) = out.split_once("\n\n").unwrap_or_else(|| panic!("duplicate {label} must flush first"));
-        assert!(prelude.contains(&token[..40])); assert_eq!(body, repeated); assert_eq!(harness.report().restored, 0);
+        assert!(prelude.contains(&token[..12])); assert_eq!(body, repeated); assert_eq!(harness.report().restored, 0);
         let late = event(0, &[(0, &format!("{{\"v\":\"{token}\"}}"))], false);
         assert_eq!(harness.rehydrator.rehydrate_event(&late), late);
     }
@@ -161,13 +161,13 @@ fn non_string_arguments_quarantine_pair() {
     let mut harness = Harness::new(map);
     harness.rehydrator.rehydrate_event(&event(
         0,
-        &[(0, &format!("{{\"v\":\"{}", &token[..40]))],
+        &[(0, &format!("{{\"v\":\"{}", &token[..12]))],
         false,
     ));
     let invalid = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":null}}]}}]}";
     let out = harness.rehydrator.rehydrate_event(invalid);
     let (prelude, body) = out.split_once("\n\n").expect("held prefix flushes first");
-    assert!(prelude.contains(&token[..40]));
+    assert!(prelude.contains(&token[..12]));
     assert_eq!(body, invalid);
     assert_eq!(harness.report().restored, 0);
     let later = event(0, &[(0, &format!("{{\"v\":\"{token}\"}}"))], false);
@@ -182,18 +182,18 @@ fn malformed_delta_quarantines_only_its_choice() {
     let mut harness = Harness::new(map);
     let first = harness.rehydrator.rehydrate_event(&event(
         0,
-        &[(0, &format!("{{\"v\":\"{}", &keep[..40]))],
+        &[(0, &format!("{{\"v\":\"{}", &keep[..12]))],
         false,
     ));
-    harness.feed(&event(1, &[(0, &format!("{{\"v\":\"{}", &drop[..40]))], false));
+    harness.feed(&event(1, &[(0, &format!("{{\"v\":\"{}", &drop[..12]))], false));
     let bad = format!("data: {}", json!({"choices": [{"index": 1, "delta": "opaque"}]}));
     let out = harness.rehydrator.rehydrate_event(&bad);
     let (prelude, body) = out.split_once("\n\n").expect("affected choice flushes first");
     assert_eq!(body, bad);
-    assert_eq!(out.matches(&drop[..40]).count(), 1);
-    assert!(prelude.contains(&drop[..40]));
+    assert_eq!(out.matches(&drop[..12]).count(), 1);
+    assert!(prelude.contains(&drop[..12]));
     let mut events = parse_events(&first);
-    events.extend(harness.feed(&event(0, &[(0, &format!("{}\"}}", &keep[40..]))], false)));
+    events.extend(harness.feed(&event(0, &[(0, &format!("{}\"}}", &keep[12..]))], false)));
     assert_eq!(
         serde_json::from_str::<Value>(&assembled(&events, 0, 0)).unwrap()["v"],
         "keep-token"

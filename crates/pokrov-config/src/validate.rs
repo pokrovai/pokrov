@@ -274,6 +274,14 @@ fn validate_api_key_bindings(bindings: &[ApiKeyBinding], issues: &mut Vec<Valida
 }
 
 fn validate_sanitization(config: &RuntimeConfig, issues: &mut Vec<ValidationIssue>) {
+    // The token body length is a value-domain constraint, independent of
+    // whether sanitization is enabled for this process.
+    if !(8..=64).contains(&config.sanitization.rehydration_token_hex_len) {
+        issues.push(ValidationIssue::new(
+            "sanitization.rehydration_token_hex_len",
+            "must be within 8..=64",
+        ));
+    }
     if !config.sanitization.enabled {
         return;
     }

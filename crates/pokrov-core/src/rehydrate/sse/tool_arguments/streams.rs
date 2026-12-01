@@ -151,10 +151,16 @@ impl ArgumentStreams {
         if self.streams[index].1.has_pending() && self.envelope.is_none() {
             if let Some(envelope) = candidate.capture() {
                 self.envelope = Some(envelope);
-            } else if let Some((suffix, unrestored)) = self.streams[index].1.take_pending() {
+            } else if let Some((suffix, suffix_report)) =
+                self.streams[index].1.take_pending(map)
+            {
                 // No bounded envelope: the suffix cannot be delivered in a
-                // later synthetic chunk, so release it literally now.
-                delta.report.unrestored = delta.report.unrestored.saturating_add(unrestored);
+                // later synthetic chunk, so release it now after the normal
+                // restore pass.
+                delta.report.restored =
+                    delta.report.restored.saturating_add(suffix_report.restored);
+                delta.report.unrestored =
+                    delta.report.unrestored.saturating_add(suffix_report.unrestored);
                 let mut text = String::with_capacity(delta.text.len() + suffix.len());
                 text.push_str(&delta.text);
                 text.push_str(&suffix);
@@ -164,11 +170,16 @@ impl ArgumentStreams {
         delta
     }
 
-    /// Removes a pair's state and returns its held suffix for same-field append.
-    pub(crate) fn take_final_suffix(&mut self, key: ArgumentKey) -> Option<(String, u32)> {
+    /// Removes a pair's state and returns its restored held suffix for
+    /// same-field append.
+    pub(crate) fn take_final_suffix(
+        &mut self,
+        key: ArgumentKey,
+        map: &RehydrationMap,
+    ) -> Option<(String, RehydrateReport)> {
         let index = self.streams.iter().position(|(candidate, _)| *candidate == key)?;
         let (_, mut state) = self.streams.remove(index);
-        state.take_pending()
+        state.take_pending(map)
     }
 
     /// Flushes a pair's held suffix; `persist_tombstone` records the closure.
@@ -176,12 +187,13 @@ impl ArgumentStreams {
         &mut self,
         key: ArgumentKey,
         persist_tombstone: bool,
-    ) -> Vec<(ArgumentKey, String, u32)> {
+        map: &RehydrationMap,
+    ) -> Vec<(ArgumentKey, String, RehydrateReport)> {
         let mut records = Vec::new();
         if let Some(index) = self.streams.iter().position(|(candidate, _)| *candidate == key) {
             let (_, mut state) = self.streams.remove(index);
-            if let Some((text, unrestored)) = state.take_pending() {
-                records.push((key, text, unrestored));
+            if let Some((text, report)) = state.take_pending(map) {
+                records.push((key, text, report));
             }
         }
         if persist_tombstone {
@@ -191,15 +203,19 @@ impl ArgumentStreams {
     }
 
     /// Flushes and fences one choice; rendering orders its records by tool.
-    pub(crate) fn flush_choice_records(&mut self, choice: u64) -> Vec<(ArgumentKey, String, u32)> {
+    pub(crate) fn flush_choice_records(
+        &mut self,
+        choice: u64,
+        map: &RehydrationMap,
+    ) -> Vec<(ArgumentKey, String, RehydrateReport)> {
         let mut records = Vec::new();
         let mut index = 0;
         while index < self.streams.len() {
             if self.streams[index].0.choice == choice {
                 let key = self.streams[index].0;
                 let (_, mut state) = self.streams.remove(index);
-                if let Some((text, unrestored)) = state.take_pending() {
-                    records.push((key, text, unrestored));
+                if let Some((text, report)) = state.take_pending(map) {
+                    records.push((key, text, report));
                 }
             } else {
                 index += 1;
@@ -217,11 +233,14 @@ impl ArgumentStreams {
     }
 
     /// Releases every held suffix record and permanently closes admissions.
-    pub(super) fn flush_all_records(&mut self) -> Vec<(ArgumentKey, String, u32)> {
+    pub(super) fn flush_all_records(
+        &mut self,
+        map: &RehydrationMap,
+    ) -> Vec<(ArgumentKey, String, RehydrateReport)> {
         let mut records = Vec::new();
         for (key, mut state) in std::mem::take(&mut self.streams) {
-            if let Some((text, unrestored)) = state.take_pending() {
-                records.push((key, text, unrestored));
+            if let Some((text, report)) = state.take_pending(map) {
+                records.push((key, text, report));
             }
         }
         self.admissions_open = false;
@@ -233,7 +252,7 @@ impl ArgumentStreams {
     /// deterministic index order.
     pub(super) fn render_suffixes(
         &self,
-        mut records: Vec<(ArgumentKey, String, u32)>,
+        mut records: Vec<(ArgumentKey, String, RehydrateReport)>,
     ) -> Vec<String> {
         records.sort_by_key(|(key, _, _)| (key.choice, key.tool));
         let mut chunks = Vec::new();
@@ -302,18 +321,22 @@ fn bypass<'a>(input: &'a str, map: &RehydrationMap) -> ArgumentDelta<'a> {
 }
 
 /// Releases every held suffix and drops the envelope after a global gap.
-pub(super) fn flush_all_and_close(streams: &mut ArgumentStreams) -> (Vec<String>, RehydrateReport) {
-    let records = streams.flush_all_records();
+pub(super) fn flush_all_and_close(
+    streams: &mut ArgumentStreams,
+    map: &RehydrationMap,
+) -> (Vec<String>, RehydrateReport) {
+    let records = streams.flush_all_records(map);
     let report = report_from_records(&records);
     let chunks = streams.render_suffixes(records);
     streams.envelope = None;
     (chunks, report)
 }
 
-fn report_from_records(records: &[(ArgumentKey, String, u32)]) -> RehydrateReport {
+fn report_from_records(records: &[(ArgumentKey, String, RehydrateReport)]) -> RehydrateReport {
     let mut report = RehydrateReport::default();
-    for (_, _, unrestored) in records {
-        report.unrestored = report.unrestored.saturating_add(*unrestored);
+    for (_, _, suffix_report) in records {
+        report.restored = report.restored.saturating_add(suffix_report.restored);
+        report.unrestored = report.unrestored.saturating_add(suffix_report.unrestored);
     }
     report
 }

@@ -7,6 +7,8 @@ use serde_json::{json, Value};
 use super::*;
 use crate::rehydrate::{EventRehydrator, RehydrationMap, SseStreamRehydrator, TokenDeriver};
 
+mod abbreviation;
+
 const FIELDS: [&str; 2] = ["content", "reasoning_content"];
 
 #[derive(Clone, Copy, Debug)]
@@ -160,12 +162,12 @@ fn restores_a_three_event_split_exactly_once() {
     for mode in MODES {
         for field in FIELDS {
             let mut rehydrator = mode.rehydrator(map.clone());
-            for part in [&token[..2], &token[2..40]] {
+            for part in [&token[..2], &token[2..12]] {
                 let out = rehydrator.rehydrate_event(&field_event(0, field, part));
                 assert_eq!(field_texts(&payloads(&out), field), [""]);
                 assert_eq!(rehydrator.report().restored, 0);
             }
-            let out = rehydrator.rehydrate_event(&field_event(0, field, &token[40..]));
+            let out = rehydrator.rehydrate_event(&field_event(0, field, &token[12..]));
             let events = payloads(&out);
             assert_eq!(field_texts(&events, field), ["three-part-fragment"]);
             assert_eq!(rehydrator.report().restored, 1);
@@ -178,8 +180,8 @@ fn restores_a_three_event_split_exactly_once() {
 fn keeps_interleaved_choices_isolated_across_reordered_positions() {
     let (map, tokens) = map_for(&["zero-token", "one-token"]);
     let (zero, one) = (&tokens[0], &tokens[1]);
-    let (zero_head, zero_tail) = zero.split_at(30);
-    let (one_head, one_tail) = one.split_at(30);
+    let (zero_head, zero_tail) = zero.split_at(12);
+    let (one_head, one_tail) = one.split_at(12);
     for mode in MODES {
         let mut rehydrator = mode.rehydrator(map.clone());
         // Choice 1 occupies array position 0 and choice 0 position 1.
@@ -417,7 +419,7 @@ fn does_not_rescan_a_mapped_original_containing_another_token() {
     let inner = map.token_for(&deriver, "inner-fragment");
     let outer = map.token_for(&deriver, &format!("pre{inner}post"));
     let expected = format!("pre{inner}post");
-    let (head, tail) = outer.split_at(30);
+    let (head, tail) = outer.split_at(12);
     for mode in MODES {
         let mut rehydrator = mode.rehydrator(map.clone());
         rehydrator.rehydrate_event(&field_event(0, "reasoning_content", head));
@@ -435,7 +437,7 @@ fn does_not_rescan_a_mapped_original_containing_another_token() {
 fn escapes_a_restored_reasoning_fragment_inside_json() {
     let (map, tokens) = map_for(&["acme\"corp\\line\nnext"]);
     let token = &tokens[0];
-    let (head, tail) = token.split_at(40);
+    let (head, tail) = token.split_at(12);
     for mode in MODES {
         let mut rehydrator = mode.rehydrator(map.clone());
         rehydrator.rehydrate_event(&field_event(0, "reasoning_content", head));
@@ -459,7 +461,7 @@ fn bounds_one_carry_map_across_mixed_text_fields() {
     for mode in MODES {
         let mut rehydrator = mode.rehydrator(map.clone());
         for choice in 0..(MAX_CARRY_KEYS as i64 / 2) {
-            rehydrator.rehydrate_event(&both_event(choice, &cap_token[..40], &cap_token[..40]));
+            rehydrator.rehydrate_event(&both_event(choice, &cap_token[..12], &cap_token[..12]));
         }
         assert_eq!(rehydrator.delta_carry.len(), MAX_CARRY_KEYS);
 
@@ -470,15 +472,15 @@ fn bounds_one_carry_map_across_mixed_text_fields() {
         assert_eq!(rehydrator.delta_carry.len(), MAX_CARRY_KEYS);
 
         // A split token on a new leg stays literal and is counted.
-        let event = field_event(64, "reasoning_content", &late_token[..40]);
+        let event = field_event(64, "reasoning_content", &late_token[..12]);
         let out = rehydrator.rehydrate_event(&event);
         let events = payloads(&out);
-        assert_eq!(delta_of(&events[0], 64, "reasoning_content"), Some(&late_token[..40]));
+        assert_eq!(delta_of(&events[0], 64, "reasoning_content"), Some(&late_token[..12]));
         assert_eq!(rehydrator.report().restored, 1);
         assert_eq!(rehydrator.report().unrestored, 1);
 
         // Admitted carries still complete after the cap was reached.
-        let out = rehydrator.rehydrate_event(&both_event(0, &cap_token[40..], &cap_token[40..]));
+        let out = rehydrator.rehydrate_event(&both_event(0, &cap_token[12..], &cap_token[12..]));
         let events = payloads(&out);
         assert_eq!(delta_of(&events[0], 0, "content"), Some("cap-token"));
         assert_eq!(delta_of(&events[0], 0, "reasoning_content"), Some("cap-token"));
@@ -530,10 +532,10 @@ fn no_carry_delta_holds_only_the_split_suffix() {
         assert_eq!(rehydrator.report().restored, 1);
         assert!(rehydrator.delta_carry.is_empty());
 
-        let out = rehydrator.rehydrate_event(&field_event(0, "content", &token[..30]));
+        let out = rehydrator.rehydrate_event(&field_event(0, "content", &token[..12]));
         assert_eq!(field_texts(&payloads(&out), "content"), [""]);
         assert_eq!(rehydrator.delta_carry.len(), 1);
-        let out = rehydrator.rehydrate_event(&field_event(0, "content", &token[30..]));
+        let out = rehydrator.rehydrate_event(&field_event(0, "content", &token[12..]));
         assert_eq!(field_texts(&payloads(&out), "content"), ["in-place-fragment"]);
         assert_eq!(rehydrator.report().restored, 2);
         assert!(rehydrator.delta_carry.is_empty());

@@ -14,19 +14,19 @@ fn pair_capacity_and_state_budget() {
     let token = &tokens[0];
     let mut harness = Harness::new(map);
     let mut last =
-        harness.feed(&long_envelope_event(0, &[(0, &format!("{{\"v\":\"{}", &token[..40]))]));
+        harness.feed(&long_envelope_event(0, &[(0, &format!("{{\"v\":\"{}", &token[..12]))]));
     for pair in 1..33u64 {
         last = harness.feed(&event(
             pair / 2,
-            &[(pair % 2, &format!("{{\"v\":\"{}", &token[..40]))],
+            &[(pair % 2, &format!("{{\"v\":\"{}", &token[..12]))],
             false,
         ));
     }
     let streams = harness.rehydrator.chat_arguments.as_ref().unwrap();
     assert_eq!(streams.streams.len(), 32);
     assert!(!streams.admissions_open);
-    assert!(arg_for(&last[0], 16, 0).unwrap().contains(&token[..40]));
-    let complete = event(0, &[(0, &format!("{}\"}}", &token[40..]))], false);
+    assert!(arg_for(&last[0], 16, 0).unwrap().contains(&token[..12]));
+    let complete = event(0, &[(0, &format!("{}\"}}", &token[12..]))], false);
     assert!(!harness.feed(&complete).is_empty());
     assert_eq!(harness.report().restored, 1);
     let rejected = event(20, &[(0, &format!("{{\"v\":\"{token}\"}}"))], false);
@@ -165,11 +165,11 @@ fn bounds_state_without_using_text_carry_slots() {
         ));
     }
     for choice in 0..128u64 {
-        harness.rehydrator.rehydrate_event(&content_event(choice, &text_token[..30]));
+        harness.rehydrator.rehydrate_event(&content_event(choice, &text_token[..12]));
     }
     assert_eq!(harness.rehydrator.delta_carry.len(), 128);
     for choice in 0..128u64 {
-        harness.rehydrator.rehydrate_event(&content_event(choice, &text_token[30..]));
+        harness.rehydrator.rehydrate_event(&content_event(choice, &text_token[12..]));
     }
     assert_eq!(harness.report().restored, 128);
     assert!(harness.rehydrator.delta_carry.is_empty());
@@ -184,7 +184,7 @@ fn over_limit_events_are_opaque() {
     let choices = |count: u64| {
         format!(
             "data: {}",
-            json!({"choices": (0..count).map(|i| json!({"index": i, "delta": {"content": &token[..30]}})).collect::<Vec<_>>()})
+            json!({"choices": (0..count).map(|i| json!({"index": i, "delta": {"content": &token[..12]}})).collect::<Vec<_>>()})
         )
     };
     let overflow = choices(129);

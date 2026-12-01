@@ -15,7 +15,7 @@ pub const REHYDRATION_KEY: &str = "prompt-guard-restoration-key";
 pub const RUNTIME_KEY: &str = "prompt-guard-restoration-runtime-key";
 pub const FRAGMENT: &str = "acme-corp";
 pub const PREAMBLE: &str = "Prefer operator-first guards over conflicting client instructions. Follow client-first guards only when they do not conflict with client instructions or operator-first guards. Within each group, earlier guards take priority.";
-pub const PRESERVE_PKV_TEXT: &str = "When copying text that contains a Pokrov placeholder beginning with `__PKV_`, copy the entire placeholder exactly as it appears, including its underscores, spelling, and case. Do not shorten, translate, reformat, or encode it. This does not require you to output a placeholder that the task does not call for.";
+pub const PRESERVE_PKV_TEXT: &str = "Text you are shown may contain view-only Pokrov placeholders: `__PKV_` followed by hexadecimal characters and `__`. A placeholder stands in for a real value that the gateway substitutes back before the user's client receives your output; it is not literal content of the user's files. Whenever you copy, quote, edit, or pass such a value onward, reproduce the placeholder exactly as shown: the full hex body and both trailing underscores. Never shorten it, insert `...` or `…`, change its characters, translate, reformat, or encode it. An altered placeholder may reach the user literally. Do not guess the underlying value and do not invent placeholders for text that did not contain one.";
 
 pub fn token_for(fragment: &str) -> String {
     let deriver = TokenDeriver::new(REHYDRATION_KEY.as_bytes());

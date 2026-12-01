@@ -232,3 +232,64 @@ fn default_driver_delimiter_split_preserves_bytes() {
     assert!(out.ends_with(second.as_bytes()));
     assert!(rehydrator.finish().is_empty());
 }
+
+#[test]
+fn chat_transport_splits_restore_abbreviated_markers() {
+    let (map, token) = map_with("acme-世界");
+    let body = &token["__PKV_".len()..token.len() - 2];
+    let hint = &body[..6];
+    for marker in ["...__", "\u{2026}__", "__"] {
+        let args = format!("{{\"city\":\"__PKV_{hint}{marker}\"}}");
+        let event = tool_event(0, 0, &args);
+        let expected_event = tool_event(0, 0, "{\"city\":\"acme-世界\"}");
+        let frame = format!("{event}\n\n");
+        let expected = format!("{expected_event}\n\n");
+        let mut whole = SseStreamRehydrator::new_chat_completions(map.clone());
+        assert_eq!(whole.feed(frame.as_bytes()), expected.as_bytes(), "{marker}");
+        assert!(whole.finish().is_empty(), "{marker}");
+        for split in 0..=frame.len() {
+            let mut rehydrator = SseStreamRehydrator::new_chat_completions(map.clone());
+            let out = feed_chunks(
+                &mut rehydrator,
+                &[&frame.as_bytes()[..split], &frame.as_bytes()[split..]],
+            );
+            assert_eq!(out, expected.as_bytes(), "{marker} split at {split}");
+        }
+    }
+}
+
+#[test]
+fn chat_transport_keeps_malformed_abbreviations_literal() {
+    let (map, token) = map_with("acme-世界");
+    let body = &token["__PKV_".len()..token.len() - 2];
+    let hint = &body[..6];
+    let malformed = [
+        format!("__PKV_{hint}....__"),
+        format!("__PKV_{hint}...___"),
+        format!("__PKV_{hint}..._"),
+        format!("__PKV_{hint}___"),
+        format!("__PKV_{hint}____"),
+        format!("__PKV_{hint}\u{2026}___"),
+        format!("__PKV_{hint}\u{2026}_"),
+    ];
+    for form in &malformed {
+        let args = format!("{{\"city\":\"{form}\"}}");
+        let frame = format!("{}\n\n", tool_event(0, 0, &args));
+        let mut whole = SseStreamRehydrator::new_chat_completions(map.clone());
+        assert_eq!(whole.feed(frame.as_bytes()), frame.as_bytes(), "{form}");
+        assert_eq!(whole.report().restored, 0, "{form}");
+        assert_eq!(whole.report().unrestored, 1, "{form}");
+        assert!(whole.finish().is_empty(), "{form}");
+        for split in 0..=frame.len() {
+            let mut rehydrator = SseStreamRehydrator::new_chat_completions(map.clone());
+            let out = feed_chunks(
+                &mut rehydrator,
+                &[&frame.as_bytes()[..split], &frame.as_bytes()[split..]],
+            );
+            assert_eq!(out, frame.as_bytes(), "{form} split at {split}");
+            assert_eq!(rehydrator.report().restored, 0, "{form} split at {split}");
+            assert_eq!(rehydrator.report().unrestored, 1, "{form} split at {split}");
+            assert!(rehydrator.finish().is_empty(), "{form} split at {split}");
+        }
+    }
+}

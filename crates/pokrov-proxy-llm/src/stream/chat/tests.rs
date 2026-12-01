@@ -156,7 +156,7 @@ fn assembled_arguments(body: &str) -> String {
 #[test]
 fn preserves_crlf_frames_and_restores_split_argument_tokens() {
     let (map, token) = token_map("acme\"corp");
-    let split = 30;
+    let split = 12;
     let body = format!(
         "{}{}\r\n\r\ndata: [DONE]\r\n\r\n",
         event(&format!("{{\"q\":\"{}", &token[..split]), "\r\n"),
@@ -214,7 +214,7 @@ fn raw_tail_does_not_restore_arguments() {
 #[test]
 fn policy_growth_at_event_budget_keeps_restoration() {
     let (map, token) = token_map("acme\"corp");
-    let split = 30;
+    let split = 12;
     let make_payload = |filler: usize| {
         serde_json::json!({
             "id": "c1",
@@ -259,7 +259,7 @@ fn policy_growth_at_event_budget_keeps_restoration() {
 #[test]
 fn raw_tail_after_text_carry_stays_unterminated() {
     let (map, token) = token_map("acme\"corp");
-    let split = 30;
+    let split = 12;
     let first = content_event(&format!("use {}", &token[..split]), "\n");
     let tail = event("{\"tail\":\"plain\"}", "");
     let body = format!("{first}{tail}");
@@ -423,7 +423,7 @@ fn live_restore(body: &str, map: RehydrationMap) -> String {
 fn buffered_and_live_policy_restoration_agree_across_fields() {
     let (buffered_map, token_a, token_b, token_c, token_d) = multi_token_map();
     let (live_map, _, _, _, _) = multi_token_map();
-    let split = 30;
+    let split = 12;
     let mut body = String::new();
     body.push_str(&content_event("allow start ", "\n"));
     body.push_str(&content_event(&token_a[..split], "\n"));
@@ -488,7 +488,7 @@ fn buffered_and_live_policy_restoration_agree_across_fields() {
 
 #[test]
 fn same_choice_cross_field_splits_do_not_restore() {
-    let split = 30;
+    let split = 12;
     for content_first in [true, false] {
         let (buffered_map, token) = token_map("acme\"corp");
         let (live_map, _) = token_map("acme\"corp");
@@ -520,7 +520,7 @@ fn same_choice_cross_field_splits_do_not_restore() {
 fn reasoning_aliases_are_policy_leaves_without_cross_event_carry() {
     let (buffered_map, token) = token_map("acme\"corp");
     let (live_map, _) = token_map("acme\"corp");
-    let split = 30;
+    let split = 12;
     let mut body = String::new();
     for (field, value) in [
         ("reasoning", "redact-me"),

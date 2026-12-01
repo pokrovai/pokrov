@@ -22,17 +22,24 @@ pub const REVERSIBLE_PLACEHOLDER: &str = REVERSIBLE_TEMPLATE;
 
 const TOKEN_PREFIX: &str = "__PKV_";
 const TOKEN_SUFFIX: &str = "__";
-const TOKEN_HEX_LEN: usize = 64;
 
-/// `__PKV_` plus the hex body; narrows `BTreeMap` lookups to the collision
-/// domain of one base token instead of scanning every known token.
-const TOKEN_BASE_LEN: usize = TOKEN_PREFIX.len() + TOKEN_HEX_LEN;
+/// Default lowercase-hex body length: a 24-byte `__PKV_<16 hex>__` token.
+pub(crate) const DEFAULT_TOKEN_HEX_LEN: usize = 16;
+
+/// Narrowest configurable hex body. Shorter bodies would raise the (already
+/// negligible) chance of an accidental token match and weaken the mapping.
+pub(crate) const MIN_TOKEN_HEX_LEN: usize = 8;
+
+/// Widest configurable hex body; bounds every streaming tail buffer.
+pub(crate) const MAX_TOKEN_HEX_LEN: usize = 64;
 
 /// Maximum bytes a collision-disambiguated token can occupy: the base token
-/// without its suffix, `_c`, eight hex digits, and the closing `__`.
+/// without its suffix, `_c`, eight hex digits, and the closing `__`. Sized for
+/// the widest configurable body (64 hex) so every buffer bound stays static.
 pub(crate) const MAX_TOKEN_BYTES: usize =
-    TOKEN_BASE_LEN + "_c".len() + 8 + TOKEN_SUFFIX.len();
+    TOKEN_PREFIX.len() + MAX_TOKEN_HEX_LEN + "_c".len() + 8 + TOKEN_SUFFIX.len();
 
+mod abbreviation;
 mod sse;
 
 pub use sse::{
@@ -76,16 +83,39 @@ impl fmt::Debug for TokenDeriver {
 
 /// Per-request token ↔ original map. Deliberately not serializable: original
 /// fragments must never reach audit, logs, or API responses.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct RehydrationMap {
     token_to_fragment: BTreeMap<String, String>,
     fragment_to_token: BTreeMap<String, String>,
     spans_total: u32,
+    token_hex_len: usize,
+}
+
+impl Default for RehydrationMap {
+    fn default() -> Self {
+        Self {
+            token_to_fragment: BTreeMap::new(),
+            fragment_to_token: BTreeMap::new(),
+            spans_total: 0,
+            token_hex_len: DEFAULT_TOKEN_HEX_LEN,
+        }
+    }
 }
 
 impl RehydrationMap {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Builds an empty map whose minted tokens use a `len`-character
+    /// lowercase-hex body. Asserted rather than fallible: callers reach this
+    /// through the validated engine builder.
+    pub(crate) fn with_token_hex_len(len: usize) -> Self {
+        assert!(
+            (MIN_TOKEN_HEX_LEN..=MAX_TOKEN_HEX_LEN).contains(&len),
+            "rehydration token hex length must be within 8..=64"
+        );
+        Self { token_hex_len: len, ..Self::default() }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -97,26 +127,40 @@ impl RehydrationMap {
         self.spans_total
     }
 
-    /// Returns the deterministic token for a fragment: `__PKV_<64 lowercase
-    /// hex>__` — the fragment's full keyed HMAC-SHA256 rendered. The mapping
-    /// is a pure function of (key, fragment): identical fragments yield
-    /// identical tokens across requests and insertion order can never affect
-    /// the result, as FR-002 requires.
+    /// Configured lowercase-hex characters in a token body.
+    pub(crate) fn token_hex_len(&self) -> usize {
+        self.token_hex_len
+    }
+
+    /// `__PKV_` plus the configured hex body — the fixed prefix every token
+    /// shares, which narrows `BTreeMap` lookups to one collision domain.
+    pub(crate) fn token_base_len(&self) -> usize {
+        TOKEN_PREFIX.len() + self.token_hex_len
+    }
+
+    /// Returns the deterministic token for a fragment:
+    /// `__PKV_<hex body>__`, where the body is the first `token_hex_len`
+    /// characters (default 16) of the fragment's lowercase keyed HMAC-SHA256.
+    /// The mapping is a pure function of (key, fragment, length): identical
+    /// fragments yield identical tokens across requests and insertion order
+    /// can never affect the result, as FR-002 requires.
     ///
     /// For completeness the map still disambiguates a collision with a
     /// `_c<8hex>` suffix drawn from chained HMAC material
     /// (`fragment#pkv-collision-<level>`); the suffix sequence is
-    /// deterministic per fragment. Reaching it at all requires a full
-    /// 256-bit HMAC-SHA256 collision — a hash break, at which point no
-    /// tokenization scheme survives anyway.
+    /// deterministic per fragment.
     pub fn token_for(&mut self, deriver: &TokenDeriver, fragment: &str) -> String {
         self.spans_total += 1;
         if let Some(token) = self.fragment_to_token.get(fragment) {
             return token.clone();
         }
 
-        let base =
-            format!("{TOKEN_PREFIX}{}{TOKEN_SUFFIX}", hex_encode(&deriver.digest_for(fragment)));
+        let digest = hex_encode(&deriver.digest_for(fragment));
+        let mut base =
+            String::with_capacity(TOKEN_PREFIX.len() + self.token_hex_len + TOKEN_SUFFIX.len());
+        base.push_str(TOKEN_PREFIX);
+        base.push_str(&digest[..self.token_hex_len]);
+        base.push_str(TOKEN_SUFFIX);
 
         let mut token = base.clone();
         let mut level = 0u32;
@@ -134,20 +178,31 @@ impl RehydrationMap {
 
     /// Longest known token matching the head of `text`, or `None`.
     /// Collision-suffixed tokens share the base prefix, so longest wins.
-    /// The 70-byte `__PKV_<hex64>` base narrows the BTreeMap range scan to
-    /// the collision domain, keeping lookups O(log n + collisions).
+    /// The `__PKV_<hex body>` base narrows the BTreeMap range scan to the
+    /// collision domain, keeping lookups O(log n + collisions).
     fn longest_match_at(&self, text: &[u8]) -> Option<(&str, &str)> {
-        if text.len() < TOKEN_BASE_LEN {
+        let base_len = self.token_base_len();
+        if text.len() < base_len {
             return None;
         }
         // Tokens are pure ASCII; non-UTF-8 here cannot match any key prefix.
-        let base_prefix = std::str::from_utf8(&text[..TOKEN_BASE_LEN]).ok()?;
+        let base_prefix = std::str::from_utf8(&text[..base_len]).ok()?;
         self.token_to_fragment
             .range::<str, _>((Bound::Included(base_prefix), Bound::Unbounded))
             .take_while(|(token, _)| token.starts_with(base_prefix))
             .filter(|(token, _)| text.starts_with(token.as_bytes()))
             .max_by_key(|(token, _)| token.len())
             .map(|(token, original)| (token.as_str(), original.as_str()))
+    }
+
+    /// Known tokens at or after `prefix` in key order. The caller stops once
+    /// keys no longer start with `prefix`; the returned entries borrow only
+    /// the map, so a stack-built prefix may be used for the lookup.
+    pub(crate) fn tokens_from(
+        &self,
+        prefix: &str,
+    ) -> std::collections::btree_map::Range<'_, String, String> {
+        self.token_to_fragment.range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
     }
 }
 
@@ -240,9 +295,22 @@ fn holdback_index(pending: &[u8], map: &RehydrationMap) -> usize {
         if is_proper_token_prefix(&pending[pos..], map) {
             return pos;
         }
-        // Literal marker text: resume one byte later so an overlapping
-        // `__PKV_` occurrence is still discovered.
-        scan = pos + 1;
+        if abbreviation::hold_at(&pending[pos..], map) {
+            return pos;
+        }
+        if let Some(restored) = abbreviation::restore_at(&pending[pos..], map) {
+            // A complete abbreviation owns its trailing `__`; without this
+            // boundary the fallback below would mistake that suffix for the
+            // start of the next token.
+            resolved_end = pos + restored.consumed;
+            scan = resolved_end;
+            continue;
+        }
+        // A rejected marker stays wholly literal: skip its dot/underscore
+        // run so the fallback cannot restore a valid prefix of a malformed
+        // form (`__PKV_...__` from `...____`) or reuse its underscores.
+        resolved_end = resolved_end.max(pos + abbreviation::run_end(&pending[pos..], map));
+        scan = resolved_end;
     }
 
     // Tails shorter than `__PKV_` cannot be found by the scan above but may
@@ -281,20 +349,23 @@ fn rehydrate_bytes(data: &[u8], map: &RehydrationMap) -> (Vec<u8>, RehydrateRepo
     while let Some(pos) = find_subslice(rest, TOKEN_PREFIX.as_bytes()) {
         out.extend_from_slice(&rest[..pos]);
         let candidate = &rest[pos..];
-        match map.longest_match_at(candidate) {
-            Some((token, original)) => {
-                out.extend_from_slice(original.as_bytes());
-                report.restored += 1;
-                rest = &candidate[token.len()..];
-            }
-            None => {
-                // Any `__PKV_` marker surviving exact matching is an anomaly
-                // worth counting: mutated tokens stay visible to the client.
-                report.unrestored += 1;
-                out.extend_from_slice(TOKEN_PREFIX.as_bytes());
-                rest = &candidate[TOKEN_PREFIX.len()..];
-            }
+        if let Some((token, original)) = map.longest_match_at(candidate) {
+            out.extend_from_slice(original.as_bytes());
+            report.restored += 1;
+            rest = &candidate[token.len()..];
+            continue;
         }
+        if let Some(restored) = abbreviation::restore_at(candidate, map) {
+            out.extend_from_slice(restored.original.as_bytes());
+            report.restored += 1;
+            rest = &candidate[restored.consumed..];
+            continue;
+        }
+        // Any `__PKV_` marker surviving restoration is an anomaly worth
+        // counting: mutated tokens stay visible to the client.
+        report.unrestored += 1;
+        out.extend_from_slice(TOKEN_PREFIX.as_bytes());
+        rest = &candidate[TOKEN_PREFIX.len()..];
     }
 
     out.extend_from_slice(rest);

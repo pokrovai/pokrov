@@ -32,7 +32,7 @@ use support::{
 #[tokio::test]
 async fn duplicate_member_frame_cannot_complete_pending_argument() {
     let token = token_for(TOOL_FRAGMENT);
-    let split = 30;
+    let split = 12;
     let rest = format!("{}\"}}", &token[split..]);
     let rest_json = serde_json::to_string(&rest).expect("rest should serialize");
     let duplicate = format!(
@@ -114,7 +114,7 @@ async fn duplicate_member_frame_cannot_complete_pending_argument() {
 #[tokio::test]
 async fn oversized_source_frame_closes_argument_admissions() {
     let token = token_for(TOOL_FRAGMENT);
-    let split = 30;
+    let split = 12;
     let rest = format!("{}\"}}", &token[split..]);
     let rest_json = serde_json::to_string(&rest).expect("rest should serialize");
     let compact = format!(
@@ -178,7 +178,7 @@ async fn oversized_source_frame_closes_argument_admissions() {
 #[tokio::test]
 async fn text_carry_across_second_oversized_frame_stays_literal() {
     let token = token_for(TOOL_FRAGMENT);
-    let split = 30;
+    let split = 12;
     let text_event = |content: &str| {
         sse_event(
             &json!({
@@ -302,7 +302,7 @@ async fn live_chat_policy_preserves_control_lines_and_separators() {
 #[tokio::test]
 async fn live_chat_policy_handles_leading_bom() {
     let token = token_for(TOOL_FRAGMENT);
-    let split = 30;
+    let split = 12;
     let first_payload = json!({
         "id": TOOL_EVENT_ID,
         "object": "chat.completion.chunk",
@@ -346,7 +346,7 @@ async fn live_chat_policy_handles_leading_bom() {
 #[tokio::test]
 async fn policy_modes_agree_at_event_budget_boundary() {
     let token = token_for(TOOL_FRAGMENT);
-    let split = 30;
+    let split = 12;
     let body = format!(
         "{}{}",
         first_frame_at_event_budget(&format!("{{\"q\":\"{}", &token[..split])),
@@ -358,7 +358,7 @@ async fn policy_modes_agree_at_event_budget_boundary() {
 #[tokio::test]
 async fn policy_modes_agree_at_bom_event_budget_boundary() {
     let token = token_for(TOOL_FRAGMENT);
-    let split = 30;
+    let split = 12;
     let body = format!(
         "\u{feff}{}{}",
         first_frame_at_event_budget(&format!("{{\"q\":\"{}", &token[..split])),
@@ -370,7 +370,7 @@ async fn policy_modes_agree_at_bom_event_budget_boundary() {
 #[tokio::test]
 async fn double_bom_before_done_keeps_later_token_restorable() {
     let token = token_for(TOOL_FRAGMENT);
-    let split = 30;
+    let split = 12;
     let body = format!(
         "\u{feff}\u{feff}{}{}{}",
         done_event("\n"),
