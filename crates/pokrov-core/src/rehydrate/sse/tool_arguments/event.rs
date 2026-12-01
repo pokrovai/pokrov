@@ -21,7 +21,7 @@ pub(crate) fn rehydrate_chat_event(rehydrator: &mut EventRehydrator, block: &str
 /// 2 uses this to place tool suffixes before a raw terminal tail.
 pub(crate) fn flush_pending_arguments(rehydrator: &mut EventRehydrator) -> Vec<String> {
     let Some(mut streams) = rehydrator.chat_arguments.take() else { return Vec::new() };
-    let (chunks, report) = flush_all_and_close(&mut streams);
+    let (chunks, report) = flush_all_and_close(&mut streams, &rehydrator.map);
     rehydrator.accumulate(report);
     rehydrator.chat_arguments = Some(streams);
     chunks
@@ -190,14 +190,18 @@ fn chat_json_event(
         }
     }
     let mut suffixes = if plan.global_gap {
-        streams.flush_all_records()
+        streams.flush_all_records(&rehydrator.map)
     } else {
         let mut records = Vec::new();
         for key in &plan.flush_pairs {
-            records.extend(streams.flush_pair_records(*key, !fenced_choices.contains(&key.choice)));
+            records.extend(streams.flush_pair_records(
+                *key,
+                !fenced_choices.contains(&key.choice),
+                &rehydrator.map,
+            ));
         }
         for choice in &plan.flush_choices {
-            records.extend(streams.flush_choice_records(*choice));
+            records.extend(streams.flush_choice_records(*choice, &rehydrator.map));
         }
         records
     };
@@ -247,10 +251,12 @@ fn chat_json_event(
                 if finishing {
                     let Some(choice_index) = choice.index else { continue };
                     for (key, writeback) in processed {
-                        let Some((suffix, unrestored)) = streams.take_final_suffix(key) else {
+                        let Some((suffix, suffix_report)) =
+                            streams.take_final_suffix(key, &rehydrator.map)
+                        else {
                             continue;
                         };
-                        report.unrestored = report.unrestored.saturating_add(unrestored);
+                        add_report(&mut report, suffix_report);
                         if let Value::String(current) = &detached[writeback].value {
                             let mut combined = String::with_capacity(current.len() + suffix.len());
                             combined.push_str(current);
@@ -259,13 +265,15 @@ fn chat_json_event(
                             changed = true;
                         }
                     }
-                    suffixes.extend(streams.flush_choice_records(choice_index));
+                    suffixes.extend(
+                        streams.flush_choice_records(choice_index, &rehydrator.map),
+                    );
                 }
             }
         }
     }
-    for (_, _, unrestored) in &suffixes {
-        report.unrestored = report.unrestored.saturating_add(*unrestored);
+    for (_, _, suffix_report) in &suffixes {
+        add_report(&mut report, *suffix_report);
     }
     prelude.extend(streams.render_suffixes(suffixes));
     if plan.global_gap {
@@ -322,7 +330,7 @@ fn raw_event(
 }
 
 fn flush_arguments(rehydrator: &mut EventRehydrator, streams: &mut ArgumentStreams) -> Vec<String> {
-    let (chunks, report) = flush_all_and_close(streams);
+    let (chunks, report) = flush_all_and_close(streams, &rehydrator.map);
     rehydrator.accumulate(report);
     chunks
 }

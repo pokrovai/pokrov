@@ -60,6 +60,9 @@ sanitization:
   # Required only when a replace-rule uses replacement: "[PKV_TOKEN]".
   # Missing key material plus a marker rule fails startup validation.
   rehydration_key: env:POKROV_REHYDRATION_KEY
+  # Lowercase-hex body length of minted __PKV_ tokens; range 8..=64.
+  # Changing it changes every newly minted token (restart required).
+  rehydration_token_hex_len: 16
   profiles:
     minimal:
       mode_default: enforce
@@ -119,7 +122,7 @@ sanitization:
           priority: 900
           enabled: true
         # Reversible tokenization: the org marker is replaced by a stable
-        # __PKV_<hex12>__ token upstream and restored in the client response.
+        # __PKV_<hex16>__ token upstream and restored in the client response.
         # - id: custom.org_marker
         #   category: corporate_markers
         #   pattern: "(?i)acme-corp"

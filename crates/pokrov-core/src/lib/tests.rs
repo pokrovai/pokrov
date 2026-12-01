@@ -506,6 +506,69 @@ fn builtin_pii_replace_round_trips_ipv4() {
 }
 
 #[test]
+fn engine_builder_applies_configured_token_body_length() {
+    let rule = CustomRule {
+        rule_id: "custom.acme".to_string(),
+        category: DetectionCategory::CorporateMarkers,
+        pattern: "acme-corp".to_string(),
+        action: PolicyAction::Replace,
+        priority: 900,
+        replacement_template: Some(crate::rehydrate::REVERSIBLE_TEMPLATE.to_string()),
+        enabled: true,
+        deterministic: None,
+    };
+    let mut profile = allow_all_profile(vec![rule]);
+    profile.disabled_builtin_rules = vec![
+        "builtin.pii.domain".to_string(),
+        "builtin.pii.url".to_string(),
+        "builtin.pii.ipv4".to_string(),
+    ];
+    for (len, token_len) in [(8usize, 16usize), (32, 40), (64, 72)] {
+        let engine = SanitizationEngine::new(EvaluatorConfig {
+            default_profile: "strict".to_string(),
+            rehydration_key: Some("unit-rehydration-key".to_string()),
+            profiles: BTreeMap::from([("strict".to_string(), profile.clone())]),
+        })
+        .expect("engine should build with key material")
+        .with_token_hex_len(len)
+        .expect("configured length is valid");
+        let outcome = engine
+            .evaluate_with_rehydration(EvaluateRequest {
+                request_id: "r-token-len".to_string(),
+                profile_id: "strict".to_string(),
+                mode: EvaluationMode::Enforce,
+                payload: json!({"content": "acme-corp"}),
+                path_class: PathClass::Direct,
+                effective_language: "en".to_string(),
+                entity_scope_filters: Vec::new(),
+                recognizer_family_filters: Vec::new(),
+                allowlist_additions: Vec::new(),
+            })
+            .expect("evaluation passes");
+        let sanitized = outcome.result.transform.sanitized_payload.expect("transformed");
+        let token = sanitized["content"].as_str().expect("string leaf").to_string();
+        assert_eq!(token.len(), token_len, "hex length {len}");
+        assert!(token.starts_with("__PKV_"));
+        let (restored, report) = crate::rehydrate::rehydrate_text(&token, &outcome.rehydration);
+        assert_eq!(restored, "acme-corp");
+        assert_eq!(report.restored, 1);
+    }
+}
+
+#[test]
+fn engine_builder_rejects_invalid_token_body_lengths() {
+    for len in [0usize, 7, 65, 100] {
+        let error = engine()
+            .with_token_hex_len(len)
+            .expect_err("out-of-range token body must fail");
+        assert!(
+            error.to_string().contains("rehydration_token_hex_len"),
+            "length {len}: {error}"
+        );
+    }
+}
+
+#[test]
 fn engine_fails_closed_when_reversible_pii_has_no_key() {
     let mut profile = allow_all_profile(Vec::new());
     profile.category_actions.pii = PolicyAction::Replace;

@@ -173,6 +173,77 @@ async fn llm_json_round_trip_tokenizes_upstream_and_restores_client_response() {
 }
 
 #[tokio::test]
+async fn llm_json_honors_configured_token_body_length() {
+    let provider = start_mock_provider(MockProviderMode::EchoJson { status: 200 }).await;
+
+    let runtime_key_path = write_key_file("llm-test-key");
+    let provider_key_path = write_key_file("provider-test-key");
+    let rehydration_key_path = write_key_file(REHYDRATION_KEY);
+    let configured = llm_config(
+        &runtime_key_path,
+        &provider_key_path,
+        &rehydration_key_path,
+        &provider.base_url,
+    )
+    .replace(
+        &format!("  rehydration_key: file:{}", rehydration_key_path.display()),
+        &format!(
+            "  rehydration_key: file:{}
+  rehydration_token_hex_len: 32",
+            rehydration_key_path.display()
+        ),
+    );
+    assert!(configured.contains("rehydration_token_hex_len: 32"));
+    let config_path = write_runtime_config(&configured);
+
+    let handle = pokrov_runtime::bootstrap::spawn_runtime_for_tests(config_path)
+        .await
+        .expect("runtime should start");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .expect("client should build");
+
+    let response = client
+        .post(format!("{}/v1/chat/completions", handle.base_url()))
+        .header("authorization", "Bearer llm-test-key")
+        .json(&serde_json::json!({
+            "model": "gpt-4o-mini",
+            "stream": false,
+            "messages": [{
+                "role": "user",
+                "content": "refactor acme-corp-utils crate"
+            }],
+            "metadata": {"profile": "custom"}
+        }))
+        .send()
+        .await
+        .expect("request should succeed");
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = response.json().await.expect("json body expected");
+    let serialized = serde_json::to_string(&body).expect("response should serialize");
+    assert!(serialized.contains(ORG_MARKER), "client must see restored original");
+    assert!(!serialized.contains("__PKV_"), "client must not see raw tokens");
+
+    let captured = provider.captured_requests().await;
+    assert_eq!(captured.len(), 1);
+    let captured_text =
+        serde_json::to_string(&captured[0]).expect("captured request should serialize");
+    let token_start = captured_text.find("__PKV_").expect("upstream must see a token");
+    let after_prefix = &captured_text[token_start + "__PKV_".len()..];
+    let body_len = after_prefix.find("__").expect("token suffix must follow the body");
+    assert_eq!(body_len, 32, "configured body length reaches the upstream token");
+    assert!(after_prefix[..body_len]
+        .chars()
+        .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase()));
+    assert!(!captured_text.contains(ORG_MARKER), "upstream must not see the raw marker");
+
+    handle.shutdown().await.expect("shutdown should succeed");
+    provider.shutdown().await;
+}
+
+#[tokio::test]
 async fn llm_sse_passthrough_restores_tokens_without_output_sanitization() {
     let token = token_for(ORG_MARKER);
     let provider = start_mock_provider(MockProviderMode::Sse {

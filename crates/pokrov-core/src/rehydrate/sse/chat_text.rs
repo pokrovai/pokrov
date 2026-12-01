@@ -294,15 +294,18 @@ pub(crate) fn flush_all_carries(rehydrator: &mut EventRehydrator) -> Vec<String>
     events
 }
 
-/// Removes the carries for `keys`. Flushed carries are incomplete token
-/// prefixes — markers emitted unrestored, so they are counted as such.
+/// Removes the carries for `keys`. A held carry can be a complete
+/// abbreviation (for example `__PKV_173d...` awaiting its optional `__`), so
+/// the same restore pass runs over it before it is flushed. Incomplete
+/// prefixes and ambiguous forms stay literal and count once.
 fn take_carries(rehydrator: &mut EventRehydrator, keys: &[CarryKey]) -> Vec<(CarryKey, String)> {
     let mut carries = Vec::new();
     for key in keys {
         if let Some(carry) = rehydrator.delta_carry.remove(key) {
             if !carry.is_empty() {
-                rehydrator.note_unrestored_markers(carry.as_bytes());
-                carries.push((*key, carry));
+                let (restored, report) = rehydrate_text(&carry, &rehydrator.map);
+                rehydrator.accumulate(report);
+                carries.push((*key, restored));
             }
         }
     }

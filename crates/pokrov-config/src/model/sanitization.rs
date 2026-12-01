@@ -20,6 +20,10 @@ pub struct SanitizationConfig {
     /// derivation. Required when any profile uses the reversible sentinel.
     #[serde(default)]
     pub rehydration_key: Option<String>,
+    /// Lowercase-hex body length of newly minted `__PKV_` tokens; a longer
+    /// body strengthens accidental-match resistance at a small payload cost.
+    #[serde(default = "default_rehydration_token_hex_len")]
+    pub rehydration_token_hex_len: u8,
     #[serde(default)]
     pub profiles: SanitizationProfiles,
 }
@@ -30,6 +34,7 @@ impl Default for SanitizationConfig {
             enabled: true,
             default_profile: default_profile_id(),
             rehydration_key: None,
+            rehydration_token_hex_len: default_rehydration_token_hex_len(),
             profiles: SanitizationProfiles::default(),
         }
     }
@@ -327,6 +332,10 @@ fn deterministic_rules(profile: &SanitizationProfile) -> Vec<CustomRule> {
     rules
 }
 
+fn default_rehydration_token_hex_len() -> u8 {
+    16
+}
+
 fn default_true() -> bool {
     true
 }
@@ -555,6 +564,36 @@ sanitization:
             .get("strict")
             .expect("strict profile must exist in evaluator config");
         assert_eq!(strict.category_actions.custom, strict.category_actions.corporate_markers);
+    }
+
+    #[test]
+    fn rehydration_token_hex_len_defaults_to_16_and_parses_explicit_values() {
+        let raw = r#"
+server:
+  host: 127.0.0.1
+  port: 8080
+logging:
+  level: info
+  format: json
+shutdown:
+  drain_timeout_ms: 1000
+  grace_period_ms: 1000
+security:
+  api_keys:
+    - key: env:POKROV_API_KEY
+      profile: strict
+sanitization:
+  enabled: true
+  default_profile: strict
+"#;
+        let config: RuntimeConfig =
+            serde_yaml::from_str(raw).expect("config without token length must parse");
+        assert_eq!(config.sanitization.rehydration_token_hex_len, 16);
+
+        let explicit = format!("{raw}  rehydration_token_hex_len: 32\n");
+        let config: RuntimeConfig =
+            serde_yaml::from_str(&explicit).expect("explicit token length must parse");
+        assert_eq!(config.sanitization.rehydration_token_hex_len, 32);
     }
 
     #[test]

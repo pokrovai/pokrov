@@ -320,6 +320,8 @@ where
 
     let evaluator = if config.sanitization.enabled {
         let engine = SanitizationEngine::new(config.evaluator_config())
+            .map_err(BootstrapError::Sanitization)?
+            .with_token_hex_len(config.sanitization.rehydration_token_hex_len as usize)
             .map_err(BootstrapError::Sanitization)?;
 
         #[cfg(feature = "ner")]

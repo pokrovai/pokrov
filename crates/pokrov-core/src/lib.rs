@@ -111,6 +111,7 @@ pub struct SanitizationEngine {
     default_profile: String,
     profiles: Arc<BTreeMap<String, CompiledProfile>>,
     token_deriver: Option<TokenDeriver>,
+    token_hex_len: usize,
     #[cfg(feature = "ner")]
     ner: Option<Arc<NerAdapter>>,
     #[cfg(feature = "ner")]
@@ -175,6 +176,7 @@ impl SanitizationEngine {
             default_profile: config.default_profile,
             profiles: Arc::new(profiles),
             token_deriver,
+            token_hex_len: rehydrate::DEFAULT_TOKEN_HEX_LEN,
             #[cfg(feature = "ner")]
             ner: None,
             #[cfg(feature = "ner")]
@@ -190,6 +192,18 @@ impl SanitizationEngine {
             #[cfg(feature = "ner")]
             ner_exclude_entity_patterns: Vec::new(),
         })
+    }
+
+    /// Sets the lowercase-hex body length of minted tokens. Fails closed when
+    /// `len` is outside `8..=64`, in release builds as well.
+    pub fn with_token_hex_len(mut self, len: usize) -> Result<Self, EvaluateError> {
+        if !(rehydrate::MIN_TOKEN_HEX_LEN..=rehydrate::MAX_TOKEN_HEX_LEN).contains(&len) {
+            return Err(EvaluateError::InvalidInput(
+                "sanitization.rehydration_token_hex_len must be within 8..=64".to_string(),
+            ));
+        }
+        self.token_hex_len = len;
+        Ok(self)
     }
 
     #[cfg(feature = "ner")]
@@ -652,7 +666,7 @@ impl SanitizationEngine {
             }
         }
 
-        let mut rehydration_map = RehydrationMap::new();
+        let mut rehydration_map = RehydrationMap::with_token_hex_len(self.token_hex_len);
         // Tokens are minted only when a request-scoped map outlives the call:
         // dry-run and map-discarding paths render the constant `[PKV_TOKEN]`
         // marker instead of emitting orphan tokens.

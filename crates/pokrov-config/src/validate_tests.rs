@@ -51,6 +51,7 @@ fn valid_config() -> RuntimeConfig {
             enabled: true,
             default_profile: "strict".to_string(),
             rehydration_key: None,
+            rehydration_token_hex_len: 16,
             profiles: SanitizationProfiles {
                 minimal: SanitizationProfile {
                     mode_default: EvaluationMode::Enforce,
@@ -253,6 +254,47 @@ fn rejects_pkv_token_rule_without_rehydration_key() {
         .expect_err("marker rule without key must fail closed");
 
     assert!(error.to_string().contains("sanitization.rehydration_key"));
+}
+
+#[test]
+fn enforces_rehydration_token_hex_len_range() {
+    for len in [0u8, 7, 65, 255] {
+        let mut config = valid_config();
+        config.sanitization.rehydration_token_hex_len = len;
+        let error = validate_runtime_config(&config, Path::new("config.yaml"))
+            .expect_err("out-of-range token body must fail validation");
+        assert!(
+            error.to_string().contains("sanitization.rehydration_token_hex_len"),
+            "length {len}: {error}"
+        );
+    }
+    for len in [8u8, 16, 64] {
+        let mut config = valid_config();
+        config.sanitization.rehydration_token_hex_len = len;
+        validate_runtime_config(&config, Path::new("config.yaml"))
+            .unwrap_or_else(|error| panic!("length {len} must be valid: {error}"));
+    }
+
+    // The value domain is enforced independently of the enable switch: a
+    // disabled engine must not accept a length that would panic later.
+    for len in [0u8, 7, 65, 255] {
+        let mut config = valid_config();
+        config.sanitization.enabled = false;
+        config.sanitization.rehydration_token_hex_len = len;
+        let error = validate_runtime_config(&config, Path::new("config.yaml"))
+            .expect_err("out-of-range token body must fail validation when disabled");
+        assert!(
+            error.to_string().contains("sanitization.rehydration_token_hex_len"),
+            "disabled length {len}: {error}"
+        );
+    }
+    for len in [8u8, 16, 64] {
+        let mut config = valid_config();
+        config.sanitization.enabled = false;
+        config.sanitization.rehydration_token_hex_len = len;
+        validate_runtime_config(&config, Path::new("config.yaml"))
+            .unwrap_or_else(|error| panic!("disabled length {len} must be valid: {error}"));
+    }
 }
 
 #[test]

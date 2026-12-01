@@ -19,8 +19,8 @@ use super::sse_tool_argument_test_support::{
 #[tokio::test]
 async fn live_tool_arguments_arrive_before_upstream_completion() {
     let token = token_for(TOOL_FRAGMENT);
-    let (head, remaining) = token.split_at(20);
-    let (mid, tail) = remaining.split_at(30);
+    let (head, remaining) = token.split_at(8);
+    let (mid, tail) = remaining.split_at(8);
 
     let safe_prefix = "{\"query\":\"refactor ";
     let first_event = tool_arguments_event(&format!("{safe_prefix}{head}"));
@@ -117,8 +117,8 @@ async fn live_tool_arguments_arrive_before_upstream_completion() {
 #[tokio::test]
 async fn live_tool_suffix_precedes_done_eof_and_abort() {
     let token = token_for(TOOL_FRAGMENT);
-    let (head, remaining) = token.split_at(20);
-    let (mid, tail) = remaining.split_at(30);
+    let (head, remaining) = token.split_at(8);
+    let (mid, tail) = remaining.split_at(8);
     let safe_prefix = "{\"query\":\"refactor ";
     let first_event = tool_arguments_event(&format!("{safe_prefix}{head}"));
     let mid_event = tool_arguments_event(mid);
@@ -287,7 +287,7 @@ async fn live_tool_argument_no_eligible_token_preserves_frames() {
 #[tokio::test]
 async fn live_tool_argument_metrics_count_once_without_argument_data() {
     let token = token_for(TOOL_FRAGMENT);
-    let (head, tail) = token.split_at(24);
+    let (head, tail) = token.split_at(12);
     let restored_body = format!(
         "{}{}{}{}{DONE_EVENT}",
         tool_arguments_event("{\"query\":\"refactor "),
@@ -316,7 +316,7 @@ async fn live_tool_argument_metrics_count_once_without_argument_data() {
 
     // A strict prefix of the known token containing the full `__PKV_` marker
     // stays pending through `[DONE]` and is flushed literally exactly once.
-    let pending = &token[..40];
+    let pending = &token[..12];
     let unrestored_body = format!(
         "{}{DONE_EVENT}",
         tool_arguments_event(&format!("{{\"query\":\"refactor {pending}")),

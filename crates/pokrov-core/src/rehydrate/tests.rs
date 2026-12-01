@@ -2,7 +2,7 @@ use serde_json::json;
 
 use super::{
     hex_encode, rehydrate_text, rehydrate_value, RehydrationMap, SseStreamRehydrator, TokenDeriver,
-    TOKEN_BASE_LEN, TOKEN_PREFIX, TOKEN_SUFFIX,
+    DEFAULT_TOKEN_HEX_LEN, MAX_TOKEN_BYTES, TOKEN_PREFIX, TOKEN_SUFFIX,
 };
 
 fn deriver() -> TokenDeriver {
@@ -18,7 +18,8 @@ fn map_with(deriver: &TokenDeriver, fragments: &[&str]) -> RehydrationMap {
 }
 
 fn base_of(deriver: &TokenDeriver, fragment: &str) -> String {
-    format!("{TOKEN_PREFIX}{}{TOKEN_SUFFIX}", hex_encode(&deriver.digest_for(fragment)))
+    let digest = hex_encode(&deriver.digest_for(fragment));
+    format!("{TOKEN_PREFIX}{}{TOKEN_SUFFIX}", &digest[..DEFAULT_TOKEN_HEX_LEN])
 }
 
 #[test]
@@ -94,15 +95,33 @@ fn rehydrate_text_leaves_unknown_tokens_untouched() {
 }
 
 #[test]
-fn token_format_is_a_64_hex_digit_identifier_fragment() {
+fn default_token_is_a_16_hex_digit_identifier_fragment() {
     let deriver = deriver();
     let mut map = RehydrationMap::new();
     let token = map.token_for(&deriver, "acme-corp");
     assert!(token.starts_with("__PKV_") && token.ends_with("__"));
-    assert_eq!(token.len(), TOKEN_BASE_LEN + TOKEN_SUFFIX.len());
+    assert_eq!(token, base_of(&deriver, "acme-corp"));
+    assert_eq!(token.len(), 24);
     assert!(token[TOKEN_PREFIX.len()..token.len() - TOKEN_SUFFIX.len()]
         .chars()
         .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase()));
+}
+
+#[test]
+fn configured_token_body_lengths_are_deterministic() {
+    let deriver = deriver();
+    let digest = hex_encode(&deriver.digest_for("acme-corp"));
+    for (len, token_len) in [(8, 16), (32, 40), (64, 72)] {
+        let mut map = RehydrationMap::with_token_hex_len(len);
+        let token = map.token_for(&deriver, "acme-corp");
+        assert_eq!(token, format!("{TOKEN_PREFIX}{}{TOKEN_SUFFIX}", &digest[..len]));
+        assert_eq!(token.len(), token_len);
+
+        // Same (key, fragment, length) mints the same token in any map.
+        let mut again = RehydrationMap::with_token_hex_len(len);
+        assert_eq!(again.token_for(&deriver, "acme-corp"), token);
+    }
+    assert_eq!(MAX_TOKEN_BYTES, 82);
 }
 
 #[test]
@@ -111,7 +130,7 @@ fn collision_suffix_assignment_is_deterministic_across_insertion_order() {
     let fragment = "collision-victim";
 
     // The base slot a fragment maps to is a pure function of its digest.
-    let base = format!("{TOKEN_PREFIX}{}{TOKEN_SUFFIX}", hex_encode(&deriver.digest_for(fragment)));
+    let base = base_of(&deriver, fragment);
     let suffix_l1 = super::collision_suffix(&deriver, fragment, 1);
     let suffixed =
         format!("{}_c{suffix_l1}{TOKEN_SUFFIX}", &base[..base.len() - TOKEN_SUFFIX.len()]);
@@ -273,4 +292,21 @@ fn rehydrate_text_scales_on_representative_payload() {
     assert!(report.restored > 10_000);
     // Generous bound for debug builds; real budget is P95 <= 50 ms total.
     assert!(elapsed < std::time::Duration::from_secs(2), "rehydration too slow: {elapsed:?}");
+}
+
+#[test]
+fn rehydrate_value_restores_a_unique_abbreviation() {
+    let deriver = deriver();
+    let map = map_with(&deriver, &["acme-corp"]);
+    let token = map.token_to_fragment.keys().next().expect("token exists");
+    let body = &token["__PKV_".len()..token.len() - TOKEN_SUFFIX.len()];
+    let marker = format!("__PKV_{}...__", &body[..6]);
+    let payload = json!({"a": marker, "nested": [format!("x{marker}y")]});
+
+    let (restored, report) = rehydrate_value(payload, &map);
+
+    assert_eq!(restored["a"], "acme-corp");
+    assert_eq!(restored["nested"][0], "xacme-corpy");
+    assert_eq!(report.restored, 2);
+    assert_eq!(report.unrestored, 0);
 }

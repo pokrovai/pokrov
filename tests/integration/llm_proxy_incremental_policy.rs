@@ -128,7 +128,7 @@ async fn live_frames_and_totals_match_the_buffered_policy_reference() {
     let token_a = token_for(FRAGMENT_A);
     let token_b = token_for(FRAGMENT_B);
     let token_c = token_for(FRAGMENT_C);
-    let split = 30;
+    let split = 12;
     let mut body = String::new();
     body.push_str(&content_event("allow start "));
     body.push_str(&content_event(&token_a[..split]));

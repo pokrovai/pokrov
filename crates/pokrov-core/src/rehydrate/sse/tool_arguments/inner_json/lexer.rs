@@ -3,7 +3,7 @@
 use super::super::{ArgumentDelta, ArgumentOutcome, MAX_INNER_DEPTH, MAX_PENDING_PREFIX};
 use super::emitter::{emit_literal, Emitter, MarkerCounter};
 use super::matching::{flush_run, scan, Tail};
-use crate::rehydrate::{RehydrateReport, RehydrationMap};
+use crate::rehydrate::{abbreviation, RehydrateReport, RehydrationMap};
 use std::borrow::Cow;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -146,16 +146,30 @@ impl ArgumentDeltaState {
     }
 
     /// Takes the trailing held prefix for a finishing field or stream flush.
-    /// The bytes were never emitted, so markers are counted exactly once.
-    pub(crate) fn take_pending(&mut self) -> Option<(String, u32)> {
+    /// The bytes were never emitted, so the normal restore pass runs over
+    /// them: a held complete abbreviation is restored instead of leaking
+    /// literally, and every marker is counted exactly once.
+    pub(crate) fn take_pending(
+        &mut self,
+        map: &RehydrationMap,
+    ) -> Option<(String, RehydrateReport)> {
         if self.prefix_len == 0 {
             return None;
         }
         let bytes = &self.prefix[..self.prefix_len as usize];
-        let text = std::str::from_utf8(bytes).expect("token prefix is ASCII").to_string();
-        let unrestored = self.counter.count(bytes);
+        let mut buf = Tail::new();
+        buf.extend(bytes);
+        let mut emit = Emitter::new(bytes, &[]);
+        let mut report = RehydrateReport::default();
+        // Reuse the literal-run flush: it restores exact tokens and accepted
+        // abbreviations, escapes each replacement as inner JSON string
+        // content, and counts visible markers once across the release
+        // boundary via the retained counter tail.
+        let mut counter = self.counter;
+        flush_run(map, &mut buf, &mut emit, &mut report, &mut counter);
+        self.counter = counter;
         self.prefix_len = 0;
-        Some((text, unrestored))
+        Some((emit.finish().into_owned(), report))
     }
 
     fn step(
@@ -420,7 +434,11 @@ impl ArgumentDeltaState {
             }
             let (matched, prefix) = scan(buf.as_slice(), map);
             if let Some((pos, len, original)) = matched {
-                if prefix.is_none_or(|h| pos <= h) {
+                // A complete abbreviation may still absorb its optional
+                // `__` suffix or be disproved by an adjacent underscore;
+                // the prefix hold owns it until the next byte decides.
+                let awaiting_suffix = abbreviation::hold_at(&buf.as_slice()[pos..], map);
+                if !awaiting_suffix && prefix.is_none_or(|h| pos <= h) {
                     emit_literal(&buf.as_slice()[..pos], emit, report, &mut self.counter);
                     emit.replace(original);
                     self.counter.reset();

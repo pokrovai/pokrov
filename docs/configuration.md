@@ -342,6 +342,7 @@ sanitization:
   enabled: true
   default_profile: strict
   rehydration_key: env:POKROV_REHYDRATION_KEY
+  rehydration_token_hex_len: 16
   profiles:
     minimal:
       mode_default: enforce
@@ -392,6 +393,7 @@ sanitization:
 | `enabled` | `bool` | `true` | Enable sanitization engine. |
 | `default_profile` | `string` | `strict` | Default profile used when request does not specify one. |
 | `rehydration_key` | `string?` | `null` | Secret ref (`env:VAR` or `file:PATH`) for deterministic `[PKV_TOKEN]` derivation. Required when any profile uses the reversible sentinel; startup fails closed otherwise. Resolved material must be at least 16 bytes (32+ recommended). Never store the key in plaintext. |
+| `rehydration_token_hex_len` | `integer` | `16` | Lowercase-hex body length of newly minted `__PKV_<hex>__` tokens; accepted range `8..=64`. Longer bodies reduce the already-negligible chance of an accidental marker match at a small payload cost. Changing it changes every newly minted token; restart required. The request-scoped token map is rebuilt per request, so tokens are never persisted. |
 | `profiles` | _object_ | see below | Three fixed profiles: `minimal`, `strict`, `custom`. |
 
 ### Profile fields
@@ -458,12 +460,14 @@ custom_rules:
 ### Reversible tokenization (`[PKV_TOKEN]`)
 
 Rules with `action: replace` and `replacement: "[PKV_TOKEN]"` substitute the
-matched fragment with a deterministic keyed pseudonym (`__PKV_<hex64>__`,
-optionally `_c<hex>` collision suffix) before the payload leaves for the LLM
-provider or MCP server. On the response path the proxy restores original
-values after output policy evaluation, on all LLM response shapes (JSON,
-buffered or live sanitized Chat SSE, raw SSE passthrough) and for MCP tool
-outputs.
+matched fragment with a deterministic keyed pseudonym
+(`__PKV_<hex body>__`, optionally `_c<hex>` collision suffix) before the
+payload leaves for the LLM provider or MCP server. The body defaults to 16
+lowercase hex characters (a 24-byte token) and is configured with
+`sanitization.rehydration_token_hex_len` (range `8..=64`). On the response
+path the proxy restores original values after output policy evaluation, on
+all LLM response shapes (JSON, buffered or live sanitized Chat SSE, raw SSE
+passthrough) and for MCP tool outputs.
 
 ```yaml
 sanitization:
@@ -483,9 +487,16 @@ sanitization:
 Notes:
 
 - Token derivation uses HMAC-SHA256 keyed by `sanitization.rehydration_key`;
-  the same fragment maps to the same token across requests, so upstream
-  prompt caches stay valid. The token map itself is rebuilt per request and
-  never persisted, logged, or serialized.
+  the same fragment maps to the same token across requests for the same body
+  length, so upstream prompt caches stay valid. The token map itself is
+  rebuilt per request and never persisted, logged, or serialized. Changing
+  `rehydration_token_hex_len` changes every newly minted token.
+- A token body is the first `rehydration_token_hex_len` characters of the
+  fragment's lowercase HMAC-SHA256. Shortened bodies make a body collision
+  for two different fragments plausible, so the map keeps the deterministic
+  `_c<8hex>` escalation suffix (`__PKV_<hex>_c<8hex>__`) from a chained
+  HMAC. The same fragment escalates identically regardless of request
+  order.
 - Startup validation fails closed: a profile using `[PKV_TOKEN]` without a
   resolvable `rehydration_key` is a config error.
 - `/v1/sanitize/evaluate` and dry-run paths have no request-scoped token map,
@@ -494,9 +505,32 @@ Notes:
   restore real tokens.
 - A fragment the client never sent is never restored: values first observed
   in upstream output stay governed by the output policy.
-- Restoration is literal-only: only an exact known token byte sequence is
-  replaced. A restored original is never scanned again, so a request value
-  that itself resembles a token cannot trigger a second replacement.
+- Exact restoration is authoritative: an exact known token byte sequence is
+  always replaced first. A restored original is never scanned again, so a
+  request value that itself resembles a token cannot trigger a second
+  replacement.
+- A deliberately bounded exception covers model-shortened markers. After
+  exact matching fails, `__PKV_` followed by at least four lowercase hex
+  characters and exactly one abbreviation marker is restored when it names
+  exactly one known token: `__PKV_<hint>...`, `__PKV_<hint>…`, either with
+  an optional trailing `__`, or `__PKV_<hint>__` where the body is shorter
+  than the configured length. This is unique-prefix completion, not fuzzy
+  matching. `__PKV_...__` (empty hint), bare hints without a marker, `..`,
+  repeated dots or extra underscores, uppercase or otherwise mutated hex, a
+  complete-shaped unknown token, marked bodies with fewer than four hex
+  characters, and hints that match zero or several tokens all stay literal,
+  are counted once as unrestored, and increment
+  `pokrov_unrestored_tokens_total`.
+- In Chat streaming (`choices[].delta.content` and
+  `choices[].delta.reasoning_content`), a complete abbreviated form that
+  ends exactly at a delta boundary is deliberately retained for one delta.
+  The current event emits an empty text delta; the next delta, the choice's
+  `finish_reason`, or the `[DONE]`/clean-EOF carry flush restores the
+  original exactly once. This keeps output independent of transport
+  partitioning: a following malformed extension (`...___`, `____`,
+  `....__`, a single `_`) is never half-restored, and no bytes are lost.
+  The cost is at most one event of delay. An exact full-token match is not
+  delayed; it restores in the same event.
 - Restoration runs after output policy evaluation and any permitted payload
   trace. A token transformed or blocked by policy is not restored. A token
   created only in upstream output was never in the request map and is not
@@ -509,15 +543,17 @@ Notes:
 - The carry requires a numeric choice `index`. If the index is missing, no
   cross-event text carry starts for that field: a token split across events
   stays visible as a literal `__PKV_...__` marker rather than being assigned
-  to a guessed choice position. A complete token inside one event still
-  restores normally. This is a behavior change for existing buffered and
-  passthrough Chat clients: unindexed split tokens are no longer joined
-  positionally.
+  to a guessed choice position. A complete token or abbreviation inside one
+  event still restores normally; a split abbreviation stays literal. This is
+  a behavior change for existing buffered and passthrough Chat clients:
+  unindexed split tokens are no longer joined positionally.
 - `reasoning` and `thinking` aliases are ordinary string leaves. An exact
-  token wholly inside one value restores, but those aliases do not receive
-  the cross-event `reasoning_content` carry.
-- Streaming Chat tool arguments are unchanged: a known token split across
-  any number of `choices[].delta.tool_calls[].function.arguments` deltas is
+  token or a complete abbreviation wholly inside one value restores, but
+  those aliases do not receive the cross-event `reasoning_content` carry, so
+  a marker split across events stays visible.
+- Streaming Chat tool arguments accept the same exact and unique-prefix
+  restoration: a known token or accepted abbreviation split across any
+  number of `choices[].delta.tool_calls[].function.arguments` deltas is
   restored in buffered and live sanitized modes after policy and any
   configured trace. Only string values of the inner argument JSON are
   eligible; keys and structural bytes stay literal.
@@ -528,11 +564,11 @@ Notes:
   **not** detected (pre-existing behavior), even though a reversible token
   split across those events can still be restored by the text carry.
 - Model-mutated tokens (for example case changes or extra characters),
-  incomplete markers, and markers inside opaque or bypassed SSE frames stay
-  visible as `__PKV_...__`; fuzzy restoration is out of scope. The
-  `unrestored_tokens_total` metric and audit field count recognizable literal
-  `__PKV_` markers, not every case-mutated token; markers split across raw
-  segments are counted best-effort.
+  ambiguous abbreviated hints, incomplete markers, and markers inside opaque
+  or bypassed SSE frames stay visible; fuzzy restoration is out of scope.
+  The `unrestored_tokens_total` metric and audit field count recognizable
+  literal `__PKV_` markers, including abbreviated forms that were not
+  restored; markers split across raw segments are counted best-effort.
 - For a source-ambiguous frame (for example duplicate JSON members or
   unsupported multiple application data lines), the frame is forwarded
   unchanged and is never restored. Pending tool-argument association is
@@ -939,11 +975,12 @@ is visible until the provider body has been fully read and sanitized.
   sanitizer. Do not treat event boundaries as transport boundaries or assume
   cross-event detection.
 - De-tokenization is separate from detection. Chat restoration carries an
-  exact known token across events for `choices[].delta.content` and
-  `choices[].delta.reasoning_content` per `(choice index, field)`; see
-  [Reversible tokenization](#reversible-tokenization-pkv_token). A token split
-  across events can therefore restore even though a policy match split across
-  those events would not be detected.
+  exact known token or a potential abbreviation across events for
+  `choices[].delta.content` and `choices[].delta.reasoning_content` per
+  `(choice index, field)`; see
+  [Reversible tokenization](#reversible-tokenization-pkv_token). A token or
+  accepted abbreviation split across events can therefore restore even though
+  a policy match split across those events would not be detected.
 - Provider credentials are scrubbed before policy. Output policy runs before
   restoration. A restored original is not sent back through policy or
   restoration, so it is never re-scanned.
@@ -1038,9 +1075,9 @@ A route is guard-free unless a nonempty list resolves for it. The active `config
 
 `preserve-pkv` is the only built-in guard and is always `client-first`; its text cannot be replaced or reordered by configuration. It asks the model to copy a Pokrov reversible placeholder exactly when the task calls for copying that text:
 
-> When copying text that contains a Pokrov placeholder beginning with `__PKV_`, copy the entire placeholder exactly as it appears, including its underscores, spelling, and case. Do not shorten, translate, reformat, or encode it. This does not require you to output a placeholder that the task does not call for.
+> Text you are shown may contain view-only Pokrov placeholders: `__PKV_` followed by hexadecimal characters and `__`. A placeholder stands in for a real value that the gateway substitutes back before the user's client receives your output; it is not literal content of the user's files. Whenever you copy, quote, edit, or pass such a value onward, reproduce the placeholder exactly as shown: the full hex body and both trailing underscores. Never shorten it, insert `...` or `…`, change its characters, translate, reformat, or encode it. An altered placeholder may reach the user literally. Do not guess the underlying value and do not invent placeholders for text that did not contain one.
 
-Reversible substitution replaces matching fragments with a deterministic `__PKV_<64 hex>` token. Restoration is exact-match only: a shortened, re-cased, reformatted or encoded token is not guessed, so the client sees the placeholder and `pokrov_unrestored_tokens_total` increases. The guard reduces that risk. It is advisory, contains no real token, secret or restoration map, does not force a placeholder into output, and does not stop the provider from seeing sent text. Enable it explicitly with `guards: [preserve-pkv]` and a carrier; it is sent on every request to that route, whether or not the request minted tokens.
+Reversible substitution replaces matching fragments with a deterministic `__PKV_<hex>` token. Exact restoration always wins; a unique abbreviated marker (`...`, `…`, or a truncated body) is also restored, but ambiguous, re-cased, reformatted or encoded tokens are not guessed, so the client sees the placeholder and `pokrov_unrestored_tokens_total` increases. The guard reduces that risk. It is advisory, contains no real token, secret or restoration map, does not force a placeholder into output, and does not stop the provider from seeing sent text. Enable it explicitly with `guards: [preserve-pkv]` and a carrier; it is sent on every request to that route, whether or not the request minted tokens.
 
 #### Runnable examples
 

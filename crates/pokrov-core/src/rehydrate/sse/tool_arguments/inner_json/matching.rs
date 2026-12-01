@@ -2,12 +2,13 @@
 
 use super::emitter::{emit_literal, Emitter, MarkerCounter};
 use crate::rehydrate::{
-    is_proper_token_prefix, RehydrateReport, RehydrationMap, TOKEN_BASE_LEN, TOKEN_PREFIX,
+    abbreviation, is_proper_token_prefix, RehydrateReport, RehydrationMap, TOKEN_PREFIX,
 };
 
 use super::super::MAX_TOKEN_BYTES;
 
-/// Transient matcher buffer: one token plus headroom for overlapping starts.
+/// Transient matcher buffer: the widest collision token plus headroom for
+/// overlapping starts. A `__PKV_<64 hex>...__` abbreviation is 75 bytes.
 const TAIL_CAP: usize = MAX_TOKEN_BYTES + 8;
 
 /// Restores every complete token in a confirmed literal run, then emits the
@@ -89,11 +90,15 @@ pub(super) fn scan<'m>(
             continue;
         }
         let tail = &buf[idx..];
-        if tail.len() < TOKEN_BASE_LEN || !tail.starts_with(TOKEN_PREFIX.as_bytes()) {
+        if !tail.starts_with(TOKEN_PREFIX.as_bytes()) {
             continue;
         }
         if let Some((token, original)) = map.longest_match_at(tail) {
             matched = Some((idx, token.len(), original));
+            break;
+        }
+        if let Some(restored) = abbreviation::restore_at(tail, map) {
+            matched = Some((idx, restored.consumed, restored.original));
             break;
         }
     }
@@ -106,7 +111,8 @@ pub(super) fn scan<'m>(
         let is_prefix = if tail.len() < TOKEN_PREFIX.len() {
             TOKEN_PREFIX.as_bytes().starts_with(tail)
         } else {
-            tail.starts_with(TOKEN_PREFIX.as_bytes()) && is_proper_token_prefix(tail, map)
+            tail.starts_with(TOKEN_PREFIX.as_bytes())
+                && (is_proper_token_prefix(tail, map) || abbreviation::hold_at(tail, map))
         };
         if is_prefix {
             prefix = Some(idx);
