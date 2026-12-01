@@ -55,7 +55,7 @@ jobs:
             os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
           - name: macos-arm64
-            os: macos-15
+            os: macos-14
             target: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@v5
@@ -89,19 +89,12 @@ jobs:
           path: dist/*.tar.gz*
           if-no-files-found: error
 
-  # Prebuilt menu bar helper so target Macs do not need clang or the Xcode
-  # command line tools. The ad-hoc signature keeps the bundle launchable; the
-  # installer strips the download quarantine attribute before loading it.
-  menubar:
-    needs: verify
-    runs-on: macos-15
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ inputs.tag || github.sha }}
-      - name: Build app bundle
+      # The macOS matrix job also builds the menu bar helper so a release
+      # needs one hosted macOS runner acquisition instead of two. The
+      # ad-hoc signature keeps the bundle launchable; the installer strips
+      # the download quarantine attribute before loading it.
+      - name: Build menu bar app bundle
+        if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
@@ -113,7 +106,8 @@ jobs:
           cp macos/PokrovMenuBar/Info.plist "$app/Contents/Info.plist"
           plutil -lint "$app/Contents/Info.plist"
           codesign --force --sign - "$app"
-      - name: Package artifact
+      - name: Package menu bar artifact
+        if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
@@ -121,6 +115,7 @@ jobs:
           ditto -c -k --keepParent "dist/PokrovMenuBar.app" "dist/$pkg.zip"
           (cd dist && shasum -a 256 "$pkg.zip" > "$pkg.zip.sha256")
       - uses: actions/upload-artifact@v4
+        if: runner.os == 'macOS'
         with:
           name: bin-macos-menubar
           path: dist/*.zip*
@@ -167,7 +162,7 @@ jobs:
           cache-to: type=gha,mode=max
 
   release:
-    needs: [binaries, menubar]
+    needs: [binaries]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
