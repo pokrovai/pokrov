@@ -132,7 +132,9 @@ sanitization:
         #   enabled: true
 
 ner:
-  enabled: true
+  # NER models are not bundled in the released container image. Mount a model
+  # directory at /app/models and enable NER when the models are available.
+  enabled: false
   default_language: ""
   execution: auto              # auto | sequential | parallel
   merge_strategy: union        # union | highest_score
@@ -164,7 +166,10 @@ ner:
 # `prompt-injection` runtime feature for provider.type=onnx; provider.type
 # static is a deterministic substring stub for pipeline tests only.
 prompt_injection:
-  enabled: true
+  # The ONNX detector is not bundled in the released container image and
+  # requires the `prompt-injection` runtime build feature. Enable it only when
+  # a model is mounted and the runtime provides that feature.
+  enabled: false
   provider:
     type: onnx
     model: hikmaai-mdeberta-v3-base-prompt-injection-multilingual

@@ -1,0 +1,15 @@
+# CI-only runtime smoke image: mirrors the final stage of Dockerfile, but
+# copies a prebuilt binary from the build context instead of a builder stage.
+FROM debian:trixie-slim
+
+RUN useradd --uid 10001 --create-home --shell /usr/sbin/nologin pokrov
+WORKDIR /app
+
+COPY pokrov-runtime /usr/local/bin/pokrov-runtime
+COPY pokrov.example.yaml /app/config/pokrov.yaml
+
+USER pokrov
+EXPOSE 8080
+
+ENTRYPOINT ["/usr/local/bin/pokrov-runtime"]
+CMD ["--config", "/app/config/pokrov.yaml"]

@@ -121,9 +121,75 @@ jobs:
           path: dist/*.zip*
           if-no-files-found: error
 
+  # Exports the pinned NER ONNX models into a separate archive with licenses.
+  # The container image ships without models; users mount this archive at
+  # /app/models and enable NER in their config.
+  ner-models:
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install export dependencies
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python -m pip install transformers onnx
+      - name: Export EN NER model
+        env:
+          MODEL_REVISION: d1a3e8f13f8c3566299d95fcfc9a8d2382a9affc
+        run: ./scripts/download-ner-model.sh dslim/bert-base-NER models/bert-base-NER
+      - name: Export RU NER model
+        env:
+          MODEL_REVISION: b5bfb41d74e1d0faa24457c7f5ebae834661b138
+        run: ./scripts/download-ner-model.sh r1char9/ner-rubert-tiny-news models/ner-rubert-tiny-news
+      - name: Package licensed model archive
+        run: |
+          set -euo pipefail
+          pkg="pokrov-ner-models-${RELEASE_TAG}"
+          stage="dist/${pkg}"
+          mkdir -p "$stage/models" "$stage/LICENSES"
+          cp -R models/bert-base-NER "$stage/models/"
+          cp -R models/ner-rubert-tiny-news "$stage/models/"
+          cp licenses/*.txt "$stage/LICENSES/"
+          cp licenses/ATTRIBUTION.md "$stage/"
+          timestamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          torch_version="$(python -c 'import torch; print(torch.__version__)')"
+          transformers_version="$(python -c 'import transformers; print(transformers.__version__)')"
+          cat > "$stage/PROVENANCE.md" <<EOF
+          # NER model archive provenance
+
+          - Archive: \`${pkg}\`
+          - Exported at: \`${timestamp}\`
+          - EN model: \`dslim/bert-base-NER\` at \`d1a3e8f13f8c3566299d95fcfc9a8d2382a9affc\`
+          - RU model: \`r1char9/ner-rubert-tiny-news\` at \`b5bfb41d74e1d0faa24457c7f5ebae834661b138\`
+          - torch: \`${torch_version}\`
+          - transformers: \`${transformers_version}\`
+          EOF
+          (
+            cd "$stage"
+            find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+          )
+          tar -C dist -czf "dist/${pkg}.tar.gz" "$pkg"
+          (cd dist && sha256sum "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256")
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ner-models
+          path: |
+            dist/pokrov-ner-models-*.tar.gz
+            dist/pokrov-ner-models-*.tar.gz.sha256
+          if-no-files-found: error
+
   # Pushes ghcr.io/<owner>/pokrov:<semver> and :latest on linux/amd64 only.
-  # The image still performs the NER model download and Rust build inside
-  # Docker, so it remains the slow job; arm64 is intentionally not published.
+  # The image is slim: it builds the runtime without bundling NER models, so
+  # model files are mounted at runtime. arm64 is intentionally not published.
   docker:
     needs: verify
     outputs:
@@ -162,7 +228,7 @@ jobs:
           cache-to: type=gha,mode=max
 
   release:
-    needs: [binaries]
+    needs: [binaries, ner-models]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -175,12 +241,17 @@ jobs:
           pattern: bin-*
           path: dist
           merge-multiple: true
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: ner-models
+          path: dist
+          merge-multiple: true
       - name: Generate release evidence scaffold
         run: |
           set -euo pipefail
           mkdir -p /tmp/rt
           tar -xzf "dist/pokrov-${RELEASE_TAG}-linux-amd64.tar.gz" -C /tmp/rt
-          artifacts=(dist/*.tar.gz)
+          artifacts=(dist/pokrov-${RELEASE_TAG}-*.tar.gz)
           cmd=(/tmp/rt/*/pokrov-runtime --release-evidence-output dist/release-evidence.json --release-id "$RELEASE_TAG")
           for f in "${artifacts[@]}"; do cmd+=(--artifact "$f"); done
           "${cmd[@]}"

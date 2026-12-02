@@ -25,7 +25,7 @@ const PERSON_NAME_FIELD_SUFFIXES: &[&str] = &[
     "/user/name",
 ];
 
-pub(super) const BUILTIN_RULES: [BuiltinRuleSpec; 23] = [
+pub(super) const BUILTIN_RULES: [BuiltinRuleSpec; 26] = [
     BuiltinRuleSpec {
         rule_id: "builtin.secrets.bearer_token",
         category: DetectionCategory::Secrets,
@@ -71,6 +71,36 @@ pub(super) const BUILTIN_RULES: [BuiltinRuleSpec; 23] = [
         category: DetectionCategory::Secrets,
         priority: 466,
         pattern: r"(?i)\bgh[pousr]_[a-z0-9]{20,}\b",
+        validator: DeterministicValidatorKind::None,
+        normalization: DeterministicNormalizationMode::Preserve,
+        deterministic_context: None,
+        field_gate: None,
+    },
+    BuiltinRuleSpec {
+        rule_id: "builtin.secrets.jwt",
+        category: DetectionCategory::Secrets,
+        priority: 467,
+        pattern: r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b",
+        validator: DeterministicValidatorKind::None,
+        normalization: DeterministicNormalizationMode::Preserve,
+        deterministic_context: None,
+        field_gate: None,
+    },
+    BuiltinRuleSpec {
+        rule_id: "builtin.secrets.aws_access_key_id",
+        category: DetectionCategory::Secrets,
+        priority: 464,
+        pattern: r"\b(?:AKIA|ASIA|ABIA|ACCA|AGPA|AIDA|AIPA|ANPA|ANVA|APKA|AROA|ASCA)[A-Z0-9]{16}\b",
+        validator: DeterministicValidatorKind::None,
+        normalization: DeterministicNormalizationMode::Preserve,
+        deterministic_context: None,
+        field_gate: None,
+    },
+    BuiltinRuleSpec {
+        rule_id: "builtin.secrets.pem_private_key",
+        category: DetectionCategory::Secrets,
+        priority: 463,
+        pattern: r"(?s)-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----.*?-----END (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----",
         validator: DeterministicValidatorKind::None,
         normalization: DeterministicNormalizationMode::Preserve,
         deterministic_context: None,
