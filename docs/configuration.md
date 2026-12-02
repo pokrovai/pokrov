@@ -710,6 +710,13 @@ ner:
 
 Requires the `ner` feature flag: `cargo run -p pokrov-runtime --features ner`.
 
+In released container images the `ner` feature is compiled in, but no models
+are bundled and the bundled config keeps `ner.enabled: false`. Download the
+`pokrov-ner-models-<tag>.tar.gz` release archive, mount its `models/` directory
+at `/app/models` read-only, and set `ner.enabled: true` in the config. The
+archive ships the model licenses under `LICENSES/` and `ATTRIBUTION.md`.
+Models load at startup, so restart the container after changing them.
+
 ### Multi-model execution
 
 The `execution` field controls how loaded NER models are invoked when processing a batch of texts.

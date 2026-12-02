@@ -3,9 +3,17 @@ set -euo pipefail
 
 usage() {
     cat <<'EOF'
-Usage: download-ner-model.sh [MODEL_ID [OUTPUT_DIR]]
+Usage: download-ner-model.sh [MODEL_ID [OUTPUT_DIR [REVISION]]]
 
 Download a single Hugging Face NER model and export it to ONNX format.
+
+Arguments:
+  MODEL_ID    Hugging Face model ID (default: dslim/bert-base-NER)
+  OUTPUT_DIR  Destination directory (default: models/<model-name>)
+  REVISION    Optional branch, tag, or commit SHA to pin the model revision
+
+Environment:
+  MODEL_REVISION  Default revision when REVISION is omitted (used by CI)
 
 Options:
   --all    Download all recommended models (EN + RU)
@@ -14,14 +22,20 @@ Examples:
   # Download a single model
   ./scripts/download-ner-model.sh dslim/bert-base-NER models/bert-base-NER
 
+  # Pin a model revision through the environment
+  MODEL_REVISION=<sha> ./scripts/download-ner-model.sh dslim/bert-base-NER models/bert-base-NER
+
+  # Pin a model revision through the third argument
+  ./scripts/download-ner-model.sh dslim/bert-base-NER models/bert-base-NER <sha>
+
   # Download all recommended models
   ./scripts/download-ner-model.sh --all
 
 Recommended models:
   EN: dslim/bert-base-NER   -> models/bert-base-NER/
-  RU: cointegrated/rubert-tiny2-ner -> models/ner-rubert-tiny-news/
+  RU: r1char9/ner-rubert-tiny-news -> models/ner-rubert-tiny-news/
 
-Dependencies: python3, torch, transformers, optimum
+Dependencies: python3, torch, transformers, onnx
 EOF
     exit "${1:-0}"
 }
@@ -33,9 +47,11 @@ fi
 export_model() {
     local model_name="$1"
     local out_dir="$2"
+    local revision="${3:-${MODEL_REVISION:-}}"
 
     echo "Downloading NER model: ${model_name}"
     echo "Output directory: ${out_dir}"
+    echo "Revision: ${revision:-default}"
 
     if ! command -v python3 &>/dev/null; then
         echo "ERROR: python3 is required for model conversion"
@@ -48,11 +64,14 @@ import torch, json, os
 
 model_name = '${model_name}'
 out_dir = '${out_dir}'
+revision = '${revision}' or None
 os.makedirs(out_dir, exist_ok=True)
 
 print(f'Loading tokenizer and model: {model_name}')
-tokenizer = AutoTokenizer.from_pretrained(model_name)
-model = AutoModelForTokenClassification.from_pretrained(model_name)
+if revision:
+    print(f'Pinned revision: {revision}')
+tokenizer = AutoTokenizer.from_pretrained(model_name, revision=revision)
+model = AutoModelForTokenClassification.from_pretrained(model_name, revision=revision)
 
 tokenizer.save_pretrained(out_dir)
 
@@ -76,6 +95,7 @@ if has_token_type_ids:
             'logits': {0: 'batch', 1: 'seq'},
         },
         opset_version=14,
+        dynamo=False,
     )
 else:
     torch.onnx.export(
@@ -90,6 +110,7 @@ else:
             'logits': {0: 'batch', 1: 'seq'},
         },
         opset_version=14,
+        dynamo=False,
     )
 
 config = {
@@ -118,7 +139,7 @@ if [[ "${1:-}" == "--all" ]]; then
     echo ""
     echo "============================================="
     echo ""
-    export_model "cointegrated/rubert-tiny2-ner" "models/ner-rubert-tiny-news"
+    export_model "r1char9/ner-rubert-tiny-news" "models/ner-rubert-tiny-news"
     echo ""
     echo "=== All models downloaded ==="
     exit 0
@@ -126,4 +147,4 @@ fi
 
 MODEL_NAME="${1:-dslim/bert-base-NER}"
 MODEL_DIR="${2:-models/$(basename "$MODEL_NAME" | tr '/' '-')}"
-export_model "$MODEL_NAME" "$MODEL_DIR"
+export_model "$MODEL_NAME" "$MODEL_DIR" "${3:-}"

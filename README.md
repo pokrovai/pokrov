@@ -197,7 +197,7 @@ Per `docs/PRD.md`, v1 intentionally excludes: A2A proxy, RBAC/IAM, SIEM export, 
 - Provider credential for upstream LLM calls (for example `OPENAI_API_KEY` in `static` mode).
 - Optional NER setup only if you enable `--features ner`:
   - Python 3 + `pip`.
-  - `torch`, `transformers`, `optimum` to export/download ONNX model assets.
+  - `torch`, `transformers`, `onnx` to export/download ONNX model assets.
 
 ## Quick Start (Local)
 
@@ -207,7 +207,8 @@ export OPENAI_API_KEY='provider-dev-key'
 cargo run -p pokrov-runtime -- --config ./config/pokrov.example.yaml
 ```
 
-With NER enabled:
+With the NER feature compiled in (and NER enabled in the config as described
+below):
 
 ```bash
 cargo run -p pokrov-runtime --features ner -- --config ./config/pokrov.example.yaml
@@ -337,7 +338,7 @@ builtin/deterministic detectors and go through the same overlap resolution and p
 ### Prerequisites
 
 ```bash
-pip install torch transformers optimum
+pip install torch transformers onnx
 ```
 
 ### Download Models
@@ -348,12 +349,16 @@ Download both recommended models:
 ./scripts/download-ner-model.sh --all
 ```
 
-Or download a single model:
+Or download a single model. Pass a pinned revision through `MODEL_REVISION` or
+as the third argument to make the export reproducible:
 
 ```bash
-./scripts/download-ner-model.sh dslim/bert-base-NER models/bert-base-NER
+MODEL_REVISION=<sha> ./scripts/download-ner-model.sh dslim/bert-base-NER models/bert-base-NER
+./scripts/download-ner-model.sh dslim/bert-base-NER models/bert-base-NER <sha>
 ./scripts/download-ner-model.sh r1char9/ner-rubert-tiny-news models/ner-rubert-tiny-news
 ```
+
+`--all` downloads the EN model and `r1char9/ner-rubert-tiny-news` for RU.
 
 Default model locations:
 
@@ -415,6 +420,8 @@ sanitization:
 | `sanitization.profiles.<name>.ner_enabled` | Per-profile toggle — must be `true` for NER to run on that profile |
 
 ### Running with NER
+
+Set `ner.enabled: true` in the config, then:
 
 ```bash
 export POKROV_API_KEY='dev-runtime-key'
@@ -533,6 +540,10 @@ The `ner.profiles` section controls which entity types each sanitization profile
 
 ## Container Run
 
+The published image is slim: the runtime is built with the `ner` feature, but
+no NER models are bundled and NER is disabled in the bundled config. The image
+starts without models.
+
 ```bash
 docker build -t pokrov-runtime:latest .
 docker run --rm -p 8080:8080 \
@@ -541,20 +552,36 @@ docker run --rm -p 8080:8080 \
   pokrov-runtime:latest
 ```
 
-Container build args for NER models:
+### Enable NER with mounted models
 
-- Use local pre-converted models only (skip network download in Docker build):
-
-```bash
-docker build -t pokrov-runtime:latest --build-arg SKIP_NER_DOWNLOAD=true .
-```
-
-- Override RU model source used when `models/ner-rubert-tiny-news/` is missing:
+Download and extract the model archive from a release:
 
 ```bash
-docker build -t pokrov-runtime:latest \
-  --build-arg RU_NER_MODEL_ID=r1char9/ner-rubert-tiny-news .
+tag=<release-tag>
+curl -LO "https://github.com/pokrovai/pokrov/releases/download/${tag}/pokrov-ner-models-${tag}.tar.gz"
+tar -xzf "pokrov-ner-models-${tag}.tar.gz"
 ```
+
+The archive contains `models/bert-base-NER`, `models/ner-rubert-tiny-news`,
+`LICENSES/`, and `ATTRIBUTION.md`.
+
+Mount the extracted models at `/app/models` and use a config with
+`ner.enabled: true` (mount it over `/app/config/pokrov.yaml`, or pass
+`--config <path>` after the image name):
+
+```bash
+docker run --rm -p 8080:8080 \
+  -e POKROV_API_KEY='dev-runtime-key' \
+  -v "$PWD/pokrov-ner-models-${tag}/models:/app/models:ro" \
+  -v "$PWD/pokrov.yaml:/app/config/pokrov.yaml:ro" \
+  pokrov-runtime:latest
+```
+
+The default model paths (`./models/...`) resolve from `/app`. The container
+runs as UID 10001, so the mounted files only need to be readable by that user.
+Models are loaded once at startup; restart the container after changing them.
+Model licenses are included in the archive so they can be redistributed with
+the models.
 
 ## OpenCode Setup with Pokrov
 
