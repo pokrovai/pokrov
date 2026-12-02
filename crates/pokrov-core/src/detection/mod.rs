@@ -9,6 +9,7 @@ pub(crate) use runtime_rules::detect_payload_with_output_budget;
 mod tests {
     use serde_json::json;
 
+    use crate::policy::resolve_overlaps;
     use crate::types::{
         CategoryActions, CustomRule, DetectionCategory, DeterministicContextPolicy,
         DeterministicNormalizationMode, DeterministicRuleKind, DeterministicRuleMetadata,
@@ -242,6 +243,118 @@ mod tests {
             hits.iter().any(|hit| hit.rule_id == "builtin.secrets.bearer_token"),
             "bearer JWT token should be detected by bearer-token secret rule"
         );
+    }
+
+    #[test]
+    fn detects_standalone_jwt_and_rejects_two_segment_tokens() {
+        let profile = strict_profile();
+        let custom = compile_custom_rules(&profile).expect("rules should compile");
+        let token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let content = format!("session credential {token}");
+        let payload = json!({"content": content});
+
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
+        let jwt_hit = hits
+            .iter()
+            .find(|hit| hit.rule_id == "builtin.secrets.jwt")
+            .expect("standalone JWT should be detected");
+        assert_eq!(&content[jwt_hit.start..jwt_hit.end], token);
+
+        let two_segment = json!({
+            "content": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0"
+        });
+        let two_segment_hits = detect_payload(&two_segment, &profile, &custom, &[]).hits;
+        assert!(
+            !two_segment_hits.iter().any(|hit| hit.rule_id == "builtin.secrets.jwt"),
+            "two-segment JWT-like text must not match the three-segment JWT rule"
+        );
+    }
+
+    #[test]
+    fn bearer_jwt_overlap_prefers_bearer_token_rule() {
+        let profile = strict_profile();
+        let custom = compile_custom_rules(&profile).expect("rules should compile");
+        let payload = json!({
+            "content": "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0In0.sgnature1234567890"
+        });
+
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
+        let spans = resolve_overlaps(&hits);
+
+        let winner = spans
+            .iter()
+            .find(|span| span.winning_rule_id == "builtin.secrets.bearer_token")
+            .expect("bearer token rule should win the overlapping span");
+        assert!(
+            winner.suppressed_rule_ids.iter().any(|rule_id| rule_id == "builtin.secrets.jwt"),
+            "JWT rule should be suppressed by the higher-priority bearer rule: {winner:?}"
+        );
+        assert!(
+            !spans.iter().any(|span| span.winning_rule_id == "builtin.secrets.jwt"),
+            "JWT rule must not win when it is part of a bearer credential"
+        );
+    }
+
+    #[test]
+    fn detects_known_aws_access_key_ids_and_rejects_malformed_shapes() {
+        let profile = strict_profile();
+        let custom = compile_custom_rules(&profile).expect("rules should compile");
+        let payload = json!({"content": "credential AKIAIOSFODNN7EXAMPLE leaked"});
+
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
+        assert!(
+            hits.iter().any(|hit| hit.rule_id == "builtin.secrets.aws_access_key_id"),
+            "known AWS access key prefix with a 16-character body should be detected"
+        );
+
+        for candidate in ["BKIAIOSFODNN7EXAMPLE", "AKIAIOSFODNN7EXAMPL", "AKIAIOSFODNN7EXAMPLEX"] {
+            let payload = json!({"content": format!("credential {candidate} leaked")});
+            let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
+            assert!(
+                !hits.iter().any(|hit| hit.rule_id == "builtin.secrets.aws_access_key_id"),
+                "malformed AWS access key candidate must not match: {candidate}"
+            );
+        }
+    }
+
+    #[test]
+    fn detects_complete_pem_private_key_blocks_only() {
+        let profile = strict_profile();
+        let custom = compile_custom_rules(&profile).expect("rules should compile");
+        let pem = concat!(
+            "-----BEGIN RSA PRIVATE KEY-----\n",
+            "MIIEpAIBAAKCAQEA1234567890abcdefghijklmnopqrstuvwxyzABCD\n",
+            "-----END RSA PRIVATE KEY-----"
+        );
+        let content = format!("credentials:\n{pem}\nDone");
+        let payload = json!({"content": content});
+
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
+        let pem_hit = hits
+            .iter()
+            .find(|hit| hit.rule_id == "builtin.secrets.pem_private_key")
+            .expect("complete PEM private key block should be detected");
+        assert_eq!(&content[pem_hit.start..pem_hit.end], pem);
+        assert_eq!(pem_hit.json_pointer, "/content");
+
+        let truncated = "credentials:\n-----BEGIN PRIVATE KEY-----\nMIIEpAIBAAKCAQEA1234567890\n";
+        let truncated_hits =
+            detect_payload(&json!({"content": truncated}), &profile, &custom, &[]).hits;
+        assert!(
+            !truncated_hits.iter().any(|hit| hit.rule_id == "builtin.secrets.pem_private_key"),
+            "truncated PEM without an END line must not match"
+        );
+
+        for block in [
+            "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END PUBLIC KEY-----",
+            "-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIJAO0\n-----END CERTIFICATE-----",
+        ] {
+            let hits = detect_payload(&json!({"content": block}), &profile, &custom, &[]).hits;
+            assert!(
+                !hits.iter().any(|hit| hit.rule_id == "builtin.secrets.pem_private_key"),
+                "non-private-key PEM block must not match: {block}"
+            );
+        }
     }
 
     #[test]

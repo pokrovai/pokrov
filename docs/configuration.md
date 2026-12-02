@@ -427,6 +427,19 @@ tokens and are restored in client responses. Use `disabled_builtin_rules` to
 exclude detectors whose matches must stay untouched, for example
 `builtin.pii.domain` and `builtin.pii.url` when tooling needs intact URLs.
 
+### Secret built-in detectors
+
+| Rule ID | Matches |
+|---------|---------|
+| `builtin.secrets.jwt` | Standalone JWT with three base64url segments and a header starting with `eyJ`. |
+| `builtin.secrets.aws_access_key_id` | AWS access key ID with a standard prefix (`AKIA`, `ASIA`, `AROA`, and similar) followed by 16 uppercase alphanumeric characters. |
+| `builtin.secrets.pem_private_key` | Complete PEM private-key block from `-----BEGIN ... PRIVATE KEY-----` through an `-----END ... PRIVATE KEY-----` line, including RSA, EC, DSA, OpenSSH, and encrypted variants. |
+
+Their actions come from `categories.secrets`; disable individual detectors
+with `disabled_builtin_rules`. A standalone AWS secret access key is not
+detected. PEM detection requires the complete block: a truncated key without
+an END line does not match.
+
 Tokenizing a hostname inside a URL preserves the scheme, port, and path, but
 the upstream model sees an opaque, unresolvable host. It can copy or emit that
 URL, and the client response restores the real host, but it cannot resolve the

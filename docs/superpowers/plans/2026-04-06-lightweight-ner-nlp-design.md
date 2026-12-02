@@ -7,7 +7,7 @@
 
 ## Context
 
-Pokrov's detection engine is regex-first: 22 builtin rules, deterministic recognizers, context scoring, field-gating, and Luhn validation. This covers structured patterns (emails, phones, credit cards, tokens, addresses) well but cannot detect arbitrary person or organization names in free-form text.
+Pokrov's detection engine is regex-first: 26 builtin rules, deterministic recognizers, context scoring, field-gating, and Luhn validation. This covers structured patterns (emails, phones, credit cards, tokens, addresses) well but cannot detect arbitrary person or organization names in free-form text.
 
 Four entities are explicitly deferred in the entity pack:
 - `ml_person_name_parity` — broad person-name detection requires ML NER
