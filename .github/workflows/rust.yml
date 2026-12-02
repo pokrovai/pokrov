@@ -22,3 +22,38 @@ jobs:
       run: cargo test --verbose
     - name: Run prompt guard trace tests
       run: cargo test --locked -p pokrov-proxy-llm --features llm_payload_trace --lib prompt_guard_trace_suppresses_guarded_exchanges
+    - name: Container runtime smoke
+      shell: bash
+      run: |
+        set -euo pipefail
+        # The workspace root build does not build member binaries.
+        cargo build --locked -p pokrov-runtime
+        rm -rf .smoke
+        mkdir -p .smoke
+        cp target/debug/pokrov-runtime .smoke/pokrov-runtime
+        cp config/pokrov.example.yaml .smoke/pokrov.example.yaml
+        cp Dockerfile.smoke .smoke/Dockerfile
+        docker build -t pokrov:smoke .smoke
+        docker run -d --name pokrov-smoke -p 8080:8080 pokrov:smoke
+        trap 'docker rm -f pokrov-smoke >/dev/null 2>&1 || true' EXIT
+        ready=0
+        for _ in $(seq 1 30); do
+          if curl -fsS -m 2 http://127.0.0.1:8080/health >/dev/null 2>&1; then
+            ready=1
+            break
+          fi
+          sleep 1
+        done
+        if [ "$ready" -ne 1 ]; then
+          echo "runtime did not become healthy" >&2
+          docker logs pokrov-smoke >&2 || true
+          exit 1
+        fi
+        curl -fsS -m 2 http://127.0.0.1:8080/health
+        echo
+        if docker logs pokrov-smoke 2>&1 | grep -q '"level":"ERROR"'; then
+          echo "runtime logged an error during startup" >&2
+          docker logs pokrov-smoke >&2
+          exit 1
+        fi
+        docker logs pokrov-smoke 2>&1 | grep -q '"state":"ready"'
