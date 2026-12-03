@@ -1,14 +1,35 @@
 use serde_json::Value;
 
+/// Visits text-bearing string leaves in deterministic JSON-pointer order.
+///
+/// Base64 data URIs are opaque binary payloads and are not visited.
 pub fn visit_string_leaves(value: &Value, visitor: &mut dyn FnMut(&str, &str)) {
     let mut pointer = String::new();
     visit_recursive(value, &mut pointer, visitor);
 }
 
-/// Concatenates every string leaf into one newline-joined text block.
-/// Whole-text classifiers (e.g. prompt injection) consume content as data
-/// regardless of field boundaries, so leaf order is preserved verbatim.
-/// Sums the byte lengths of all string leaves without building JSON pointers.
+/// True for base64 data URIs.
+///
+/// The bytes after the comma are binary data encoded as text. Rewriting any
+/// match inside them would invalidate the encoding and break upstream decoding
+/// of images, audio, and file inputs, so detection and transformation must
+/// treat the whole leaf as opaque.
+fn is_base64_data_uri(text: &str) -> bool {
+    let Some(scheme) = text.get(..5) else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("data:") {
+        return false;
+    }
+    let rest = &text[5..];
+    let Some(comma) = rest.find(',') else {
+        return false;
+    };
+    rest[..comma].split(';').any(|parameter| parameter.eq_ignore_ascii_case("base64"))
+}
+
+/// Sums the byte lengths of all string leaves, including opaque base64 data
+/// URIs, without building JSON pointers.
 pub(crate) fn string_leaf_bytes(value: &Value) -> usize {
     match value {
         Value::String(text) => text.len(),
@@ -22,6 +43,10 @@ pub(crate) fn string_leaf_bytes(value: &Value) -> usize {
     }
 }
 
+/// Concatenates every text-bearing string leaf into one newline-joined block.
+/// Whole-text classifiers (e.g. prompt injection) consume content as data
+/// regardless of field boundaries, so leaf order is preserved verbatim.
+/// Base64 data URIs are skipped because their encoded bytes are opaque.
 pub fn collect_string_leaves_text(value: &Value) -> String {
     let mut out = String::new();
     visit_string_leaves(value, &mut |_, text| {
@@ -33,6 +58,9 @@ pub fn collect_string_leaves_text(value: &Value) -> String {
     out
 }
 
+/// Maps text-bearing string leaves, preserving JSON shape.
+///
+/// Base64 data URIs are copied unchanged; they are never passed to `mapper`.
 pub fn map_string_leaves(
     value: &Value,
     mapper: &mut dyn FnMut(&str, &str) -> String,
@@ -45,7 +73,11 @@ pub fn map_string_leaves(
 
 fn visit_recursive(value: &Value, pointer: &mut String, visitor: &mut dyn FnMut(&str, &str)) {
     match value {
-        Value::String(text) => visitor(pointer, text),
+        Value::String(text) => {
+            if !is_base64_data_uri(text) {
+                visitor(pointer, text);
+            }
+        }
         Value::Array(items) => {
             for (idx, item) in items.iter().enumerate() {
                 let base_len = pointer.len();
@@ -73,6 +105,7 @@ fn map_recursive(
     transformed_fields: &mut u32,
 ) -> Value {
     match value {
+        Value::String(text) if is_base64_data_uri(text) => value.clone(),
         Value::String(text) => {
             let transformed = mapper(pointer, text);
             if transformed != *text {
@@ -153,5 +186,44 @@ mod tests {
         visit_string_leaves(&input, &mut |pointer, _| seen.push(pointer.to_string()));
 
         assert_eq!(seen, vec!["/messages/0/content", "/messages/1/content"]);
+    }
+
+    #[test]
+    fn skips_base64_data_uri_leaves() {
+        let data_uri = "data:image/png;base64,AAAAsbereUeoAAA=";
+        let input = json!({
+            "messages": [{
+                "content": [
+                    {"type": "text", "text": "sber office"},
+                    {"type": "image_url", "image_url": {"url": data_uri}}
+                ],
+                "role": "user"
+            }],
+            "note": "sber",
+            "text_uri": "data:text/plain,sber"
+        });
+        let mut seen = Vec::new();
+
+        visit_string_leaves(&input, &mut |pointer, _| seen.push(pointer.to_string()));
+
+        assert_eq!(
+            seen,
+            vec![
+                "/messages/0/content/0/text",
+                "/messages/0/content/0/type",
+                "/messages/0/content/1/type",
+                "/messages/0/role",
+                "/note",
+                "/text_uri",
+            ]
+        );
+
+        let (mapped, transformed_fields) =
+            map_string_leaves(&input, &mut |_ptr, text| format!("***{text}***"));
+
+        assert_eq!(mapped["messages"][0]["content"][1]["image_url"]["url"], data_uri);
+        assert_eq!(mapped["text_uri"], "***data:text/plain,sber***");
+        assert_eq!(mapped["note"], "***sber***");
+        assert_eq!(transformed_fields, 6);
     }
 }
