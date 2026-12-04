@@ -1100,4 +1100,37 @@ mod tests {
 
         assert_eq!(hits.len(), 2);
     }
+
+    #[test]
+    fn skips_base64_data_uri_leaves_for_detection() {
+        let mut profile = strict_profile();
+        profile.custom_rules.push(CustomRule {
+            rule_id: "custom.sber_marker".to_string(),
+            category: DetectionCategory::CorporateMarkers,
+            pattern: "(?i)(?:сбер|sber)".to_string(),
+            action: PolicyAction::Replace,
+            priority: 900,
+            replacement_template: None,
+            enabled: true,
+            deterministic: None,
+        });
+        let custom = compile_custom_rules(&profile).expect("rules should compile");
+        let payload = json!({
+            "messages": [{
+                "content": [
+                    {"type": "text", "text": "sber office"},
+                    {"type": "image_url", "image_url": {
+                        "url": "data:image/png;base64,AAAAsbereUeoAAA="
+                    }}
+                ]
+            }]
+        });
+
+        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
+
+        assert!(hits.iter().all(|hit| !hit.json_pointer.contains("image_url")));
+        assert!(hits.iter().any(|hit| {
+            hit.rule_id == "custom.sber_marker" && hit.json_pointer == "/messages/0/content/0/text"
+        }));
+    }
 }

@@ -349,4 +349,27 @@ mod tests {
             .expect("pkg should exist");
         assert_eq!(text, "[PKV_TOKEN]");
     }
+
+    #[test]
+    fn leaves_base64_data_uri_untouched_even_with_span() {
+        let data_uri = "data:image/png;base64,AAAAsbereUeoAAA=";
+        let payload = json!({"image_url": {"url": data_uri}});
+        let start = data_uri.find("sber").expect("fixture must contain the match");
+        let spans = vec![ResolvedSpan {
+            json_pointer: "/image_url/url".to_string(),
+            start,
+            end: start + 4,
+            winning_rule_id: "custom.sber_marker".to_string(),
+            category: DetectionCategory::CorporateMarkers,
+            effective_action: PolicyAction::Replace,
+            priority: 1,
+            replacement_template: None,
+            suppressed_rule_ids: Vec::new(),
+        }];
+
+        let transformed = apply_transforms(&payload, &spans, PolicyAction::Replace, 4, None);
+
+        assert_eq!(transformed.sanitized_payload.as_ref(), Some(&payload));
+        assert_eq!(transformed.transformed_fields_count, 0);
+    }
 }
