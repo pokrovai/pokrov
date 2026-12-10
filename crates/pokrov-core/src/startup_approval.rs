@@ -31,10 +31,9 @@ impl SanitizationEngine {
     /// context and is not operator material, so role-only policy hits,
     /// transforms or blocks do not reject otherwise clean text. Content is
     /// rejected on a deterministic/custom/NER hit at its pointer, on a
-    /// transformed content leaf, on any degradation, or when truncation makes
-    /// the content scan unverifiable. Tokens are never minted, no request
-    /// allowlist additions apply and NER failures are not logged because this
-    /// path handles operator text, not request data.
+    /// transformed content leaf, or on any degradation. Tokens are never
+    /// minted, no request allowlist additions apply and NER failures are not
+    /// logged because this path handles operator text, not request data.
     pub fn approve_startup_instruction(
         &self,
         profile_id: &str,
@@ -86,24 +85,7 @@ impl SanitizationEngine {
             None => !content_hit,
         };
 
-        // A zero hit cap can discard the first content match before it is
-        // retained, making an apparently clean content leaf unverifiable when
-        // truncation is reported. Reject that case; with a positive cap the
-        // first content match is always retained.
-        let max_hits_per_request = self
-            .profiles
-            .get(effective_profile_id)
-            .map(|profile| profile.profile.max_hits_per_request)
-            .unwrap_or(0);
-        let max_hits_per_request = usize::try_from(max_hits_per_request).unwrap_or(usize::MAX);
-        let content_scan_unverifiable = artifacts.hit_limit_reached
-            && !content_hit
-            && max_hits_per_request == 0;
-
-        let approved = !content_hit
-            && content_unchanged
-            && !artifacts.degraded.is_degraded
-            && !content_scan_unverifiable;
+        let approved = !content_hit && content_unchanged && !artifacts.degraded.is_degraded;
 
         Ok(if approved {
             StartupInstructionApproval::Approved

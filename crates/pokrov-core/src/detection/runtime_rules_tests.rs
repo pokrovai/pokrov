@@ -51,7 +51,7 @@ fn probe_rule(allowlist: Option<BTreeSet<String>>) -> CompiledCustomRule {
 }
 
 #[test]
-fn detection_hit_limit_reports_only_discarded_matches() {
+fn detection_hit_limit_coalesces_remaining_matches_into_tail_hits() {
     let qualified = json!({"probe": "QONE QTWO"});
 
     let completed = detect_payload(&qualified, &probe_profile(2), &[probe_rule(None)], &[]);
@@ -62,9 +62,12 @@ fn detection_hit_limit_reports_only_discarded_matches() {
     );
 
     let truncated = detect_payload(&qualified, &probe_profile(1), &[probe_rule(None)], &[]);
-    assert_eq!(truncated.hits.len(), 1);
+    assert_eq!(truncated.hits.len(), 2, "the remaining matches collapse into one tail hit");
     assert!(truncated.hit_limit_reached);
     assert_eq!(truncated.hits[0].start, 0, "the first qualifying match is retained");
+    assert_eq!(truncated.hits[0].end, 4);
+    assert_eq!(truncated.hits[1].start, 5, "the tail hit starts at the first unrecorded match");
+    assert_eq!(truncated.hits[1].end, "QONE QTWO".len(), "the tail hit reaches the leaf end");
 
     let filtered = json!({"probe": "QONE QSKIP"});
     let filtered_at_cap = detect_payload(
@@ -80,17 +83,66 @@ fn detection_hit_limit_reports_only_discarded_matches() {
     );
 
     let mixed = json!({"probe": "QONE QSKIP QTWO"});
-    let discarded_after_filter = detect_payload(
+    let coalesced_after_filter = detect_payload(
         &mixed,
         &probe_profile(1),
         &[probe_rule(Some(BTreeSet::from(["QSKIP".to_string()])))],
         &[],
     );
-    assert_eq!(discarded_after_filter.hits.len(), 1);
-    assert!(
-        discarded_after_filter.hit_limit_reached,
-        "the first discarded qualifying match after a filtered candidate reports truncation"
+    assert_eq!(coalesced_after_filter.hits.len(), 2);
+    assert!(coalesced_after_filter.hit_limit_reached);
+    assert_eq!(
+        coalesced_after_filter.hits[1].start, 11,
+        "the tail hit starts at the first qualifying match after filtered candidates"
     );
+    assert_eq!(coalesced_after_filter.hits[1].end, "QONE QSKIP QTWO".len());
+}
+
+#[test]
+fn detection_hit_limit_still_scans_later_leaves_with_tail_hits() {
+    let payload = json!({"a": "QONE QONE QONE", "b": "QTWO"});
+    let scan = detect_payload(&payload, &probe_profile(2), &[probe_rule(None)], &[]);
+
+    assert!(scan.hit_limit_reached);
+    assert_eq!(scan.hits.len(), 4);
+    assert_eq!(scan.hits[0].json_pointer, "/a");
+    assert_eq!((scan.hits[0].start, scan.hits[0].end), (0, 4));
+    assert_eq!(scan.hits[1].json_pointer, "/a");
+    assert_eq!((scan.hits[1].start, scan.hits[1].end), (5, 9));
+    assert_eq!(scan.hits[2].json_pointer, "/a");
+    assert_eq!(
+        (scan.hits[2].start, scan.hits[2].end),
+        (10, "QONE QONE QONE".len()),
+        "the first leaf coalesces its third match into a tail hit"
+    );
+    assert_eq!(
+        scan.hits[3].json_pointer, "/b",
+        "a later leaf must still be scanned after the cap is exhausted"
+    );
+    assert_eq!(
+        (scan.hits[3].start, scan.hits[3].end),
+        (0, 4),
+        "the later leaf's qualifying match becomes its own tail hit"
+    );
+}
+
+#[test]
+fn zero_hit_cap_retains_first_qualifying_match_as_tail_hit() {
+    // A zero cap must still retain the first qualifying match as a tail hit:
+    // startup approval relies on the content hit existing instead of being
+    // discarded before retention.
+    let payload = json!({"probe": "QONE QTWO"});
+
+    let scan = detect_payload(&payload, &probe_profile(0), &[probe_rule(None)], &[]);
+
+    assert_eq!(scan.hits.len(), 1);
+    assert!(scan.hit_limit_reached);
+    assert_eq!(
+        (scan.hits[0].start, scan.hits[0].end),
+        (0, 9),
+        "the tail hit must span from the first qualifying match to the leaf end"
+    );
+    assert_eq!(scan.hits[0].rule_id, "custom.probe");
 }
 
 #[test]

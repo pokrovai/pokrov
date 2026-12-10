@@ -34,8 +34,6 @@ mod support;
 #[cfg(test)]
 mod input_policy_tests;
 
-/// Bounded private reason for a qualifying match discarded at the shared cap.
-const BLOCK_REASON_DETECTION_HIT_LIMIT: &str = "detection_hit_limit";
 /// Bounded private reason for a required input evaluator that is not configured.
 const BLOCK_REASON_INPUT_POLICY_UNAVAILABLE: &str = "input_policy_unavailable";
 
@@ -213,8 +211,9 @@ impl LLMProxyHandler {
         let mut total_hits = 0u32;
         let mut sanitized_input = false;
         // Only a nonempty synthesized instruction or an explicit client
-        // `developer` message requires a complete input evaluation. Legacy
-        // requests keep their previous cap behavior.
+        // `developer` message requires a complete input evaluation: without
+        // an evaluator those requests must fail closed instead of passing
+        // through unsanitized.
         let requires_complete_input_policy = synthesized_instruction
             || envelope.messages.iter().any(|message| message.role == "developer");
         let mut sanitized_payload: Option<Value> = None;
@@ -241,7 +240,6 @@ impl LLMProxyHandler {
                         format!("failed to evaluate input policy: {error}"),
                     )
                 })?;
-            let hit_limit_reached = outcome.hit_limit_reached;
             rehydration_map = outcome.rehydration;
             let input_eval = outcome.result;
 
@@ -251,13 +249,8 @@ impl LLMProxyHandler {
 
             self.metrics.on_rule_hits(input_eval.decision.rule_hits_total);
             self.metrics.on_payload_transformed(input_eval.transform.transformed_fields_count);
-            // A request that needed a complete evaluation reports truncation
-            // even when the retained hits already block on their own.
-            let truncation_reason = (requires_complete_input_policy && hit_limit_reached)
-                .then_some(BLOCK_REASON_DETECTION_HIT_LIMIT);
-            if input_eval.transform.blocked || truncation_reason.is_some() {
+            if input_eval.transform.blocked {
                 input_blocked = true;
-                block_reason = truncation_reason;
             }
             if rehydration_map.spans_total() > 0 {
                 self.metrics.on_tokenized_spans(rehydration_map.spans_total());

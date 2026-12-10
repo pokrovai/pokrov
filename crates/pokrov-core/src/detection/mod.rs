@@ -1080,7 +1080,7 @@ mod tests {
     }
 
     #[test]
-    fn caps_hits_per_request_to_profile_limit() {
+    fn caps_fine_grained_hits_per_request_and_coalesces_the_remainder() {
         let mut profile = strict_profile();
         profile.max_hits_per_request = 2;
         profile.custom_rules = vec![CustomRule {
@@ -1096,9 +1096,12 @@ mod tests {
 
         let custom = compile_custom_rules(&profile).expect("rules should compile");
         let payload = json!({"content": "xxxx"});
-        let hits = detect_payload(&payload, &profile, &custom, &[]).hits;
+        let scan = detect_payload(&payload, &profile, &custom, &[]);
 
-        assert_eq!(hits.len(), 2);
+        // Two fine-grained hits plus one tail hit for the rest of the leaf.
+        assert_eq!(scan.hits.len(), 3);
+        assert!(scan.hit_limit_reached);
+        assert_eq!((scan.hits[2].start, scan.hits[2].end), (2, 4));
     }
 
     #[test]

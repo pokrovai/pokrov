@@ -220,8 +220,9 @@ impl fmt::Debug for RehydrationMap {
 pub struct EvaluateOutcome {
     pub result: EvaluateResult,
     pub rehydration: RehydrationMap,
-    /// True when the deterministic/custom detection pass discarded a
-    /// qualifying match because the shared profile hit cap was full.
+    /// True when the deterministic/custom detection pass exhausted the
+    /// shared profile's fine-grained hit cap and coalesced remaining
+    /// qualifying matches into tail hits.
     pub hit_limit_reached: bool,
 }
 

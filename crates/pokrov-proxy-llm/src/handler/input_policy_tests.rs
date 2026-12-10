@@ -95,11 +95,11 @@ fn handler(metrics: Arc<RuntimeMetricsRegistry>) -> LLMProxyHandler {
 }
 
 #[tokio::test]
-async fn truncation_reason_and_blocked_evaluation_count_once_when_block_also_retained() {
+async fn policy_block_counts_once_when_cap_coalesces_pii_alongside_secret_hit() {
     let metrics = Arc::new(RuntimeMetricsRegistry::default());
     let handler = handler(metrics.clone());
 
-    // The instruction retains a blocking secret hit and also discards a
+    // The instruction retains a blocking secret hit and also coalesces a
     // qualifying PII match at the shared cap.
     let result = handler
         .handle_responses(

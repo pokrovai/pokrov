@@ -123,15 +123,15 @@ fn startup_approval_accepts_role_truncation_after_content_scan() {
 }
 
 #[test]
-fn startup_approval_rejects_unverifiable_content_during_zero_cap_truncation() {
+fn startup_approval_accepts_zero_cap_role_hit_after_complete_content_scan() {
     let engine = engine_with_rule("^system$", PolicyAction::Block, 0);
-    // With a zero cap a discarded content match would leave no hit behind, so
-    // the content scan cannot be verified when truncation is reported.
+    // A zero cap coalesces the role match into a tail hit. The content leaf
+    // has no match of its own, so its scan remains complete and trusted.
     assert_eq!(
         engine
             .approve_startup_instruction("strict", "system", "clean operator material")
             .expect("approval should evaluate"),
-        StartupInstructionApproval::Rejected
+        StartupInstructionApproval::Approved
     );
 }
 

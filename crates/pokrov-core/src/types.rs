@@ -245,9 +245,10 @@ pub struct DetectionHit {
 
 /// Retained hits from one detection scan plus its cap completeness.
 ///
-/// `hit_limit_reached` is true only when a qualifying deterministic/custom
-/// match was discarded because the profile's shared cap was already full. An
-/// exact-cap scan with no discarded match is complete.
+/// `hit_limit_reached` is true when the profile's fine-grained hit cap was
+/// exhausted and at least one remaining qualifying fragment was coalesced
+/// into a tail hit. Coverage of qualifying fragments is still complete: the
+/// cap bounds fine-grained hits only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetectionScan {
     pub hits: Vec<DetectionHit>,

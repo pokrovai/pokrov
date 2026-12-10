@@ -145,7 +145,8 @@ pub fn compile_custom_rules(
         .collect()
 }
 /// Scans the payload once and returns the retained hits together with whether
-/// a qualifying match was discarded at the profile hit cap.
+/// the profile's fine-grained hit cap was exhausted and the remaining
+/// qualifying matches of a leaf were coalesced into single tail hits.
 pub fn detect_payload(
     payload: &Value,
     profile: &PolicyProfile,
@@ -187,13 +188,10 @@ pub(crate) fn detect_payload_with_output_budget(
         budget_exceeded: false,
     };
     visit_string_leaves(payload, &mut |json_pointer, text| {
-        if state.hit_limit_reached || state.budget_exceeded {
+        if state.budget_exceeded {
             return;
         }
         for rule in builtin_rules {
-            if state.hit_limit_reached {
-                break;
-            }
             if profile.disabled_builtin_rules.iter().any(|id| id == rule.rule_id) {
                 continue;
             }
@@ -210,9 +208,6 @@ pub(crate) fn detect_payload_with_output_budget(
             }
         }
         for rule in custom_rules {
-            if state.hit_limit_reached {
-                break;
-            }
             if emit_rule_matches(json_pointer, text, custom_rule_context(rule), &mut state)
                 .is_err()
             {
@@ -225,7 +220,7 @@ pub(crate) fn detect_payload_with_output_budget(
         tracing::warn!(
             profile_id = %profile.profile_id,
             max_hits_per_request = profile.max_hits_per_request,
-            "detection hit limit reached; remaining payload leaves were skipped"
+            "detection fine-grained hit budget exhausted; remaining qualifying matches were coalesced into tail hits"
         );
     }
     BudgetedDetectionScan {
@@ -283,9 +278,34 @@ fn emit_rule_matches(
             }
             priority = score.max(0) as u16;
         }
+        // The first qualifying match beyond the fine-grained cap is not
+        // recorded individually: one coalesced tail hit covers it and every
+        // later match of this rule in this leaf. Text before this match held
+        // no qualifying candidate for the rule, and other rules keep scanning
+        // the same leaf independently, so union coverage stays complete while
+        // per-leaf work remains bounded.
         if state.hits.len() >= state.max_hits {
+            let replacement_template = match rule.replacement_template {
+                Some(template) => {
+                    if let Some(budget) = state.output_budget.as_deref_mut() {
+                        budget.charge(template.len())?;
+                    }
+                    Some(template.to_string())
+                }
+                None => None,
+            };
             state.hit_limit_reached = true;
-            break;
+            state.hits.push(DetectionHit {
+                rule_id: rule.rule_id.to_string(),
+                category: rule.category,
+                json_pointer: json_pointer.to_string(),
+                start: matched.start(),
+                end: text.len(),
+                action: rule.action,
+                priority,
+                replacement_template,
+            });
+            return Ok(());
         }
         let replacement_template = match rule.replacement_template {
             Some(template) => {
