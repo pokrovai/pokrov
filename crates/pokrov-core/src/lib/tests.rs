@@ -648,37 +648,63 @@ fn engine_fails_closed_when_marker_rule_has_no_key() {
 }
 
 #[test]
-fn evaluate_without_map_renders_pkv_placeholder() {
-    // `evaluate` drops the rehydration map, so minting a token there would
-    // produce an unrestorable orphan; a constant reversible marker is shown.
+fn evaluate_renders_unminted_replace_by_mode_and_map_scope() {
+    // `evaluate` drops the rehydration map, so a `[PKV_TOKEN]` hit cannot mint
+    // a token there. On an executing output path (Enforce) the fragment stays
+    // verbatim: it was never tokenized on input and the trusted client must not
+    // see a constant marker in its transcript. Dry-run keeps the marker so
+    // operators still see what would be masked.
+    let rule = CustomRule {
+        rule_id: "custom.ipv4_like".to_string(),
+        category: DetectionCategory::Custom,
+        pattern: r"\b10\.0\.0\.42\b".to_string(),
+        action: PolicyAction::Replace,
+        priority: 900,
+        replacement_template: Some(crate::rehydrate::REVERSIBLE_TEMPLATE.to_string()),
+        enabled: true,
+        deterministic: None,
+    };
+    let mut profile = allow_all_profile(vec![rule]);
+    profile.disabled_builtin_rules = vec![
+        "builtin.pii.ipv4".to_string(),
+        "builtin.pii.domain".to_string(),
+        "builtin.pii.url".to_string(),
+    ];
     let engine = SanitizationEngine::new(EvaluatorConfig {
         default_profile: "strict".to_string(),
         rehydration_key: Some("unit-rehydration-key".to_string()),
-        profiles: BTreeMap::from([("strict".to_string(), allow_all_profile(vec![marker_rule()]))]),
+        profiles: BTreeMap::from([("strict".to_string(), profile)]),
     })
     .expect("engine should build with key material");
 
-    let result = engine
-        .evaluate(EvaluateRequest {
-            request_id: "r-out".to_string(),
-            profile_id: "strict".to_string(),
-            mode: EvaluationMode::Enforce,
-            payload: json!({"message": "use acme-corp-utils"}),
-            path_class: PathClass::Direct,
-            effective_language: "en".to_string(),
-            entity_scope_filters: Vec::new(),
-            recognizer_family_filters: Vec::new(),
-            allowlist_additions: Vec::new(),
-        })
-        .expect("evaluation passes");
+    let request = |mode: EvaluationMode| EvaluateRequest {
+        request_id: format!("r-{mode:?}"),
+        profile_id: "strict".to_string(),
+        mode,
+        payload: json!({"message": "target 10.0.0.42"}),
+        path_class: PathClass::Llm,
+        effective_language: "en".to_string(),
+        entity_scope_filters: Vec::new(),
+        recognizer_family_filters: Vec::new(),
+        allowlist_additions: Vec::new(),
+    };
+    let render = |mode: EvaluationMode| {
+        let result = engine.evaluate(request(mode)).expect("evaluation passes");
+        serde_json::to_string(
+            result.transform.sanitized_payload.as_ref().expect("payload transformed"),
+        )
+        .expect("payload serializes")
+    };
 
-    let text = serde_json::to_string(
-        result.transform.sanitized_payload.as_ref().expect("payload transformed"),
-    )
-    .expect("payload serializes");
-    assert!(text.contains("[PKV_TOKEN]"), "reversible placeholder must be visible: {text}");
-    assert!(!text.contains("__PKV_"));
-    assert!(!text.contains("acme-corp"));
+    let enforced = render(EvaluationMode::Enforce);
+    assert!(enforced.contains("10.0.0.42"), "verbatim fragment: {enforced}");
+    assert!(!enforced.contains("[PKV_TOKEN]"));
+    assert!(!enforced.contains("__PKV_"));
+
+    let dry_run = render(EvaluationMode::DryRun);
+    assert!(dry_run.contains("[PKV_TOKEN]"), "dry-run marker: {dry_run}");
+    assert!(!dry_run.contains("10.0.0.42"));
+    assert!(!dry_run.contains("__PKV_"));
 }
 
 #[test]

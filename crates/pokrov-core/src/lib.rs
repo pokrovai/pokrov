@@ -406,10 +406,11 @@ impl SanitizationEngine {
     }
 
     /// Evaluates one payload through the current sanitization pipeline.
-    /// `[PKV_TOKEN]` marker rules render the constant `[PKV_TOKEN]` on this
-    /// path: no request-scoped map survives the call, so a minted token would
-    /// be an unrestorable orphan. Use `evaluate_with_rehydration` on paths
-    /// that restore responses.
+    /// No request-scoped map survives this call, so `[PKV_TOKEN]` marker rules
+    /// cannot mint tokens here: in `EvaluationMode::Enforce` an untokenized
+    /// fragment passes through verbatim for output paths, while dry-run renders
+    /// the constant `[PKV_TOKEN]` marker for operator visibility. Use
+    /// `evaluate_with_rehydration` on paths that restore responses.
     pub fn evaluate(&self, request: EvaluateRequest) -> Result<EvaluateResult, EvaluateError> {
         let artifacts = self.evaluate_internal_unbounded(&request, false, true)?;
         Ok(Self::result_from_artifacts(request, artifacts))
@@ -667,9 +668,15 @@ impl SanitizationEngine {
         }
 
         let mut rehydration_map = RehydrationMap::with_token_hex_len(self.token_hex_len);
-        // Tokens are minted only when a request-scoped map outlives the call:
-        // dry-run and map-discarding paths render the constant `[PKV_TOKEN]`
-        // marker instead of emitting orphan tokens.
+        // Rendering of the reversible `[PKV_TOKEN]` marker depends on two
+        // independent decisions: whether this call keeps a request-scoped map
+        // (`mint_tokens`) and whether the mode executes policy at all.
+        // - minting input path: hits become tokens restorable from the map;
+        // - non-minting Enforce (LLM/MCP output paths): a fragment that was
+        //   never tokenized on input passes through verbatim, because emitting
+        //   the constant marker would corrupt the trusted client's transcript;
+        // - dry-run or any map-discarding caller: the constant marker stays
+        //   visible so operators see what would be masked.
         let rehydration_context = if mint_tokens {
             self.token_deriver
                 .as_ref()
@@ -678,6 +685,7 @@ impl SanitizationEngine {
         } else {
             None
         };
+        let verbatim_unminted_replace = !mint_tokens && is_execution_enabled(request.mode);
         if !budget_exceeded {
             if let Some(budget) = output_budget {
                 let bound = output_upper_bound(
@@ -694,6 +702,7 @@ impl SanitizationEngine {
             &resolved_spans,
             decision.final_action,
             compiled_profile.profile.mask_visible_suffix,
+            verbatim_unminted_replace,
             rehydration_context,
         );
         let executed = ExecutedSummary {

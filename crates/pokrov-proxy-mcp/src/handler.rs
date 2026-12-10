@@ -725,10 +725,11 @@ mod tests {
     }
 
     #[test]
-    fn output_native_marker_renders_stable_placeholder_instead_of_orphan_token() {
+    fn output_native_marker_passes_unminted_fragment_verbatim() {
         // A sensitive value first observed in tool output has no map entry on
-        // the response path, so the stable [PKV_TOKEN] marker must win over a
-        // minted __PKV_ token that could never be restored.
+        // the response path. The untokenized fragment must stay verbatim so
+        // the trusted client transcript is not corrupted by a constant marker;
+        // value-level masking still applies when the profile configures it.
         let mut config = McpConfig {
             defaults: McpDefaultsConfig {
                 profile_id: "strict".to_string(),
@@ -801,8 +802,8 @@ mod tests {
 
         let serialized =
             serde_json::to_string(&result.safe_output).expect("payload should serialize");
-        assert!(serialized.contains("[PKV_TOKEN]"));
+        assert!(serialized.contains("acme-corp"), "verbatim fragment: {serialized}");
+        assert!(!serialized.contains("[PKV_TOKEN]"));
         assert!(!serialized.contains("__PKV_"));
-        assert!(!serialized.contains("acme-corp"));
     }
 }

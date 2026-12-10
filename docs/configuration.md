@@ -512,10 +512,12 @@ Notes:
   order.
 - Startup validation fails closed: a profile using `[PKV_TOKEN]` without a
   resolvable `rehydration_key` is a config error.
-- `/v1/sanitize/evaluate` and dry-run paths have no request-scoped token map,
-  so they render the constant `[PKV_TOKEN]` for reversible rules instead of
-  minting an unrestorable `__PKV_...__` token. Actual proxy paths mint and
-  restore real tokens.
+- `/v1/sanitize/evaluate` and dry-run paths have no request-scoped token map.
+  Dry-run renders the constant `[PKV_TOKEN]` for reversible rules so operators
+  can see what would be masked. On executing output paths (Enforce), a
+  fragment that was never tokenized on input passes through verbatim: emitting
+  the constant marker would corrupt the trusted client's transcript.
+  Actual proxy input paths mint and restore real tokens.
 - A fragment the client never sent is never restored: values first observed
   in upstream output stay governed by the output policy.
 - Exact restoration is authoritative: an exact known token byte sequence is

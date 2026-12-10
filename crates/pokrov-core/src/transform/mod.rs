@@ -15,6 +15,7 @@ pub fn apply_transforms(
     resolved_spans: &[ResolvedSpan],
     final_action: PolicyAction,
     mask_visible_suffix: u8,
+    verbatim_unminted_replace: bool,
     mut rehydration: Option<RehydrationContext<'_>>,
 ) -> TransformResult {
     if final_action == PolicyAction::Block {
@@ -44,7 +45,13 @@ pub fn apply_transforms(
                 return text.to_string();
             };
 
-            apply_spans(text, spans, mask_visible_suffix, rehydration.as_mut())
+            apply_spans(
+                text,
+                spans,
+                mask_visible_suffix,
+                verbatim_unminted_replace,
+                rehydration.as_mut(),
+            )
         });
 
     let tokenized = rehydration.as_ref().is_some_and(|context| !context.map.is_empty());
@@ -105,6 +112,7 @@ fn apply_spans(
     text: &str,
     spans: &[&ResolvedSpan],
     mask_visible_suffix: u8,
+    verbatim_unminted_replace: bool,
     rehydration: Option<&mut RehydrationContext<'_>>,
 ) -> String {
     if spans.is_empty() {
@@ -131,6 +139,7 @@ fn apply_spans(
             span.effective_action,
             span.replacement_template.as_deref(),
             mask_visible_suffix,
+            verbatim_unminted_replace,
             rehydration.as_deref_mut(),
         ));
         cursor = clamped_end;
@@ -148,16 +157,24 @@ fn transform_fragment(
     action: PolicyAction,
     replacement_template: Option<&str>,
     mask_visible_suffix: u8,
+    verbatim_unminted_replace: bool,
     rehydration: Option<&mut RehydrationContext<'_>>,
 ) -> String {
     match action {
         PolicyAction::Allow => fragment.to_string(),
         PolicyAction::Mask => mask_fragment(fragment, mask_visible_suffix as usize),
         PolicyAction::Replace => match replacement_template {
+            // Three-way contract for the reversible marker:
+            // - with a request-scoped map, mint the token (input path);
+            // - without a map on an executing output path, pass the fragment
+            //   through verbatim: it was never tokenized on input, so there is
+            //   nothing to restore, and the trusted client must not receive a
+            //   constant marker in place of the model-generated text;
+            // - otherwise (dry-run, map-discarding callers), keep the stable
+            //   PKV marker visible so operators see what would be masked.
             Some(REVERSIBLE_TEMPLATE) => match rehydration {
                 Some(context) => context.map.token_for(context.deriver, fragment),
-                // Evaluation/dry-run has no request-scoped map. Show a stable
-                // PKV marker instead of minting a token that cannot be restored.
+                None if verbatim_unminted_replace => fragment.to_string(),
                 None => REVERSIBLE_PLACEHOLDER.to_string(),
             },
             Some("[ID_HASH]") => stable_hash_replacement(fragment),
@@ -234,7 +251,7 @@ mod tests {
             },
         ];
 
-        let transformed = apply_transforms(&payload, &spans, PolicyAction::Redact, 4, None);
+        let transformed = apply_transforms(&payload, &spans, PolicyAction::Redact, 4, false, None);
 
         assert!(!transformed.blocked);
         let text = transformed
@@ -249,7 +266,7 @@ mod tests {
     #[test]
     fn block_short_circuit_removes_payload() {
         let payload = json!({"message": "secret"});
-        let transformed = apply_transforms(&payload, &[], PolicyAction::Block, 4, None);
+        let transformed = apply_transforms(&payload, &[], PolicyAction::Block, 4, false, None);
 
         assert!(transformed.blocked);
         assert!(transformed.sanitized_payload.is_none());
@@ -270,7 +287,7 @@ mod tests {
             suppressed_rule_ids: Vec::new(),
         }];
 
-        let transformed = apply_transforms(&payload, &spans, PolicyAction::Redact, 4, None);
+        let transformed = apply_transforms(&payload, &spans, PolicyAction::Redact, 4, false, None);
         let actual = transformed
             .sanitized_payload
             .as_ref()
@@ -304,6 +321,7 @@ mod tests {
             &spans,
             PolicyAction::Replace,
             4,
+            false,
             Some(RehydrationContext { deriver: &deriver, map: &mut map }),
         );
 
@@ -339,7 +357,7 @@ mod tests {
             suppressed_rule_ids: Vec::new(),
         }];
 
-        let transformed = apply_transforms(&payload, &spans, PolicyAction::Replace, 4, None);
+        let transformed = apply_transforms(&payload, &spans, PolicyAction::Replace, 4, false, None);
 
         let text = transformed
             .sanitized_payload
@@ -348,6 +366,64 @@ mod tests {
             .and_then(|value| value.as_str())
             .expect("pkg should exist");
         assert_eq!(text, "[PKV_TOKEN]");
+    }
+
+    #[test]
+    fn reversible_template_renders_by_map_and_execution_context() {
+        use crate::rehydrate::{RehydrationMap, TokenDeriver, REVERSIBLE_TEMPLATE};
+
+        let fragment = "acme-corp";
+        let payload = json!({"pkg": fragment});
+        let spans = vec![ResolvedSpan {
+            json_pointer: "/pkg".to_string(),
+            start: 0,
+            end: fragment.len(),
+            winning_rule_id: "custom.org".to_string(),
+            category: DetectionCategory::CorporateMarkers,
+            effective_action: PolicyAction::Replace,
+            priority: 1,
+            replacement_template: Some(REVERSIBLE_TEMPLATE.to_string()),
+            suppressed_rule_ids: Vec::new(),
+        }];
+
+        // Input path: a request-scoped map mints a restorable token.
+        let deriver = TokenDeriver::new(b"test-key");
+        let mut map = RehydrationMap::new();
+        let minted = apply_transforms(
+            &payload,
+            &spans,
+            PolicyAction::Replace,
+            4,
+            false,
+            Some(RehydrationContext { deriver: &deriver, map: &mut map }),
+        );
+        let minted_text = minted.sanitized_payload.as_ref().expect("payload transformed")["pkg"]
+            .as_str()
+            .expect("string leaf")
+            .to_string();
+        assert!(minted_text.starts_with("__PKV_"), "minted: {minted_text}");
+        assert_eq!(minted.transformed_fields_count, 1);
+        assert!(minted
+            .transform_metadata
+            .iter()
+            .any(|marker| marker == "reversible_tokenization"));
+
+        // Output path without a map: the unminted fragment stays verbatim and
+        // the metadata reports a pass-through, not a mutation.
+        let verbatim =
+            apply_transforms(&payload, &spans, PolicyAction::Replace, 4, true, None);
+        assert_eq!(verbatim.sanitized_payload.as_ref(), Some(&payload));
+        assert_eq!(verbatim.transformed_fields_count, 0);
+        assert_eq!(verbatim.transform_metadata, vec!["pass_through".to_string()]);
+
+        // Dry-run: the marker stays visible for operators.
+        let placeholder =
+            apply_transforms(&payload, &spans, PolicyAction::Replace, 4, false, None);
+        let placeholder_text = placeholder.sanitized_payload.as_ref().expect("payload")["pkg"]
+            .as_str()
+            .expect("string leaf");
+        assert_eq!(placeholder_text, "[PKV_TOKEN]");
+        assert_eq!(placeholder.transformed_fields_count, 1);
     }
 
     #[test]
@@ -367,7 +443,7 @@ mod tests {
             suppressed_rule_ids: Vec::new(),
         }];
 
-        let transformed = apply_transforms(&payload, &spans, PolicyAction::Replace, 4, None);
+        let transformed = apply_transforms(&payload, &spans, PolicyAction::Replace, 4, false, None);
 
         assert_eq!(transformed.sanitized_payload.as_ref(), Some(&payload));
         assert_eq!(transformed.transformed_fields_count, 0);
