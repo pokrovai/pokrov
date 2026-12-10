@@ -130,6 +130,17 @@ sanitization:
         #   replacement: "[PKV_TOKEN]"
         #   priority: 900
         #   enabled: true
+        # IPv4 replace rule with loopback excluded: the regex crate has no
+        # lookaround, so 127.0.0.0/8 is skipped by restricting the first
+        # octet to non-127 ranges. Loopback is not sensitive, and masking it
+        # breaks agent tooling that targets local services.
+        # - id: custom.ipv4_no_loopback
+        #   category: pii
+        #   pattern: "\\b(?:(?:2[0-4]\\d|25[0-5]|1[3-9]\\d|1[01]\\d|12[0-6]|12[89]|[1-9]?\\d)\\.)(?:(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){2}(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\b"
+        #   action: replace
+        #   replacement: "[PKV_TOKEN]"
+        #   priority: 996
+        #   enabled: true
 
 ner:
   # NER models are not bundled in the released container image. Mount a model
