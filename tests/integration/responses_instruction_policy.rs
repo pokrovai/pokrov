@@ -3,14 +3,14 @@ use serde_json::{json, Value};
 
 use crate::instruction_policy_test_support::{
     assert_block_audit, assert_no_block_audit, blocked_policy_series, body_json, post,
-    runtime_config, start_providers, test_client,
+    runtime_config, runtime_config_with_categories, start_providers, test_client,
 };
 use crate::llm_proxy_test_support::{
     install_global_log_capture, write_key_file, write_runtime_config,
 };
 
 #[tokio::test]
-async fn responses_instructions_hit_budget_blocks_before_dispatch() {
+async fn responses_instructions_match_beyond_hit_cap_is_blocked_before_dispatch() {
     let (json_provider, sse_provider) = start_providers().await;
     let provider_key = write_key_file("policy-provider-key");
     let config_path = write_runtime_config(&runtime_config(
@@ -39,7 +39,7 @@ async fn responses_instructions_hit_budget_blocks_before_dispatch() {
     assert_eq!(blocked["error"]["code"], "policy_blocked");
     assert_eq!(json_provider.request_count(), 0);
     assert_eq!(sse_provider.request_count(), 0);
-    assert_block_audit(&logs, "t014-json", "detection_hit_limit", 1);
+    assert_block_audit(&logs, "t014-json", "none", 2);
     assert_eq!(blocked_policy_series(&client, &base_url, "/v1/responses").await, 1);
 
     let mut stream_body = body.clone();
@@ -51,7 +51,7 @@ async fn responses_instructions_hit_budget_blocks_before_dispatch() {
     assert_eq!(blocked["error"]["code"], "policy_blocked");
     assert_eq!(json_provider.request_count(), 0);
     assert_eq!(sse_provider.request_count(), 0);
-    assert_block_audit(&logs, "t014-sse", "detection_hit_limit", 1);
+    assert_block_audit(&logs, "t014-sse", "none", 2);
     assert_eq!(blocked_policy_series(&client, &base_url, "/v1/responses").await, 2);
 
     handle.shutdown().await.expect("shutdown should succeed");
@@ -60,7 +60,7 @@ async fn responses_instructions_hit_budget_blocks_before_dispatch() {
 }
 
 #[tokio::test]
-async fn responses_instructions_exact_hit_budget_is_not_truncation() {
+async fn responses_instructions_exact_cap_scan_dispatches_full_payload() {
     let (json_provider, sse_provider) = start_providers().await;
     let provider_key = write_key_file("exact-provider-key");
     let config_path = write_runtime_config(&runtime_config(
@@ -109,9 +109,9 @@ async fn responses_instructions_exact_hit_budget_is_not_truncation() {
 }
 
 #[tokio::test]
-async fn responses_without_instructions_preserves_legacy_hit_budget() {
+async fn responses_without_instructions_block_beyond_hit_cap_still_blocks() {
     let (json_provider, sse_provider) = start_providers().await;
-    let provider_key = write_key_file("legacy-provider-key");
+    let provider_key = write_key_file("cap-block-provider-key");
     let config_path = write_runtime_config(&runtime_config(
         &json_provider.base_url,
         &sse_provider.base_url,
@@ -140,13 +140,18 @@ async fn responses_without_instructions_preserves_legacy_hit_budget() {
     cases.push(empty_case);
 
     for (index, body) in cases.iter().enumerate() {
-        let request_id = format!("t016-{index}");
+        let request_id = format!("t016-block-{index}");
         let response = post(&client, &base_url, "/v1/responses", &request_id, body).await;
-        assert_eq!(response.status(), StatusCode::OK, "{request_id} must keep legacy behavior");
-        assert_no_block_audit(&logs, &request_id);
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "{request_id} must block beyond the hit cap"
+        );
+        assert_eq!(body_json(response).await["error"]["code"], "policy_blocked");
+        assert_block_audit(&logs, &request_id, "none", 2);
     }
 
-    // An explicit non-developer role is not a completeness trigger either.
+    // An explicit client system role is scanned like any other client content.
     let explicit_system = json!({
         "model": "gpt-4o-mini",
         "stream": false,
@@ -155,19 +160,88 @@ async fn responses_without_instructions_preserves_legacy_hit_budget() {
             {"role": "user", "content": "input sk-user12345678 alice@example.com"}
         ]
     });
-    let response = post(&client, &base_url, "/v1/responses", "t016-system", &explicit_system).await;
+    let response =
+        post(&client, &base_url, "/v1/responses", "t016-block-system", &explicit_system).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body_json(response).await["error"]["code"], "policy_blocked");
+    assert_block_audit(&logs, "t016-block-system", "none", 2);
+
+    assert_eq!(json_provider.request_count(), 0);
+    assert_eq!(sse_provider.request_count(), 0);
+    assert_eq!(blocked_policy_series(&client, &base_url, "/v1/responses").await, 4);
+
+    handle.shutdown().await.expect("shutdown should succeed");
+    json_provider.shutdown().await;
+    sse_provider.shutdown().await;
+}
+
+#[tokio::test]
+async fn responses_without_instructions_nonblocking_matches_beyond_hit_cap_are_sanitized() {
+    let (json_provider, sse_provider) = start_providers().await;
+    let provider_key = write_key_file("cap-redact-provider-key");
+    let config_path = write_runtime_config(&runtime_config_with_categories(
+        &json_provider.base_url,
+        &sse_provider.base_url,
+        &provider_key.display().to_string(),
+        Some(1),
+        "redact",
+        "redact",
+    ));
+    let logs = install_global_log_capture();
+
+    let handle = pokrov_runtime::bootstrap::spawn_runtime_for_tests(config_path)
+        .await
+        .expect("runtime should start");
+    let client = test_client();
+    let base_url = handle.base_url();
+
+    let base = json!({
+        "model": "gpt-4o-mini",
+        "stream": false,
+        "input": "input sk-user12345678 alice@example.com"
+    });
+    let mut cases = vec![base.clone()];
+    let mut null_case = base.clone();
+    null_case["instructions"] = Value::Null;
+    cases.push(null_case);
+    let mut empty_case = base.clone();
+    empty_case["instructions"] = json!("");
+    cases.push(empty_case);
+
+    for (index, body) in cases.iter().enumerate() {
+        let request_id = format!("t016-redact-{index}");
+        let response = post(&client, &base_url, "/v1/responses", &request_id, body).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "{request_id} must sanitize beyond the hit cap"
+        );
+        assert_no_block_audit(&logs, &request_id);
+    }
+
+    // The explicit client system role keeps its bytes and is sanitized too.
+    let explicit_system = json!({
+        "model": "gpt-4o-mini",
+        "stream": false,
+        "input": [
+            {"role": "system", "content": "client system"},
+            {"role": "user", "content": "input sk-user12345678 alice@example.com"}
+        ]
+    });
+    let response =
+        post(&client, &base_url, "/v1/responses", "t016-redact-system", &explicit_system).await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_no_block_audit(&logs, "t016-system");
+    assert_no_block_audit(&logs, "t016-redact-system");
 
     let captures = json_provider.captured_requests().await;
     assert_eq!(captures.len(), 4);
-    let legacy = json!({
+    let sanitized = json!({
         "model": "gpt-4o-mini",
         "stream": false,
-        "messages": [{"role": "user", "content": "input [REDACTED] alice@example.com"}]
+        "messages": [{"role": "user", "content": "input [REDACTED] [REDACTED]"}]
     });
     for capture in captures.iter().take(3) {
-        assert_eq!(capture, &legacy, "a retained nonblocking hit keeps the legacy cap behavior");
+        assert_eq!(capture, &sanitized, "both matches beyond the cap must be sanitized");
     }
     assert_eq!(
         captures[3],
@@ -176,7 +250,7 @@ async fn responses_without_instructions_preserves_legacy_hit_budget() {
             "stream": false,
             "messages": [
                 {"role": "system", "content": "client system"},
-                {"role": "user", "content": "input [REDACTED] alice@example.com"}
+                {"role": "user", "content": "input [REDACTED] [REDACTED]"}
             ]
         })
     );
@@ -243,7 +317,11 @@ async fn responses_instructions_without_input_evaluator_fails_closed() {
     for (index, body) in controls.iter().enumerate() {
         let request_id = format!("t017-control-{index}");
         let response = post(&client, &base_url, "/v1/responses", &request_id, body).await;
-        assert_eq!(response.status(), StatusCode::OK, "{request_id} must retain legacy behavior");
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "{request_id} must dispatch without an evaluator"
+        );
         assert_no_block_audit(&logs, &request_id);
     }
     let stream_control =
@@ -352,10 +430,11 @@ async fn explicit_developer_requires_complete_input_policy() {
     json_provider.shutdown().await;
     sse_provider.shutdown().await;
 
-    // Actual truncation with an explicit developer message, on both endpoints
-    // and both transports, blocks once with the bounded reason.
+    // Two matches with a one-hit cap still block on both endpoints and both
+    // transports: no match is discarded, and the PII hit blocks under normal
+    // policy.
     let (json_provider, sse_provider) = start_providers().await;
-    let provider_key = write_key_file("developer-truncation-provider-key");
+    let provider_key = write_key_file("developer-cap-provider-key");
     let config_path = write_runtime_config(&runtime_config(
         &json_provider.base_url,
         &sse_provider.base_url,
@@ -376,18 +455,18 @@ async fn explicit_developer_requires_complete_input_policy() {
         ]
     });
     let response =
-        post(&client, &base_url, "/v1/chat/completions", "t018-trunc-chat-json", &chat_body)
+        post(&client, &base_url, "/v1/chat/completions", "t018-cap-chat-json", &chat_body)
             .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    assert_block_audit(&logs, "t018-trunc-chat-json", "detection_hit_limit", 1);
+    assert_block_audit(&logs, "t018-cap-chat-json", "none", 2);
     let mut chat_stream = chat_body.clone();
     chat_stream["model"] = json!("gpt-4o-mini-stream");
     chat_stream["stream"] = json!(true);
     let response =
-        post(&client, &base_url, "/v1/chat/completions", "t018-trunc-chat-sse", &chat_stream)
+        post(&client, &base_url, "/v1/chat/completions", "t018-cap-chat-sse", &chat_stream)
             .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    assert_block_audit(&logs, "t018-trunc-chat-sse", "detection_hit_limit", 1);
+    assert_block_audit(&logs, "t018-cap-chat-sse", "none", 2);
 
     let responses_body = json!({
         "model": "gpt-4o-mini",
@@ -398,18 +477,18 @@ async fn explicit_developer_requires_complete_input_policy() {
         ]
     });
     let response =
-        post(&client, &base_url, "/v1/responses", "t018-trunc-responses-json", &responses_body)
+        post(&client, &base_url, "/v1/responses", "t018-cap-responses-json", &responses_body)
             .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    assert_block_audit(&logs, "t018-trunc-responses-json", "detection_hit_limit", 1);
+    assert_block_audit(&logs, "t018-cap-responses-json", "none", 2);
     let mut responses_stream = responses_body.clone();
     responses_stream["model"] = json!("gpt-4o-mini-stream");
     responses_stream["stream"] = json!(true);
     let response =
-        post(&client, &base_url, "/v1/responses", "t018-trunc-responses-sse", &responses_stream)
+        post(&client, &base_url, "/v1/responses", "t018-cap-responses-sse", &responses_stream)
             .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    assert_block_audit(&logs, "t018-trunc-responses-sse", "detection_hit_limit", 1);
+    assert_block_audit(&logs, "t018-cap-responses-sse", "none", 2);
 
     // A complete scan with an explicit developer message dispatches both
     // endpoints with the role and bytes preserved on the wire.

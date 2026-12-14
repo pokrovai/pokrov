@@ -21,9 +21,9 @@ use crate::llm_proxy_test_support::{
 };
 
 #[tokio::test]
-async fn responses_instruction_truncation_reason_wins_over_retained_block() {
+async fn retained_block_counts_once_when_cap_coalesces_pii_in_instructions() {
     let (json_provider, sse_provider) = start_providers().await;
-    let provider_key = write_key_file("truncation-precedence-provider-key");
+    let provider_key = write_key_file("cap-coalesce-provider-key");
     let config_path = write_runtime_config(&runtime_config_with_categories(
         &json_provider.base_url,
         &sse_provider.base_url,
@@ -40,9 +40,10 @@ async fn responses_instruction_truncation_reason_wins_over_retained_block() {
     let client = test_client();
     let base_url = handle.base_url();
 
-    // One instruction leaf retains a blocking secret hit and discards a
-    // qualifying PII match at the shared cap; the audit must report the
-    // truncation reason rather than the ordinary block.
+    // One instruction leaf retains the blocking secret hit and coalesces the
+    // remaining PII match into a tail hit; no match is discarded, so the
+    // retained hit blocks once under normal policy and the PII tail is
+    // sanitized.
     let body = json!({
         "model": "gpt-4o-mini",
         "stream": false,
@@ -54,7 +55,7 @@ async fn responses_instruction_truncation_reason_wins_over_retained_block() {
     assert_eq!(body_json(response).await["error"]["code"], "policy_blocked");
     assert_eq!(json_provider.request_count(), 0);
     assert_eq!(sse_provider.request_count(), 0);
-    assert_block_audit(&logs, "t020-both-json", "detection_hit_limit", 1);
+    assert_block_audit(&logs, "t020-both-json", "none", 2);
     assert_eq!(blocked_policy_series(&client, &base_url, "/v1/responses").await, 1);
 
     let mut stream_body = body.clone();
@@ -62,7 +63,7 @@ async fn responses_instruction_truncation_reason_wins_over_retained_block() {
     stream_body["stream"] = json!(true);
     let response = post(&client, &base_url, "/v1/responses", "t020-both-sse", &stream_body).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    assert_block_audit(&logs, "t020-both-sse", "detection_hit_limit", 1);
+    assert_block_audit(&logs, "t020-both-sse", "none", 2);
     assert_eq!(json_provider.request_count(), 0);
     assert_eq!(sse_provider.request_count(), 0);
     assert_eq!(blocked_policy_series(&client, &base_url, "/v1/responses").await, 2);
@@ -126,7 +127,7 @@ async fn prompt_guard_blocks_skip_composition_and_dispatch() {
         let response = post(&client, &base_url, endpoint, request_id, &body).await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "{request_id}");
         assert_eq!(body_json(response).await["error"]["code"], "policy_blocked");
-        assert_block_audit(&logs, request_id, "detection_hit_limit", 1);
+        assert_block_audit(&logs, request_id, "none", 2);
         assert!(
             guard_dispatch_events(&logs, request_id).is_empty(),
             "{request_id} must not record guard dispatch events"
@@ -208,7 +209,7 @@ async fn prompt_guard_empty_plan_blocks_keep_zero_accounting() {
     for (request_id, endpoint, body) in cases {
         let response = post(&client, &base_url, endpoint, request_id, &body).await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "{request_id}");
-        assert_block_audit(&logs, request_id, "detection_hit_limit", 1);
+        assert_block_audit(&logs, request_id, "none", 2);
         assert!(guard_dispatch_events(&logs, request_id).is_empty());
         assert_no_trace_or_guard_line(&logs, request_id);
     }
