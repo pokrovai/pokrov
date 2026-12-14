@@ -65,6 +65,7 @@ fn engine_with_secret_blocks() -> SanitizationEngine {
         disabled_builtin_rules: Vec::new(),
         custom_rules: Vec::new(),
         ner_enabled: false,
+        dictionary_rules: Vec::new(),
     };
 
     SanitizationEngine::new(EvaluatorConfig {

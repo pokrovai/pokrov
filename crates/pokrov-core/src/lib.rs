@@ -12,7 +12,8 @@ use detection::{
 use dry_run::is_execution_enabled;
 use policy::{category_hit_counts, resolve_overlaps, select_final_action};
 use rehydrate::{
-    EvaluateOutcome, RehydrationContext, RehydrationMap, TokenDeriver, REVERSIBLE_TEMPLATE,
+    compile_substitutions, CompiledSubstitution, EvaluateOutcome, RehydrationContext,
+    RehydrationMap, TokenDeriver, REVERSIBLE_TEMPLATE,
 };
 use transform::{apply_transforms, output_upper_bound};
 
@@ -49,6 +50,7 @@ pub use startup_approval::StartupInstructionApproval;
 struct CompiledProfile {
     profile: PolicyProfile,
     custom_rules: Vec<CompiledCustomRule>,
+    substitutions: Vec<CompiledSubstitution>,
 }
 
 #[derive(Debug, Clone)]
@@ -130,8 +132,8 @@ pub struct SanitizationEngine {
 
 impl SanitizationEngine {
     /// Builds a sanitization engine from the static evaluator configuration.
-    /// Fails closed when a profile uses the `[PKV_TOKEN]` sentinel without
-    /// configured `rehydration_key` material.
+    /// Fails closed when a profile uses `action token` or `action dictionary`
+    /// without configured `rehydration_key` material.
     pub fn new(config: EvaluatorConfig) -> Result<Self, EvaluateError> {
         let token_deriver = config
             .rehydration_key
@@ -153,16 +155,24 @@ impl SanitizationEngine {
                 && (profile.category_actions.pii == PolicyAction::Replace
                     || profile.custom_rules.iter().any(|rule| {
                         rule.replacement_template.as_deref() == Some(REVERSIBLE_TEMPLATE)
-                    }))
+                    })
+                    || !profile.dictionary_rules.is_empty())
             {
                 return Err(EvaluateError::InvalidProfile(format!(
-                    "profile '{profile_id}' uses {REVERSIBLE_TEMPLATE} but sanitization.rehydration_key \
+                    "profile '{profile_id}' uses action token or dictionary but sanitization.rehydration_key \
                      is unset or could not be resolved (env:/file: secret ref required)"
                 )));
             }
 
-            let custom_rules = compile_custom_rules(&profile)?;
-            profiles.insert(profile_id.clone(), CompiledProfile { profile, custom_rules });
+            let substitutions = compile_substitutions(&profile)?;
+            let mut custom_rules = compile_custom_rules(&profile)?;
+            // Substitution rules are appended so explicit custom rules scan
+            // first and keep precedence on overlapping occurrences.
+            custom_rules.extend(substitutions.iter().map(CompiledSubstitution::substitution_rule));
+            profiles.insert(
+                profile_id.clone(),
+                CompiledProfile { profile, custom_rules, substitutions },
+            );
         }
 
         if !profiles.contains_key(&config.default_profile) {
@@ -681,7 +691,11 @@ impl SanitizationEngine {
             self.token_deriver
                 .as_ref()
                 .filter(|_| is_execution_enabled(request.mode))
-                .map(|deriver| RehydrationContext { deriver, map: &mut rehydration_map })
+                .map(|deriver| RehydrationContext {
+                    deriver,
+                    map: &mut rehydration_map,
+                    substitutions: &compiled_profile.substitutions,
+                })
         } else {
             None
         };
@@ -1035,6 +1049,10 @@ fn is_sensitive_token_char(ch: char) -> bool {
 #[cfg(test)]
 #[path = "lib/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "lib/substitution_tests.rs"]
+mod substitution_tests;
 
 #[cfg(test)]
 #[path = "lib/output_budget_tests.rs"]

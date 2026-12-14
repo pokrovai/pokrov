@@ -97,8 +97,10 @@ omitting a field inside a present block are not the same thing.
   - defaults: `profile_id`;
   - server: `id`, `endpoint`.
 - `sanitization.profiles.<name>` when present requires `categories`; a custom
-  rule requires `id`, `category`, `pattern`, and `action`; a deterministic
-  recognizer requires `id`, `category`, and `action`.
+  rule requires `id`, `category`, and `action`, plus `pattern` for every action
+  except `dictionary`, `constant` for `action: constant`, and `dictionary` for
+  `action: dictionary`; a deterministic recognizer requires `id`, `category`,
+  and `action`, plus `constant` for `action: constant`.
 - `ner:` when present uses default `enabled: true`, default model bindings, and
   the NER profile defaults; omitting the whole block disables NER.
 
@@ -374,7 +376,7 @@ sanitization:
       mode_default: dry_run
       categories:
         secrets: redact
-        pii: replace
+        pii: token
         corporate_markers: mask
         custom: null
       mask_visible_suffix: 4
@@ -392,24 +394,45 @@ sanitization:
 |-------|------|---------|-------------|
 | `enabled` | `bool` | `true` | Enable sanitization engine. |
 | `default_profile` | `string` | `strict` | Default profile used when request does not specify one. |
-| `rehydration_key` | `string?` | `null` | Secret ref (`env:VAR` or `file:PATH`) for deterministic `[PKV_TOKEN]` derivation. Required when any profile uses the reversible sentinel; startup fails closed otherwise. Resolved material must be at least 16 bytes (32+ recommended). Never store the key in plaintext. |
+| `rehydration_key` | `string?` | `null` | Secret ref (`env:VAR` or `file:PATH`) for deterministic token derivation and dictionary stand-ins. Required when any profile uses `action: token` (a rule, a recognizer or `categories.pii`) or `action: dictionary`, whether the rule is enabled or disabled; startup fails closed otherwise. Resolved material must be at least 16 bytes (32+ recommended). Never store the key in plaintext. |
 | `rehydration_token_hex_len` | `integer` | `16` | Lowercase-hex body length of newly minted `__PKV_<hex>__` tokens; accepted range `8..=64`. Longer bodies reduce the already-negligible chance of an accidental marker match at a small payload cost. Changing it changes every newly minted token; restart required. The request-scoped token map is rebuilt per request, so tokens are never persisted. |
 | `profiles` | _object_ | see below | Three fixed profiles: `minimal`, `strict`, `custom`. |
+
+### Breaking change
+
+There is no compatibility mode for the earlier spellings. A configuration
+that still uses one of them fails to load as `invalid YAML configuration` at
+the reported line and column instead of being translated.
+
+| Old spelling | New form |
+|--------------|----------|
+| `action: replace` + `replacement: "[PKV_TOKEN]"` | `action: token` (no data field) |
+| `action: replace` + `replacement: "[ID_HASH]"` | `action: hash` (no data field) |
+| `action: replace` + `replacement: "<text>"` | `action: constant` + `constant: "<text>"` |
+| `categories.<category>: replace` (alias `pkv`) | `categories.pii: token`; no other category accepts `token` |
+| `replacement` on a deterministic recognizer | `constant` with `action: constant`; `token` and `hash` need no data field |
+| Profile-level `reversible_substitutions: { <word>: <stand-in> }` | A `custom_rules` entry with `action: dictionary` and `dictionary: { <word>: <stand-in> }` |
+| `[PKV_TOKEN]`, `[ID_HASH]` or `pkv` as a configured value | rejected as reserved syntax or an unknown variant |
+
+Unknown fields stop startup in `CustomRuleConfig`,
+`DeterministicRecognizerConfig`, `CategoryActionsConfig` and
+`SanitizationProfile` only; every other configuration section keeps its
+previous forward-compatible handling.
 
 ### Profile fields
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `mode_default` | `enum` | `enforce` | Default evaluation mode: `enforce` or `dry_run`. |
-| `categories.secrets` | `enum` | profile-dependent | Action for `secrets` detection category. |
-| `categories.pii` | `enum` | profile-dependent | Action for `pii` detection category. `replace` (alias `pkv`) makes built-in PII hits reversible tokens. |
-| `categories.corporate_markers` | `enum` | profile-dependent | Action for `corporate_markers` detection category. |
-| `categories.custom` | `enum?` | `null` | Action for `custom` detection category. Defaults to `corporate_markers` action if not set. |
+| `categories.secrets` | `enum` | profile-dependent | Action for `secrets` detection category: `allow`, `mask`, `redact` or `block`. |
+| `categories.pii` | `enum` | profile-dependent | Action for `pii` detection category: `allow`, `mask`, `token`, `redact` or `block`. `token` makes built-in PII hits reversible and is allowed only for `pii`. |
+| `categories.corporate_markers` | `enum` | profile-dependent | Action for `corporate_markers` detection category: `allow`, `mask`, `redact` or `block`. |
+| `categories.custom` | `enum?` | `null` | Action for `custom` detection category: `allow`, `mask`, `redact` or `block`. Defaults to `corporate_markers` action if not set. |
 | `mask_visible_suffix` | `u8` | `4` | Number of trailing characters visible when action is `mask`. Max `8`. |
 | `max_hits_per_request` | `u32` | `4096` | Maximum detection hits per request. |
 | `ner_enabled` | `bool` | profile-dependent | Enable NER-based entity detection for this profile. Requires `ner.enabled: true` at top level. |
 | `allow_empty_matches` | `bool` | `false` | Allow custom rules that can match empty strings. |
-| `custom_rules` | `array` | `[]` | User-defined regex rules. |
+| `custom_rules` | `array` | `[]` | User-defined rules: regex actions and `action: dictionary` word maps. |
 | `disabled_builtin_rules` | `array` | `[]` | Built-in detector IDs suppressed for this profile, e.g. `builtin.pii.url` or `builtin.pii.domain`. Custom rules are unaffected. |
 | `deterministic_recognizers` | `array` | `[]` | Deterministic recognizers with validators and context. |
 
@@ -421,9 +444,9 @@ sanitization:
 | `strict` | `block` | `redact` | `mask` | `true` |
 | `custom` | `redact` | `mask` | `mask` | `false` |
 
-`categories.pii: replace` (or the `pkv` alias) makes every enabled built-in
-PII detector reversible: email, phone, IPv4, and similar hits emit `__PKV_*`
-tokens and are restored in client responses. Use `disabled_builtin_rules` to
+`categories.pii: token` makes every enabled built-in PII detector reversible:
+email, phone, IPv4, and similar hits emit `__PKV_*` tokens and are restored in
+client responses. Use `disabled_builtin_rules` to
 exclude detectors whose matches must stay untouched, for example
 `builtin.pii.domain` and `builtin.pii.url` when tooling needs intact URLs.
 
@@ -456,26 +479,96 @@ custom_rules:
     pattern: "(?i)project\\s+andromeda"
     action: redact
     priority: 900
-    replacement: null
     enabled: true
 ```
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `id` | `string` | _required_ | Unique rule identifier. Prefixed with `custom.` in internal rule IDs. |
+| `id` | `string` | _required_ | Unique rule identifier. It is the rule ID reported in hits, audit and explain; every word of a dictionary rule reports it. |
 | `category` | `enum` | _required_ | Detection category: `secrets`, `pii`, `corporate_markers`, `custom`. |
-| `pattern` | `string` | _required_ | Regex pattern. Applied to string leaves in JSON payload. |
-| `action` | `enum` | _required_ | Policy action: `allow`, `mask`, `replace`, `redact`, `block`. |
-| `priority` | `u16` | `100` | Rule priority. Higher wins when rules overlap. |
-| `replacement` | `string?` | `null` | Replacement template for `replace` action. Required when `action: replace`. Supports `{match}` placeholder. Special values: `"[ID_HASH]"` (stable hash marker), `"[PKV_TOKEN]"` (reversible token, see below). |
+| `pattern` | `string?` | `null` | Regex applied to string leaves in the JSON payload. Required for every action except `dictionary`, where it must be omitted. |
+| `action` | `enum` | _required_ | Kind of action: `allow`, `mask`, `redact`, `block`, `token`, `hash`, `constant`, `dictionary`. It names the data field the rule owns. |
+| `priority` | `u16` | `100` | Rule priority. Higher wins inside a precedence group; see the overlap table below. |
+| `constant` | `string?` | `null` | Text inserted upstream by `action: constant`. Required for that action and forbidden otherwise. Must not be empty or use reserved marker syntax. |
+| `dictionary` | `map<string,string>?` | `null` | Word → stand-in map of `action: dictionary`. Required for that action and forbidden otherwise; at least one pair. |
 | `enabled` | `bool` | `true` | Whether the rule is active. |
 
-### Reversible tokenization (`[PKV_TOKEN]`)
+`token` and `hash` need no data field. `dictionary` rules have no regex, while
+every other action requires one.
 
-Rules with `action: replace` and `replacement: "[PKV_TOKEN]"` substitute the
-matched fragment with a deterministic keyed pseudonym
+| `action` | `pattern` | `constant` | `dictionary` | Text upstream (enforce) | Restored in responses |
+|----------|-----------|------------|--------------|-------------------------|-----------------------|
+| `allow` | required | — | — | unchanged | — |
+| `mask` | required | — | — | prefix replaced with `*`, last `mask_visible_suffix` characters kept | no |
+| `redact` | required | — | — | `[REDACTED]` | no |
+| `block` | required | — | — | request blocked | — |
+| `token` | required | — | — | `__PKV_<hex>__` token | yes |
+| `hash` | required | — | — | `[ID_HASH:<16 hex>]` | no |
+| `constant` | required | required | — | the configured text | no |
+| `dictionary` | forbidden | — | required | case-matched stand-in | yes |
+
+`token` and `dictionary` are restored only with a request-scoped map. Dry-run
+renders an internal placeholder instead; an Enforce path that mints no map
+leaves the fragment verbatim. See
+[Reversible tokens](#reversible-tokens-action-token),
+[Dictionaries](#dictionaries-action-dictionary),
+[Constants](#constants-action-constant) and
+[Hashes](#hashes-action-hash).
+
+#### Overlap and precedence
+
+When two hits overlap, the engine compares them as follows. A row is the new
+hit, a column is the span that currently holds the position.
+
+| New hit ↓ / current span → | `allow` | `dictionary` | `mask` | `token`, `constant`, `hash` | `redact` | `block` |
+|---|---|---|---|---|---|---|
+| `allow` | priority | loses | loses | loses | loses | loses |
+| `dictionary` | wins | priority | loses | priority | loses | loses |
+| `mask` | wins | wins | priority | loses | loses | loses |
+| `token`, `constant`, `hash` | wins | priority | wins | priority | loses | loses |
+| `redact` | wins | wins | wins | wins | priority | loses |
+| `block` | wins | wins | wins | wins | wins | priority |
+
+`priority` means the higher `priority`, then the smaller rule ID. Two words of
+one dictionary rule that start at the same position resolve by the longer
+word; a dictionary hit never overrides `mask`, `redact` or `block`.
+
+#### Validation
+
+Startup reports every issue with its field path and message. Paths below use
+`<id>` for the profile name and `[idx]` for the rule position.
+
+| Condition | Path | Message |
+|---|---|---|
+| `action` outside the vocabulary, including `replace` and `pkv` | — | serde load error `unknown variant`, reported as `invalid YAML configuration` |
+| Unknown field, including `replacement` and a profile-level `reversible_substitutions` | — | serde load error `unknown field`, reported as `invalid YAML configuration` |
+| `pattern` missing for an action other than `dictionary` | `sanitization.profiles.<id>.custom_rules[idx].pattern` | `is required unless action is dictionary` |
+| `pattern` present on a `dictionary` rule | same | `must not be set when action is dictionary` |
+| `constant` missing on `action: constant` | `sanitization.profiles.<id>.custom_rules[idx].constant` | `is required when action is constant` |
+| `constant` present on any other action | same | `is allowed only when action is constant` |
+| `constant` is empty | same | `must not be empty` |
+| `constant` equals `[ID_HASH]` or starts with `[PKV_` | same | `must not use reserved [PKV_ marker syntax` |
+| `dictionary` missing on `action: dictionary` | `sanitization.profiles.<id>.custom_rules[idx].dictionary` | `is required when action is dictionary` |
+| `dictionary` present on any other action | same | `is allowed only when action is dictionary` |
+| `dictionary` is an empty map | same | `must contain at least one word` |
+| Word or stand-in check fails | `sanitization.profiles.<id>.custom_rules[idx].dictionary[n].key` or `.value` | the messages in [Dictionaries](#dictionaries-action-dictionary) |
+| Word repeats across the dictionary rules of one profile ignoring case | `sanitization.profiles.<id>.custom_rules[idx].dictionary[n].key` | `must be unique across the dictionary rules of a profile ignoring case` |
+| `action: dictionary` on a deterministic recognizer | `sanitization.profiles.<id>.deterministic_recognizers[idx].action` | `action dictionary is not supported for deterministic_recognizers` |
+| `constant` missing or misplaced on a deterministic recognizer | `sanitization.profiles.<id>.deterministic_recognizers[idx].constant` | the two `constant` messages above |
+| `token` on a category other than `pii` | `sanitization.profiles.<id>.categories.<category>` | `token action is allowed only for the pii category` |
+| A profile uses `token` (rule, recognizer or `categories.pii`) or has a `dictionary` rule and `rehydration_key` is unset | `sanitization.rehydration_key` | `must be set when any profile uses action token or dictionary` |
+
+The `rehydration_key` requirement ignores `enabled`. All other existing checks
+are unchanged, including rule and recognizer ID uniqueness, regex validity,
+the empty-match rule, and key format, resolution and length.
+
+### Reversible tokens (action: token)
+
+Rules with `action: token` substitute the matched fragment with a
+deterministic keyed pseudonym
 (`__PKV_<hex body>__`, optionally `_c<hex>` collision suffix) before the
-payload leaves for the LLM provider or MCP server. The body defaults to 16
+payload leaves for the LLM provider or MCP server. The built-in PII detectors
+use the same action through `categories.pii: token`. The body defaults to 16
 lowercase hex characters (a 24-byte token) and is configured with
 `sanitization.rehydration_token_hex_len` (range `8..=64`). On the response
 path the proxy restores original values after output policy evaluation, on
@@ -491,8 +584,7 @@ sanitization:
         - id: custom.org_marker
           category: corporate_markers
           pattern: "(?i)acme-corp"
-          action: replace
-          replacement: "[PKV_TOKEN]"
+          action: token
           priority: 900
           enabled: true
 ```
@@ -510,10 +602,12 @@ Notes:
   `_c<8hex>` escalation suffix (`__PKV_<hex>_c<8hex>__`) from a chained
   HMAC. The same fragment escalates identically regardless of request
   order.
-- Startup validation fails closed: a profile using `[PKV_TOKEN]` without a
+- Startup validation fails closed: a profile that uses `action: token` (in a
+  rule, a recognizer or `categories.pii`) or `action: dictionary` without a
   resolvable `rehydration_key` is a config error.
 - `/v1/sanitize/evaluate` and dry-run paths have no request-scoped token map.
-  Dry-run renders the constant `[PKV_TOKEN]` for reversible rules so operators
+  Dry-run renders the internal `[PKV_TOKEN]` placeholder for token rules and
+  the internal `[PKV_SUBST]` placeholder for dictionary rules, so operators
   can see what would be masked. On executing output paths (Enforce), a
   fragment that was never tokenized on input passes through verbatim: emitting
   the constant marker would corrupt the trusted client's transcript.
@@ -523,7 +617,7 @@ Notes:
 - Exact restoration is authoritative: an exact known token byte sequence is
   always replaced first. A restored original is never scanned again, so a
   request value that itself resembles a token cannot trigger a second
-  replacement.
+  transformation.
 - A deliberately bounded exception covers model-shortened markers. After
   exact matching fails, `__PKV_` followed by at least four lowercase hex
   characters and exactly one abbreviation marker is restored when it names
@@ -607,6 +701,173 @@ Notes:
   for the live-delivery contract, late-block behavior and safe rollback.
 - NER-derived hits do not participate in reversible tokenization in v1.
 
+### Dictionaries (action: dictionary)
+
+A custom rule with `action: dictionary` maps literal words to case-preserving
+stand-in values. Every word occurrence in an outbound request is replaced by a
+case-matched stand-in before it reaches the LLM provider or MCP server, and
+the original bytes are restored in client responses. This keeps a readable
+term in the prompt without exposing the real value. All pairs of one rule
+share its `id`, `category`, `priority` and `enabled`; a rule needs at least
+one pair, and a disabled rule contributes no matches.
+
+```yaml
+sanitization:
+  rehydration_key: env:POKROV_REHYDRATION_KEY
+  profiles:
+    custom:
+      custom_rules:
+        - id: custom.words
+          category: custom
+          action: dictionary
+          dictionary:
+            secret: "с3кр3т"
+```
+
+The rule has no `pattern`; setting one is a validation error.
+
+Matching:
+
+- A word is a case-insensitive literal substring. Regex syntax has no
+  meaning, and there are no word boundaries: `secret` matches `SECRET_KEY`,
+  `my_secret_service`, and `Secret`.
+- The stand-in carries the matched case. When the word and stand-in have the
+  same character count, case is carried per character: `secret` becomes
+  `с3кр3т`, `Secret` becomes `С3кр3т`, `SECRET` becomes `С3КР3Т`, and `sECReT`
+  becomes `с3КР3Т`.
+- Otherwise only three whole-string classes are recognized: lower (`с3кр3т`),
+  upper (`С3КР3Т`), and capitalized (`С3кр3т`). A mixed-case occurrence of an
+  unequal-length entry, such as `SeCrEt`, stays verbatim.
+
+Rule identity and precedence:
+
+- Every word of the rule reports the rule's `id`, `category`, `priority` and
+  `enabled`. Words and stand-ins never appear in rule IDs, templates, logs,
+  audit, explain, error messages or a transform plan.
+- The engine ranks every word hit as its `replace` action with the rule's
+  `priority`. A `mask`, `redact` or `block` hit always wins over a dictionary
+  hit, an `allow` hit always loses, and against `token`, `constant` and `hash`
+  hits the higher priority wins; at equal priority the smaller rule ID wins.
+  See the overlap table in [custom_rules](#custom_rules).
+- Two words of one rule that start at the same position resolve by the longer
+  word. The span won by a word also applies every word of each dictionary
+  rule it suppressed, in descending word length, so a
+  `max_hits_per_request`-exhausted tail substitutes every configured word and
+  not only the winner.
+
+Rendering and restoration:
+
+- On a path that mints a request-scoped map, each match becomes the
+  case-matched stand-in. On an Enforce path that evaluates without minting
+  (output policy or `/v1/sanitize/evaluate`), the fragment passes through
+  verbatim. Dry-run renders the internal `[PKV_SUBST]` placeholder in place of
+  each match so operators can see what would be substituted.
+- Restoration is request-scoped and byte-exact: only stand-ins minted from
+  words present in the current request are restored. An alias the model or a
+  tool produces on its own stays literal.
+- On first use of an entry in a request, the lower, upper, and capitalized
+  forms of its stand-in are registered as well. A response can then restore
+  `С3кр3т` to `Secret` and `С3КР3Т` to `SECRET` even when the request
+  contained only `secret`.
+- Restoration runs after output policy evaluation and any permitted payload
+  trace; a stand-in transformed or blocked by policy is not restored.
+- Stand-ins restore on every path on which `action: token` tokens are
+  restored: JSON and buffered responses, buffered and live sanitized Chat SSE,
+  raw SSE passthrough, `/v1/responses`, streamed tool arguments, and MCP tool
+  outputs. Split stand-ins are reassembled like split tokens; the cases that
+  leave a split token literal (an unindexed choice, a field without a carry,
+  an oversize or ambiguous frame) also leave a split stand-in literal.
+
+Limits:
+
+- A profile that contains any dictionary rule requires a resolvable
+  `sanitization.rehydration_key`, even when the rule is disabled; startup and
+  engine construction fail closed otherwise.
+- Startup checks every word and stand-in. Each error names the entry by its
+  position in key order and never includes the word or the stand-in.
+
+| Check | Path suffix | Message |
+|-------|-------------|---------|
+| Word is empty | `.key` | `must not be empty` |
+| Word contains a control character | `.key` | `must not contain control characters` |
+| Word duplicates an earlier word ignoring case | `.key` | `must be unique across entries ignoring case` |
+| Stand-in contains a control character | `.value` | `must not contain control characters` |
+| Stand-in is empty | `.value` | `must not be empty` |
+| Stand-in is shorter than 4 bytes | `.value` | `must be at least 4 bytes` |
+| Stand-in is longer than 64 bytes | `.value` | `must be at most 64 bytes` |
+| Stand-in exceeds 64 bytes in a case-mapped form | `.value` | `must stay within 64 bytes after any change of case` |
+| Stand-in has no cased character | `.value` | `must contain at least one cased character` |
+| Stand-in contains marker syntax | `.value` | `must not contain __PKV_ or [PKV_ marker syntax` |
+| Stand-in equals a word ignoring case | `.value` | `must not equal a substitution key ignoring case` |
+| Stand-in contains a word ignoring case | `.value` | `must not contain a substitution key ignoring case` |
+| Stand-in occurs inside a word ignoring case | `.value` | `must not occur inside a substitution key ignoring case` |
+| Stand-in duplicates another stand-in ignoring case | `.value` | `must be unique across entries ignoring case` |
+| Stand-in is a proper prefix of another stand-in ignoring case | `.value` | `must not be a prefix of another value ignoring case` |
+
+The full path is
+`sanitization.profiles.<id>.custom_rules[idx].dictionary[n].key` or `.value`.
+The uniqueness, prefix and word-related checks compare the lower, upper and
+capitalized forms of words and stand-ins: no two entries may share a stand-in
+form, no stand-in form may be a proper prefix of another entry's stand-in
+form, and no stand-in form may equal, contain or occur inside a word form; a
+shorter prefix would make byte-exact restoration ambiguous.
+
+Limitations:
+
+- A stand-in the model rewrites (different characters or extra text rather
+  than case) stays literal. Unlike a literal `__PKV_` marker, it does not
+  increment `pokrov_unrestored_tokens_total`.
+- LLM `tools` definitions are not substituted and reach the upstream provider
+  byte-identical. Substitutions apply to other string values in the request
+  payload and, when `sanitize_arguments` is enabled, to MCP tool arguments.
+- If two different originals of one word produce the same stand-in, because
+  they differ only in the case of characters that map to a stand-in character
+  without case, the later occurrence is left unsubstituted upstream and
+  nothing is counted.
+- A stand-in is restored wherever it occurs in the string values of a
+  response, including protocol string values, so it must be text the model
+  would not otherwise produce; the Cyrillic homoglyph shape of the example is
+  the intended form.
+- Each word adds one scan per string leaf of a request, so the request-side
+  cost grows with the number of words.
+
+### Constants (action: constant)
+
+`action: constant` inserts the text of the `constant` field in place of every
+match. The text is not restored: clients see it, so it must be safe to show
+and must not contain sensitive data. The field is required, must not be empty,
+and must not use the engine's reserved marker syntax: it must not equal
+`[ID_HASH]` or start with `[PKV_`, which covers the internal token and
+substitution placeholders.
+
+```yaml
+custom_rules:
+  - id: custom.ipv4
+    category: pii
+    pattern: "\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b"
+    action: constant
+    constant: "[IP]"
+    priority: 996
+```
+
+The text is inserted verbatim; there is no placeholder expansion.
+
+### Hashes (action: hash)
+
+`action: hash` replaces every match with `[ID_HASH:<16 hex>]`, a stable
+16-digit lowercase hexadecimal hash of the matched text. The value is the
+same across requests and processes for the same bytes, does not use
+`sanitization.rehydration_key`, and is never restored: clients and the
+upstream provider both see the marker. The action has no data field.
+
+```yaml
+custom_rules:
+  - id: custom.account_id
+    category: pii
+    pattern: "\\bacc_[0-9a-f]{8}\\b"
+    action: hash
+```
+
 ### deterministic_recognizers
 
 ```yaml
@@ -638,14 +899,14 @@ deterministic_recognizers:
 |-------|------|---------|-------------|
 | `id` | `string` | _required_ | Unique recognizer ID. Must be unique across all recognizers in the profile. |
 | `category` | `enum` | _required_ | Detection category for all rules in this recognizer. |
-| `action` | `enum` | _required_ | Default action for all rules. |
+| `action` | `enum` | _required_ | Action for all generated rules: `allow`, `mask`, `redact`, `block`, `token`, `hash` or `constant`. `dictionary` is not supported. |
 | `family_priority` | `u16` | `100` | Base priority for the entire recognizer family. Added to pattern `base_score`. |
 | `enabled` | `bool` | `true` | Whether the recognizer is active. |
 | `patterns` | `array` | `[]` | Regex patterns with optional validators. |
 | `denylist_exact` | `array` | `[]` | Exact-match deny list. Matches are anchored to full value (automatic `\A...\z`). Priority = `family_priority + 1000`. |
 | `allowlist_exact` | `array` | `[]` | Exact-match allow list. Deny-listed values in the allow list are suppressed. |
 | `context` | `object?` | `null` | Context-aware scoring. Adjusts priority based on nearby terms. |
-| `replacement` | `string?` | `null` | Replacement template propagated to all generated rules. Required when `action: replace`; `"[PKV_TOKEN]"` enables reversible tokenization. |
+| `constant` | `string?` | `null` | Data of `action: constant`; required for that action and forbidden for every other action. Propagated to every generated rule. |
 
 #### Pattern fields
 
@@ -1000,7 +1261,7 @@ is visible until the provider body has been fully read and sanitized.
   exact known token or a potential abbreviation across events for
   `choices[].delta.content` and `choices[].delta.reasoning_content` per
   `(choice index, field)`; see
-  [Reversible tokenization](#reversible-tokenization-pkv_token). A token or
+  [Reversible tokens](#reversible-tokens-action-token). A token or
   accepted abbreviation split across events can therefore restore even though
   a policy match split across those events would not be detected.
 - Provider credentials are scrubbed before policy. Output policy runs before
@@ -1099,7 +1360,7 @@ A route is guard-free unless a nonempty list resolves for it. The active `config
 
 > Text you are shown may contain view-only Pokrov placeholders: `__PKV_` followed by hexadecimal characters and `__`. A placeholder stands in for a real value that the gateway substitutes back before the user's client receives your output; it is not literal content of the user's files. Whenever you copy, quote, edit, or pass such a value onward, reproduce the placeholder exactly as shown: the full hex body and both trailing underscores. Never shorten it, insert `...` or `…`, change its characters, translate, reformat, or encode it. An altered placeholder may reach the user literally. Do not guess the underlying value and do not invent placeholders for text that did not contain one.
 
-Reversible substitution replaces matching fragments with a deterministic `__PKV_<hex>` token. Exact restoration always wins; a unique abbreviated marker (`...`, `…`, or a truncated body) is also restored, but ambiguous, re-cased, reformatted or encoded tokens are not guessed, so the client sees the placeholder and `pokrov_unrestored_tokens_total` increases. The guard reduces that risk. It is advisory, contains no real token, secret or restoration map, does not force a placeholder into output, and does not stop the provider from seeing sent text. Enable it explicitly with `guards: [preserve-pkv]` and a carrier; it is sent on every request to that route, whether or not the request minted tokens.
+Reversible tokenization replaces matching fragments with a deterministic `__PKV_<hex>` token. Exact restoration always wins; a unique abbreviated marker (`...`, `…`, or a truncated body) is also restored, but ambiguous, re-cased, reformatted or encoded tokens are not guessed, so the client sees the placeholder and `pokrov_unrestored_tokens_total` increases. The guard reduces that risk. It is advisory, contains no real token, secret or restoration map, does not force a placeholder into output, and does not stop the provider from seeing sent text. Enable it explicitly with `guards: [preserve-pkv]` and a carrier; it is sent on every request to that route, whether or not the request minted tokens.
 
 #### Runnable examples
 
@@ -1286,7 +1547,7 @@ mcp:
 | `profile_id` | `string` | _required_ | Default sanitization profile for MCP tool calls and outputs. |
 | `upstream_timeout_ms` | `u64` | `10000` | Upstream MCP server timeout (ms). |
 | `output_sanitization` | `bool` | `true` | Whether to sanitize tool call responses. |
-| `sanitize_arguments` | `bool` | `false` | Sanitize tool arguments before upstream dispatch. Off by default: `[PKV_TOKEN]`-tokenized arguments reach tools as pseudonyms and can break tools that consume values functionally. |
+| `sanitize_arguments` | `bool` | `false` | Sanitize tool arguments before upstream dispatch. Off by default: arguments transformed by `action: token` reach tools as pseudonyms and can break tools that consume values functionally. |
 
 ### Server fields
 
@@ -1366,12 +1627,21 @@ Actions applied to detected sensitive content, ordered by strictness:
 | Action | Strictness | Description |
 |--------|-----------|-------------|
 | `allow` | 0 | No action. Match is recorded but content passes through. |
-| `mask` | 1 | Partial masking. Keep first `mask_visible_suffix` characters, replace the rest with `*`. |
-| `replace` | 2 | Custom replacement. Replace match with `replacement` template. Requires `replacement` field. |
+| `mask` | 1 | Partial masking. Keep the last `mask_visible_suffix` characters, replace the rest with `*`. |
+| `token` | 2 | Reversible token. Replace the match with a deterministic `__PKV_<hex>__` token that is restored in client responses. Requires `sanitization.rehydration_key`. |
+| `hash` | 2 | Stable marker. Replace the match with `[ID_HASH:<16 hex>]`; never restored. |
+| `constant` | 2 | Configured text. Replace the match with the `constant` field; never restored. |
+| `dictionary` | 2 | Case-preserving stand-in. Replace the match with a stand-in from a word map and restore the original in client responses. Requires `sanitization.rehydration_key`. |
 | `redact` | 3 | Full redaction. Replace entire match with `[REDACTED]`. |
 | `block` | 4 | Block the entire request. No content is returned. |
 
-When multiple rules overlap, the strictest action wins.
+When multiple rules overlap, the [overlap table](#overlap-and-precedence)
+decides. A dictionary hit never overrides `mask`, `redact` or `block`, even
+though it shares strictness 2 with `token`, `constant` and `hash`.
+
+The engine keeps the historical `replace` action internally. Audit, explain
+and the evaluate API report all four kinds with `final_action` set to
+`replace`.
 
 ---
 

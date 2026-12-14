@@ -57,7 +57,9 @@ rate_limit:
 sanitization:
   enabled: true
   default_profile: strict
-  # Required only when a replace-rule uses replacement: "[PKV_TOKEN]".
+  # Required when any profile uses action token (a rule, a recognizer or
+  # categories.pii) or an action dictionary rule; missing key material fails
+  # startup validation.
   rehydration_key: env:POKROV_REHYDRATION_KEY
   profiles:
     minimal:
@@ -129,6 +131,16 @@ sanitization:
           action: redact
           priority: 900
           enabled: true
+        # Dictionary rule: literal words travel upstream as case-preserving
+        # stand-ins and are restored in responses; requires
+        # sanitization.rehydration_key. Words and stand-ins are never logged.
+        # - id: custom.words
+        #   category: custom
+        #   action: dictionary
+        #   priority: 900
+        #   enabled: true
+        #   dictionary:
+        #     secret: "с3кр3т"
 
 ner:
   enabled: true

@@ -79,8 +79,38 @@ impl Tail {
     }
 }
 
-/// Earliest complete token and earliest proper-prefix start in `buf`.
+/// Earliest complete token or substitution variant and earliest
+/// proper-prefix start in `buf`.
 pub(super) fn scan<'m>(
+    buf: &[u8],
+    map: &'m RehydrationMap,
+) -> (Option<(usize, usize, &'m str)>, Option<usize>) {
+    let (token_match, token_prefix) = scan_tokens(buf, map);
+    if !map.has_substitutions() {
+        return (token_match, token_prefix);
+    }
+    let variant_match = map
+        .substitutions
+        .find(buf)
+        .map(|(offset, variant, original)| (offset, variant.len(), original));
+    // An exact tie stays with the token branch, matching the restore pass.
+    let matched = match (token_match, variant_match) {
+        (Some(token), Some(variant)) => Some(if variant.0 < token.0 { variant } else { token }),
+        (token, variant) => token.or(variant),
+    };
+    let mut prefix = token_prefix;
+    for idx in 0..buf.len() {
+        if map.substitutions.is_prefix(&buf[idx..]) {
+            prefix = Some(prefix.map_or(idx, |current| current.min(idx)));
+            break;
+        }
+    }
+    (matched, prefix)
+}
+
+/// Earliest complete token and earliest proper-token-prefix start in `buf`.
+/// Kept separate so a profile without substitutions runs the original scan.
+fn scan_tokens<'m>(
     buf: &[u8],
     map: &'m RehydrationMap,
 ) -> (Option<(usize, usize, &'m str)>, Option<usize>) {

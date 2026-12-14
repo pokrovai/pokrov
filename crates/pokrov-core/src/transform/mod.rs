@@ -4,7 +4,8 @@ use serde_json::Value;
 
 use crate::{
     rehydrate::{
-        RehydrationContext, MAX_TOKEN_BYTES, REVERSIBLE_PLACEHOLDER, REVERSIBLE_TEMPLATE,
+        CompiledSubstitution, RehydrationContext, MAX_SUBSTITUTION_BYTES, MAX_TOKEN_BYTES,
+        REVERSIBLE_PLACEHOLDER, REVERSIBLE_TEMPLATE, SUBSTITUTION_PLACEHOLDER,
     },
     traversal::{map_string_leaves, string_leaf_bytes},
     types::{PolicyAction, ResolvedSpan, TransformResult},
@@ -101,6 +102,14 @@ fn replacement_upper_bound(span: &ResolvedSpan, mints_tokens: bool) -> usize {
         PolicyAction::Replace => match span.replacement_template.as_deref() {
             Some(REVERSIBLE_TEMPLATE) if mints_tokens => MAX_TOKEN_BYTES,
             Some(REVERSIBLE_TEMPLATE) => REVERSIBLE_PLACEHOLDER.len(),
+            Some(template)
+                if CompiledSubstitution::template_index(template).is_some() && mints_tokens =>
+            {
+                fragment_bytes.saturating_mul(4 * MAX_SUBSTITUTION_BYTES)
+            }
+            Some(template) if CompiledSubstitution::template_index(template).is_some() => {
+                SUBSTITUTION_PLACEHOLDER.len()
+            }
             Some("[ID_HASH]") => "[ID_HASH:".len() + 16 + 1,
             Some(template) => template.len(),
             None => "[REPLACED]".len(),
@@ -134,10 +143,9 @@ fn apply_spans(
         }
 
         let fragment = &text[span.start..clamped_end];
-        out.push_str(&transform_fragment(
+        out.push_str(&render_span(
             fragment,
-            span.effective_action,
-            span.replacement_template.as_deref(),
+            span,
             mask_visible_suffix,
             verbatim_unminted_replace,
             rehydration.as_deref_mut(),
@@ -150,6 +158,82 @@ fn apply_spans(
     }
 
     out
+}
+
+/// Renders one resolved span. A span won by a substitution renders every
+/// substitution entry merged into it, so a cap-exhausted tail does not leave
+/// lower-priority keys literal upstream.
+fn render_span(
+    fragment: &str,
+    span: &ResolvedSpan,
+    mask_visible_suffix: u8,
+    verbatim_unminted_replace: bool,
+    mut rehydration: Option<&mut RehydrationContext<'_>>,
+) -> String {
+    let substitution_index = if span.effective_action == PolicyAction::Replace {
+        span.replacement_template.as_deref().and_then(CompiledSubstitution::template_index)
+    } else {
+        None
+    };
+    if let (Some(winning_index), Some(context)) = (substitution_index, rehydration.as_deref_mut()) {
+        if context.substitutions.get(winning_index).is_some() {
+            return render_substitution_span(fragment, span, winning_index, context);
+        }
+    }
+    transform_fragment(
+        fragment,
+        span.effective_action,
+        span.replacement_template.as_deref(),
+        mask_visible_suffix,
+        verbatim_unminted_replace,
+        rehydration,
+    )
+}
+
+/// Applies the winning substitution entry first, then every entry of a
+/// suppressed dictionary rule in descending word length (lower index breaks
+/// ties).
+fn render_substitution_span(
+    fragment: &str,
+    span: &ResolvedSpan,
+    winning_index: usize,
+    context: &mut RehydrationContext<'_>,
+) -> String {
+    let substitutions = context.substitutions;
+    let map = &mut *context.map;
+    let mut merged = merged_substitution_indexes(span, winning_index, substitutions);
+    merged.sort_by(|left, right| {
+        substitutions[*right]
+            .key()
+            .chars()
+            .count()
+            .cmp(&substitutions[*left].key().chars().count())
+            .then_with(|| left.cmp(right))
+    });
+    let mut rendered = substitutions[winning_index].substitute(fragment, map);
+    for index in merged {
+        rendered = substitutions[index].substitute(&rendered, map);
+    }
+    rendered
+}
+
+/// Entry indexes of every dictionary rule suppressed by the winning span,
+/// excluding the winning entry and deduped.
+fn merged_substitution_indexes(
+    span: &ResolvedSpan,
+    winning_index: usize,
+    substitutions: &[CompiledSubstitution],
+) -> Vec<usize> {
+    let mut merged = Vec::new();
+    for (index, entry) in substitutions.iter().enumerate() {
+        if index != winning_index
+            && span.suppressed_rule_ids.iter().any(|rule_id| rule_id.as_str() == entry.rule_id())
+            && !merged.contains(&index)
+        {
+            merged.push(index);
+        }
+    }
+    merged
 }
 
 fn transform_fragment(
@@ -178,7 +262,17 @@ fn transform_fragment(
                 None => REVERSIBLE_PLACEHOLDER.to_string(),
             },
             Some("[ID_HASH]") => stable_hash_replacement(fragment),
-            Some(template) => template.to_string(),
+            Some(template) => match CompiledSubstitution::template_index(template) {
+                Some(index) => match rehydration {
+                    Some(context) => match context.substitutions.get(index) {
+                        Some(entry) => entry.substitute(fragment, context.map),
+                        None => template.to_string(),
+                    },
+                    None if verbatim_unminted_replace => fragment.to_string(),
+                    None => SUBSTITUTION_PLACEHOLDER.to_string(),
+                },
+                None => template.to_string(),
+            },
             None => "[REPLACED]".to_string(),
         },
         PolicyAction::Redact => "[REDACTED]".to_string(),
@@ -322,7 +416,7 @@ mod tests {
             PolicyAction::Replace,
             4,
             false,
-            Some(RehydrationContext { deriver: &deriver, map: &mut map }),
+            Some(RehydrationContext { deriver: &deriver, map: &mut map, substitutions: &[] }),
         );
 
         let text = transformed
@@ -395,7 +489,7 @@ mod tests {
             PolicyAction::Replace,
             4,
             false,
-            Some(RehydrationContext { deriver: &deriver, map: &mut map }),
+            Some(RehydrationContext { deriver: &deriver, map: &mut map, substitutions: &[] }),
         );
         let minted_text = minted.sanitized_payload.as_ref().expect("payload transformed")["pkg"]
             .as_str()

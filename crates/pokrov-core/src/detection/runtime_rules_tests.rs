@@ -33,6 +33,7 @@ fn probe_profile(max_hits_per_request: u32) -> PolicyProfile {
             .map(|rule| rule.rule_id.to_string())
             .collect(),
         ner_enabled: false,
+        dictionary_rules: Vec::new(),
     }
 }
 

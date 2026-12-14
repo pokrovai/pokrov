@@ -37,6 +37,7 @@ fn engine_with_rule(
             deterministic: None,
         }],
         ner_enabled: false,
+        dictionary_rules: Vec::new(),
     };
 
     SanitizationEngine::new(EvaluatorConfig {
@@ -240,6 +241,7 @@ mod ner_approval_tests {
             disabled_builtin_rules: Vec::new(),
             custom_rules: Vec::new(),
             ner_enabled: true,
+            dictionary_rules: Vec::new(),
         };
 
         Some(

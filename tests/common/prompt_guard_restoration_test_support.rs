@@ -74,8 +74,7 @@ sanitization:
         - id: custom.restoration_marker
           category: custom
           pattern: "acme-corp"
-          action: replace
-          replacement: "[PKV_TOKEN]"
+          action: token
           priority: 100
           enabled: true
     custom:

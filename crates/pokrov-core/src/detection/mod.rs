@@ -43,6 +43,7 @@ mod tests {
                 deterministic: None,
             }],
             ner_enabled: true,
+            dictionary_rules: Vec::new(),
         }
     }
 

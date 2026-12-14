@@ -71,8 +71,7 @@ sanitization:
         - id: custom.org_marker
           category: custom
           pattern: "acme-corp"
-          action: replace
-          replacement: "[PKV_TOKEN]"
+          action: token
           priority: 100
           enabled: true
 llm:
@@ -578,8 +577,7 @@ sanitization:
         - id: strict.org_marker
           category: custom
           pattern: "acme-corp"
-          action: replace
-          replacement: "[PKV_TOKEN]"
+          action: token
           priority: 100
           enabled: true
     custom:
@@ -676,8 +674,7 @@ sanitization:
         - id: custom.org_marker
           category: custom
           pattern: "acme-corp"
-          action: replace
-          replacement: "[PKV_TOKEN]"
+          action: token
           priority: 100
           enabled: true
         - id: custom.leaked_token
@@ -808,8 +805,7 @@ sanitization:
         - id: custom.org_marker
           category: custom
           pattern: "acme-corp"
-          action: replace
-          replacement: "[PKV_TOKEN]"
+          action: token
           priority: 100
           enabled: true
 mcp:
@@ -994,8 +990,7 @@ sanitization:
         - id: custom.org_marker
           category: custom
           pattern: 'acme"corp'
-          action: replace
-          replacement: "[PKV_TOKEN]"
+          action: token
           priority: 100
           enabled: true
 llm:

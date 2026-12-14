@@ -3,6 +3,7 @@ mod guards;
 mod llm;
 mod mcp;
 mod prompt_injection;
+mod rule_action;
 mod runtime;
 mod sanitization;
 
@@ -30,6 +31,7 @@ pub use prompt_injection::{
     PromptInjectionChunkingConfig, PromptInjectionConfig, PromptInjectionProviderConfig,
     PromptInjectionSourceSetting, PromptInjectionSourcesConfig,
 };
+pub use rule_action::{CategoryAction, RuleAction};
 pub use runtime::{
     ApiKeyBinding, LlmPayloadTraceConfig, LogFormat, LogLevel, LoggingConfig, ObservabilityConfig,
     ResponseEnvelopeConfig, ResponseEnvelopeMetadataConfig, ResponseMetadataMode, RuntimeConfig,

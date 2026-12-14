@@ -355,15 +355,13 @@ async fn prompt_guard_client_policy_runs_once_after_static_approval() {
     let rules = r#"        - id: custom.client_secret
           category: custom
           pattern: "CLIENT-SECRET"
-          action: replace
-          replacement: "[PKV_TOKEN]"
+          action: token
           priority: 100
           enabled: true
         - id: custom.token_shape
           category: custom
           pattern: "__PKV_[0-9a-f]{64}__"
-          action: replace
-          replacement: "[PKV_TOKEN]"
+          action: token
           priority: 90
           enabled: true
 "#;

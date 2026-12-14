@@ -14,8 +14,8 @@ use crate::{
 };
 use regex::{Regex, RegexBuilder};
 use serde_json::Value;
-use std::{collections::BTreeSet, sync::OnceLock};
-#[derive(Debug, Clone)]
+use std::{collections::BTreeSet, fmt, sync::OnceLock};
+#[derive(Clone)]
 pub struct CompiledCustomRule {
     pub rule_id: String,
     pub category: DetectionCategory,
@@ -26,6 +26,24 @@ pub struct CompiledCustomRule {
     pub deterministic: Option<DeterministicRuleMetadata>,
     pub deterministic_context: Option<CompiledContextPolicy>,
     pub deterministic_allowlist: Option<BTreeSet<String>>,
+}
+
+impl fmt::Debug for CompiledCustomRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompiledCustomRule")
+            .field("rule_id", &self.rule_id)
+            .field("category", &self.category)
+            .field("action", &self.action)
+            .field("priority", &self.priority)
+            .field("replacement_template", &self.replacement_template)
+            // The regex Debug prints its source pattern, which can embed a
+            // dictionary word; never render it.
+            .field("matcher", &format_args!("Regex(***)"))
+            .field("deterministic", &self.deterministic)
+            .field("deterministic_context", &self.deterministic_context)
+            .field("deterministic_allowlist", &self.deterministic_allowlist)
+            .finish()
+    }
 }
 #[derive(Debug)]
 struct BuiltinRule {

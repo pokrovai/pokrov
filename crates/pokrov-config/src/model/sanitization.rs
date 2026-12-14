@@ -1,14 +1,17 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt};
 
 use pokrov_core::types::{
     CategoryActions, CustomRule, DeterministicContextPolicy,
     DeterministicNormalizationMode as CoreDeterministicNormalizationMode, DeterministicRuleKind,
     DeterministicRuleMetadata, DeterministicValidatorKind as CoreDeterministicValidatorKind,
-    EvaluationMode, EvaluatorConfig, PolicyAction, PolicyProfile,
+    DictionaryRule, EvaluationMode, EvaluatorConfig, PolicyProfile,
 };
 use serde::{Deserialize, Serialize};
 
-use super::{RuntimeConfig, SecretRef};
+use super::{
+    rule_action::{CategoryAction, RuleAction},
+    RuntimeConfig, SecretRef,
+};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SanitizationConfig {
@@ -60,7 +63,8 @@ impl Default for SanitizationProfiles {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct SanitizationProfile {
     #[serde(default = "default_mode")]
     pub mode_default: EvaluationMode,
@@ -82,11 +86,31 @@ pub struct SanitizationProfile {
     pub ner_enabled: bool,
 }
 
+// Dictionary text is redacted by `CustomRuleConfig`; the profile renders every
+// remaining field explicitly.
+impl fmt::Debug for SanitizationProfile {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SanitizationProfile")
+            .field("mode_default", &self.mode_default)
+            .field("categories", &self.categories)
+            .field("mask_visible_suffix", &self.mask_visible_suffix)
+            .field("max_hits_per_request", &self.max_hits_per_request)
+            .field("custom_rules", &self.custom_rules)
+            .field("disabled_builtin_rules", &self.disabled_builtin_rules)
+            .field("deterministic_recognizers", &self.deterministic_recognizers)
+            .field("allow_empty_matches", &self.allow_empty_matches)
+            .field("ner_enabled", &self.ner_enabled)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeterministicRecognizerConfig {
     pub id: String,
     pub category: pokrov_core::types::DetectionCategory,
-    pub action: PolicyAction,
+    pub action: RuleAction,
     #[serde(default = "default_rule_priority")]
     pub family_priority: u16,
     #[serde(default = "default_true")]
@@ -99,10 +123,10 @@ pub struct DeterministicRecognizerConfig {
     pub allowlist_exact: Vec<String>,
     #[serde(default)]
     pub context: Option<DeterministicContextConfig>,
-    /// Replacement template propagated to generated rules; required when
-    /// `action` is `replace`. `"[PKV_TOKEN]"` enables reversible tokens.
-    #[serde(default)]
-    pub replacement: Option<String>,
+    /// Data of `action: constant`; required for that action and forbidden for
+    /// every other one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub constant: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -154,26 +178,49 @@ pub struct DeterministicContextConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct CategoryActionsConfig {
-    pub secrets: PolicyAction,
-    pub pii: PolicyAction,
-    pub corporate_markers: PolicyAction,
+    pub secrets: CategoryAction,
+    pub pii: CategoryAction,
+    pub corporate_markers: CategoryAction,
     #[serde(default)]
-    pub custom: Option<PolicyAction>,
+    pub custom: Option<CategoryAction>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct CustomRuleConfig {
     pub id: String,
     pub category: pokrov_core::types::DetectionCategory,
-    pub pattern: String,
-    pub action: PolicyAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+    pub action: RuleAction,
     #[serde(default = "default_rule_priority")]
     pub priority: u16,
-    #[serde(default)]
-    pub replacement: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub constant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dictionary: Option<BTreeMap<String, String>>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+// Word and stand-in text is secret; the manual implementation renders only
+// the entry count where the derive would print the whole map.
+impl fmt::Debug for CustomRuleConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CustomRuleConfig")
+            .field("id", &self.id)
+            .field("category", &self.category)
+            .field("pattern", &self.pattern)
+            .field("action", &self.action)
+            .field("priority", &self.priority)
+            .field("constant", &self.constant)
+            .field("dictionary", &self.dictionary.as_ref().map_or(0, BTreeMap::len))
+            .field("enabled", &self.enabled)
+            .finish()
+    }
 }
 
 impl RuntimeConfig {
@@ -210,27 +257,51 @@ fn to_policy_profile(profile_id: &str, profile: &SanitizationProfile) -> PolicyP
     let mut custom_rules = profile
         .custom_rules
         .iter()
+        .filter(|rule| rule.action != RuleAction::Dictionary)
         .map(|rule| CustomRule {
             rule_id: rule.id.clone(),
             category: rule.category,
-            pattern: rule.pattern.clone(),
-            action: rule.action,
+            pattern: rule
+                .pattern
+                .clone()
+                .expect("non-dictionary custom rule has a validated pattern"),
+            action: rule.action.policy_action(),
             priority: rule.priority,
-            replacement_template: rule.replacement.clone(),
+            replacement_template: rule.action.replacement_template(rule.constant.as_deref()),
             enabled: rule.enabled,
             deterministic: None,
         })
         .collect::<Vec<_>>();
     custom_rules.extend(deterministic_rules(profile));
 
+    let dictionary_rules = profile
+        .custom_rules
+        .iter()
+        .filter(|rule| rule.action == RuleAction::Dictionary)
+        .map(|rule| DictionaryRule {
+            rule_id: rule.id.clone(),
+            category: rule.category,
+            priority: rule.priority,
+            enabled: rule.enabled,
+            words: rule
+                .dictionary
+                .clone()
+                .expect("dictionary custom rule has a validated dictionary"),
+        })
+        .collect();
+
     PolicyProfile {
         profile_id: profile_id.to_string(),
         mode_default: profile.mode_default,
         category_actions: CategoryActions {
-            secrets: profile.categories.secrets,
-            pii: profile.categories.pii,
-            corporate_markers: profile.categories.corporate_markers,
-            custom: profile.categories.custom.unwrap_or(profile.categories.corporate_markers),
+            secrets: profile.categories.secrets.policy_action(),
+            pii: profile.categories.pii.policy_action(),
+            corporate_markers: profile.categories.corporate_markers.policy_action(),
+            custom: profile
+                .categories
+                .custom
+                .unwrap_or(profile.categories.corporate_markers)
+                .policy_action(),
         },
         mask_visible_suffix: profile.mask_visible_suffix,
         max_hits_per_request: profile.max_hits_per_request,
@@ -238,6 +309,7 @@ fn to_policy_profile(profile_id: &str, profile: &SanitizationProfile) -> PolicyP
         custom_rules,
         disabled_builtin_rules: profile.disabled_builtin_rules.clone(),
         ner_enabled: profile.ner_enabled,
+        dictionary_rules,
     }
 }
 
@@ -267,9 +339,11 @@ fn deterministic_rules(profile: &SanitizationProfile) -> Vec<CustomRule> {
                 ),
                 category: recognizer.category,
                 pattern: pattern.expression.clone(),
-                action: recognizer.action,
+                action: recognizer.action.policy_action(),
                 priority: recognizer.family_priority.saturating_add(pattern.base_score),
-                replacement_template: recognizer.replacement.clone(),
+                replacement_template: recognizer
+                    .action
+                    .replacement_template(recognizer.constant.as_deref()),
                 enabled: recognizer.enabled,
                 deterministic: Some(DeterministicRuleMetadata {
                     recognizer_id: recognizer.id.clone(),
@@ -316,9 +390,11 @@ fn deterministic_rules(profile: &SanitizationProfile) -> Vec<CustomRule> {
                 rule_id: format!("deterministic.{}.denylist.{index}", recognizer.id),
                 category: recognizer.category,
                 pattern: format!(r"\A{escaped}\z"),
-                action: recognizer.action,
+                action: recognizer.action.policy_action(),
                 priority: recognizer.family_priority.saturating_add(1000),
-                replacement_template: recognizer.replacement.clone(),
+                replacement_template: recognizer
+                    .action
+                    .replacement_template(recognizer.constant.as_deref()),
                 enabled: recognizer.enabled,
                 deterministic: Some(DeterministicRuleMetadata {
                     recognizer_id: recognizer.id.clone(),
@@ -380,9 +456,9 @@ fn default_minimal_profile() -> SanitizationProfile {
     SanitizationProfile {
         mode_default: EvaluationMode::Enforce,
         categories: CategoryActionsConfig {
-            secrets: PolicyAction::Mask,
-            pii: PolicyAction::Allow,
-            corporate_markers: PolicyAction::Allow,
+            secrets: CategoryAction::Mask,
+            pii: CategoryAction::Allow,
+            corporate_markers: CategoryAction::Allow,
             custom: None,
         },
         mask_visible_suffix: 4,
@@ -399,9 +475,9 @@ fn default_strict_profile() -> SanitizationProfile {
     SanitizationProfile {
         mode_default: EvaluationMode::Enforce,
         categories: CategoryActionsConfig {
-            secrets: PolicyAction::Block,
-            pii: PolicyAction::Redact,
-            corporate_markers: PolicyAction::Mask,
+            secrets: CategoryAction::Block,
+            pii: CategoryAction::Redact,
+            corporate_markers: CategoryAction::Mask,
             custom: None,
         },
         mask_visible_suffix: 4,
@@ -418,9 +494,9 @@ fn default_custom_profile() -> SanitizationProfile {
     SanitizationProfile {
         mode_default: EvaluationMode::DryRun,
         categories: CategoryActionsConfig {
-            secrets: PolicyAction::Redact,
-            pii: PolicyAction::Mask,
-            corporate_markers: PolicyAction::Mask,
+            secrets: CategoryAction::Redact,
+            pii: CategoryAction::Mask,
+            corporate_markers: CategoryAction::Mask,
             custom: None,
         },
         mask_visible_suffix: 4,
@@ -442,10 +518,10 @@ mod tests {
     };
 
     use super::{
-        default_max_hits_per_request, to_policy_profile, CategoryActionsConfig,
-        DeterministicContextConfig, DeterministicNormalizationMode, DeterministicPatternConfig,
-        DeterministicRecognizerConfig, DeterministicValidatorConfig, DeterministicValidatorKind,
-        RuntimeConfig, SanitizationProfile,
+        default_max_hits_per_request, to_policy_profile, CategoryAction, CategoryActionsConfig,
+        CustomRuleConfig, DeterministicContextConfig, DeterministicNormalizationMode,
+        DeterministicPatternConfig, DeterministicRecognizerConfig, DeterministicValidatorConfig,
+        DeterministicValidatorKind, RuleAction, RuntimeConfig, SanitizationProfile,
     };
 
     #[test]
@@ -489,7 +565,7 @@ sanitization:
       mode_default: dry_run
       categories:
         secrets: redact
-        pii: pkv
+        pii: token
         corporate_markers: mask
       mask_visible_suffix: 4
 "#;
@@ -567,6 +643,49 @@ sanitization:
     }
 
     #[test]
+    fn dictionary_rule_reaches_the_policy_profile_with_operator_attributes() {
+        let rule: CustomRuleConfig = serde_yaml::from_str(
+            r#"
+id: custom.words
+category: custom
+action: dictionary
+priority: 900
+enabled: false
+dictionary:
+  secret: с3кр3т
+"#,
+        )
+        .expect("dictionary custom rule must parse");
+        let profile = SanitizationProfile {
+            mode_default: pokrov_core::types::EvaluationMode::Enforce,
+            categories: CategoryActionsConfig {
+                secrets: CategoryAction::Allow,
+                pii: CategoryAction::Allow,
+                corporate_markers: CategoryAction::Allow,
+                custom: None,
+            },
+            mask_visible_suffix: 4,
+            max_hits_per_request: default_max_hits_per_request(),
+            custom_rules: vec![rule],
+            disabled_builtin_rules: Vec::new(),
+            deterministic_recognizers: Vec::new(),
+            allow_empty_matches: false,
+            ner_enabled: false,
+        };
+
+        let policy = to_policy_profile("strict", &profile);
+
+        assert_eq!(policy.dictionary_rules.len(), 1);
+        let dictionary = &policy.dictionary_rules[0];
+        assert_eq!(dictionary.rule_id, "custom.words");
+        assert_eq!(dictionary.category, pokrov_core::types::DetectionCategory::Custom);
+        assert_eq!(dictionary.priority, 900);
+        assert!(!dictionary.enabled);
+        assert_eq!(dictionary.words.get("secret").map(String::as_str), Some("с3кр3т"));
+        assert!(policy.custom_rules.is_empty());
+    }
+
+    #[test]
     fn rehydration_token_hex_len_defaults_to_16_and_parses_explicit_values() {
         let raw = r#"
 server:
@@ -601,9 +720,9 @@ sanitization:
         let profile = SanitizationProfile {
             mode_default: pokrov_core::types::EvaluationMode::Enforce,
             categories: CategoryActionsConfig {
-                secrets: PolicyAction::Block,
-                pii: PolicyAction::Redact,
-                corporate_markers: PolicyAction::Mask,
+                secrets: CategoryAction::Block,
+                pii: CategoryAction::Redact,
+                corporate_markers: CategoryAction::Mask,
                 custom: None,
             },
             mask_visible_suffix: 4,
@@ -613,14 +732,14 @@ sanitization:
             deterministic_recognizers: vec![DeterministicRecognizerConfig {
                 id: "payment_card".to_string(),
                 category: pokrov_core::types::DetectionCategory::Secrets,
-                action: PolicyAction::Block,
+                action: RuleAction::Block,
                 family_priority: 500,
                 enabled: true,
                 patterns: Vec::new(),
                 denylist_exact: vec!["4111 1111 1111 1111".to_string()],
                 allowlist_exact: Vec::new(),
                 context: None,
-                replacement: None,
+                constant: None,
             }],
             allow_empty_matches: false,
             ner_enabled: false,
@@ -644,9 +763,9 @@ sanitization:
         let profile = SanitizationProfile {
             mode_default: pokrov_core::types::EvaluationMode::Enforce,
             categories: CategoryActionsConfig {
-                secrets: PolicyAction::Block,
-                pii: PolicyAction::Redact,
-                corporate_markers: PolicyAction::Mask,
+                secrets: CategoryAction::Block,
+                pii: CategoryAction::Redact,
+                corporate_markers: CategoryAction::Mask,
                 custom: None,
             },
             mask_visible_suffix: 4,
@@ -656,7 +775,7 @@ sanitization:
             deterministic_recognizers: vec![DeterministicRecognizerConfig {
                 id: "payment_card".to_string(),
                 category: pokrov_core::types::DetectionCategory::Secrets,
-                action: PolicyAction::Block,
+                action: RuleAction::Block,
                 family_priority: 600,
                 enabled: true,
                 patterns: vec![DeterministicPatternConfig {
@@ -678,7 +797,7 @@ sanitization:
                     window: 16,
                     suppress_on_negative: true,
                 }),
-                replacement: None,
+                constant: None,
             }],
             allow_empty_matches: false,
             ner_enabled: false,

@@ -1,5 +1,7 @@
 use serde_json::json;
 
+mod substitution;
+
 use super::{
     hex_encode, rehydrate_text, rehydrate_value, RehydrationMap, SseStreamRehydrator, TokenDeriver,
     DEFAULT_TOKEN_HEX_LEN, MAX_TOKEN_BYTES, TOKEN_PREFIX, TOKEN_SUFFIX,

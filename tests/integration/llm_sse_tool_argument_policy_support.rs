@@ -60,15 +60,14 @@ sanitization:
         - id: custom.tool_marker
           category: custom
           pattern: 'acme"corp'
-          action: replace
-          replacement: "[PKV_TOKEN]"
+          action: token
           priority: 100
           enabled: true
         - id: custom.policy_marker
           category: custom
           pattern: "rewrite-me"
-          action: replace
-          replacement: "POLICY-RAN"
+          action: constant
+          constant: "POLICY-RAN"
           priority: 200
           enabled: true
     custom:
@@ -83,15 +82,14 @@ sanitization:
         - id: custom.tool_marker
           category: custom
           pattern: 'acme"corp'
-          action: replace
-          replacement: "[PKV_TOKEN]"
+          action: token
           priority: 100
           enabled: true
         - id: custom.token_mutator
           category: custom
           pattern: "__PKV_"
-          action: replace
-          replacement: "[POLICY]"
+          action: constant
+          constant: "[POLICY]"
           priority: 200
           enabled: true
     minimal:
@@ -106,8 +104,7 @@ sanitization:
         - id: custom.tool_marker
           category: custom
           pattern: 'acme"corp'
-          action: replace
-          replacement: "[PKV_TOKEN]"
+          action: token
           priority: 100
           enabled: true
         - id: custom.output_block

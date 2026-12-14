@@ -637,6 +637,7 @@ mod tests {
                         deterministic: None,
                     }],
                     ner_enabled: false,
+                    dictionary_rules: Vec::new(),
                 },
             )]),
         })
@@ -777,6 +778,7 @@ mod tests {
                         deterministic: None,
                     }],
                     ner_enabled: false,
+                    dictionary_rules: Vec::new(),
                 },
             )]),
         })

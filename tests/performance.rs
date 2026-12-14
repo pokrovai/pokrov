@@ -20,6 +20,10 @@ pub mod prompt_guard_baseline_test_support;
 #[cfg(not(debug_assertions))]
 #[path = "performance/prompt_guard_baseline.rs"]
 mod prompt_guard_baseline;
+
+#[cfg(not(debug_assertions))]
+#[path = "performance/reversible_substitution_overhead.rs"]
+mod reversible_substitution_overhead;
 #[path = "performance/responses_proxy_overhead_budget.rs"]
 mod responses_proxy_overhead_budget;
 #[path = "common/sanitization_analyzer_contract_test_support.rs"]

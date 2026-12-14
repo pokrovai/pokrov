@@ -49,8 +49,7 @@ sanitization:
         - id: custom.marker
           category: custom
           pattern: '{rule_pattern}'
-          action: replace
-          replacement: "[PKV_TOKEN]"
+          action: token
           priority: 100
           enabled: true
 llm:

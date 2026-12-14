@@ -8,7 +8,7 @@ use regex::Regex;
 use crate::{
     error::{ConfigError, ValidationIssue},
     model::{
-        ApiKeyBinding, CategoryActionsConfig, CustomRuleConfig, DeterministicRecognizerConfig,
+        ApiKeyBinding, CategoryAction, CategoryActionsConfig, DeterministicRecognizerConfig,
         GatewayAuthMode, LlmConfig, LlmProviderConfig, LlmRouteConfig, McpConfig,
         McpServerDefinition, PromptInjectionConfig, PromptInjectionProviderConfig,
         PromptInjectionSourceSetting, ProviderHeaders, RuntimeConfig, SanitizationProfile,
@@ -23,6 +23,9 @@ use crate::{
 mod guards;
 
 pub(crate) use guards::validate_guard_config;
+
+mod dictionary;
+mod rule_action;
 
 pub fn validate_runtime_config(config: &RuntimeConfig, path: &Path) -> Result<(), ConfigError> {
     let mut issues = Vec::new();
@@ -305,8 +308,8 @@ fn validate_sanitization(config: &RuntimeConfig, issues: &mut Vec<ValidationIssu
 /// recommended for real deployments.
 const MIN_REHYDRATION_KEY_BYTES: usize = 16;
 
-// The `[PKV_TOKEN]` sentinel requires resolvable key material; otherwise
-// deterministic token derivation is impossible and the engine fails closed.
+// The `token` and `dictionary` actions require resolvable key material;
+// otherwise the engine refuses to start.
 fn validate_rehydration_key(config: &RuntimeConfig, issues: &mut Vec<ValidationIssue>) {
     let marker_used = [
         ("minimal", &config.sanitization.profiles.minimal),
@@ -314,7 +317,7 @@ fn validate_rehydration_key(config: &RuntimeConfig, issues: &mut Vec<ValidationI
         ("custom", &config.sanitization.profiles.custom),
     ]
     .into_iter()
-    .any(|(_, profile)| profile_uses_reversible_marker(profile));
+    .any(|(_, profile)| rule_action::profile_uses_rehydration_key(profile));
 
     if !marker_used {
         return;
@@ -323,7 +326,7 @@ fn validate_rehydration_key(config: &RuntimeConfig, issues: &mut Vec<ValidationI
     let Some(raw) = config.sanitization.rehydration_key.as_deref() else {
         issues.push(ValidationIssue::new(
             "sanitization.rehydration_key",
-            "must be set when any profile uses [PKV_TOKEN] replacement",
+            "must be set when any profile uses action token or dictionary",
         ));
         return;
     };
@@ -360,16 +363,6 @@ fn validate_rehydration_key(config: &RuntimeConfig, issues: &mut Vec<ValidationI
     }
 }
 
-fn profile_uses_reversible_marker(profile: &SanitizationProfile) -> bool {
-    profile.categories.pii == pokrov_core::types::PolicyAction::Replace
-        || profile.custom_rules.iter().any(|rule| {
-            rule.replacement.as_deref() == Some(pokrov_core::rehydrate::REVERSIBLE_TEMPLATE)
-        })
-        || profile.deterministic_recognizers.iter().any(|recognizer| {
-            recognizer.replacement.as_deref() == Some(pokrov_core::rehydrate::REVERSIBLE_TEMPLATE)
-        })
-}
-
 fn validate_profile(
     profile_id: &str,
     profile: &SanitizationProfile,
@@ -394,7 +387,13 @@ fn validate_profile(
 
     let mut ids = HashSet::new();
     for (idx, rule) in profile.custom_rules.iter().enumerate() {
-        validate_custom_rule(profile_id, idx, profile.allow_empty_matches, rule, issues);
+        rule_action::validate_custom_rule(
+            profile_id,
+            idx,
+            profile.allow_empty_matches,
+            rule,
+            issues,
+        );
 
         if !ids.insert(rule.id.clone()) {
             issues.push(ValidationIssue::new(
@@ -403,6 +402,7 @@ fn validate_profile(
             ));
         }
     }
+    rule_action::validate_dictionary_uniqueness(profile_id, &profile.custom_rules, issues);
 
     validate_deterministic_recognizers(profile_id, &profile.deterministic_recognizers, issues);
 }
@@ -481,14 +481,7 @@ fn validate_deterministic_recognizers(
             }
         }
 
-        if recognizer.action == pokrov_core::types::PolicyAction::Replace
-            && recognizer.replacement.is_none()
-        {
-            issues.push(ValidationIssue::new(
-                format!("{base_path}.replacement"),
-                "is required when action=replace",
-            ));
-        }
+        rule_action::validate_recognizer_action(&base_path, recognizer, issues);
     }
 }
 
@@ -507,57 +500,12 @@ fn validate_categories(
             continue;
         };
 
-        if action == pokrov_core::types::PolicyAction::Replace && category != "pii" {
+        if action == CategoryAction::Token && category != "pii" {
             issues.push(ValidationIssue::new(
                 format!("sanitization.profiles.{profile_id}.categories.{category}"),
-                "replace action is allowed only for custom rules or the pii category",
+                "token action is allowed only for the pii category",
             ));
         }
-    }
-}
-
-fn validate_custom_rule(
-    profile_id: &str,
-    idx: usize,
-    allow_empty_matches: bool,
-    rule: &CustomRuleConfig,
-    issues: &mut Vec<ValidationIssue>,
-) {
-    if rule.id.trim().is_empty() {
-        issues.push(ValidationIssue::new(
-            format!("sanitization.profiles.{profile_id}.custom_rules[{idx}].id"),
-            "must not be empty",
-        ));
-    }
-
-    if rule.pattern.trim().is_empty() {
-        issues.push(ValidationIssue::new(
-            format!("sanitization.profiles.{profile_id}.custom_rules[{idx}].pattern"),
-            "must not be empty",
-        ));
-        return;
-    }
-
-    let Ok(matcher) = Regex::new(&rule.pattern) else {
-        issues.push(ValidationIssue::new(
-            format!("sanitization.profiles.{profile_id}.custom_rules[{idx}].pattern"),
-            "must be a valid regular expression",
-        ));
-        return;
-    };
-
-    if !allow_empty_matches && matcher.is_match("") {
-        issues.push(ValidationIssue::new(
-            format!("sanitization.profiles.{profile_id}.custom_rules[{idx}].pattern"),
-            "must not produce empty matches unless allow_empty_matches=true",
-        ));
-    }
-
-    if rule.action == pokrov_core::types::PolicyAction::Replace && rule.replacement.is_none() {
-        issues.push(ValidationIssue::new(
-            format!("sanitization.profiles.{profile_id}.custom_rules[{idx}].replacement"),
-            "is required when action=replace",
-        ));
     }
 }
 

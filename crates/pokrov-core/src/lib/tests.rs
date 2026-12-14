@@ -45,6 +45,7 @@ fn engine() -> SanitizationEngine {
             deterministic: None,
         }],
         ner_enabled: true,
+        dictionary_rules: Vec::new(),
     };
 
     let minimal = PolicyProfile {
@@ -62,6 +63,7 @@ fn engine() -> SanitizationEngine {
         disabled_builtin_rules: Vec::new(),
         custom_rules: Vec::new(),
         ner_enabled: false,
+        dictionary_rules: Vec::new(),
     };
 
     let custom = PolicyProfile {
@@ -79,6 +81,7 @@ fn engine() -> SanitizationEngine {
         disabled_builtin_rules: Vec::new(),
         custom_rules: Vec::new(),
         ner_enabled: false,
+        dictionary_rules: Vec::new(),
     };
 
     let profiles = BTreeMap::from([
@@ -173,6 +176,7 @@ fn conflicting_partial_transforms_stay_deterministic_across_rule_order() {
             disabled_builtin_rules: Vec::new(),
             custom_rules,
             ner_enabled: false,
+            dictionary_rules: Vec::new(),
         })
     }
 
@@ -297,6 +301,7 @@ fn foundation_trace_plan_changes_when_mask_suffix_changes() {
                 deterministic: None,
             }],
             ner_enabled: false,
+            dictionary_rules: Vec::new(),
         })
     }
 
@@ -410,6 +415,7 @@ fn deterministic_candidates_total_counts_only_deterministic_hits() {
             }),
         }],
         ner_enabled: false,
+        dictionary_rules: Vec::new(),
     });
 
     let result = engine
@@ -459,6 +465,7 @@ fn allow_all_profile(custom_rules: Vec<CustomRule>) -> PolicyProfile {
         disabled_builtin_rules: Vec::new(),
         custom_rules,
         ner_enabled: false,
+        dictionary_rules: Vec::new(),
     }
 }
 

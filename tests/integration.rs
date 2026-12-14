@@ -136,6 +136,8 @@ mod responses_policy_block_path;
 mod responses_stream_happy_path;
 #[path = "integration/responses_stream_malformed_chunk_path.rs"]
 mod responses_stream_malformed_chunk_path;
+#[path = "integration/reversible_substitution_path.rs"]
+mod reversible_substitution_path;
 #[path = "integration/reversible_tokenization_path.rs"]
 mod reversible_tokenization_path;
 #[path = "common/prompt_guard_restoration_test_support.rs"]

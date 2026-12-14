@@ -48,6 +48,7 @@ pub fn foundation_engine() -> SanitizationEngine {
             },
         ],
         ner_enabled: true,
+        dictionary_rules: Vec::new(),
     };
 
     let profiles = BTreeMap::from([("strict".to_string(), strict)]);

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -179,8 +179,33 @@ impl CategoryActions {
     }
 }
 
+/// One `action: dictionary` rule of a profile: several literal words that
+/// share the rule identity carried by the engine's generated rules.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DictionaryRule {
+    pub rule_id: String,
+    pub category: DetectionCategory,
+    pub priority: u16,
+    pub enabled: bool,
+    pub words: BTreeMap<String, String>,
+}
+
+// Word and stand-in text is secret; the manual implementation renders only
+// the entry count where the derive would print the whole map.
+impl fmt::Debug for DictionaryRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DictionaryRule")
+            .field("rule_id", &self.rule_id)
+            .field("category", &self.category)
+            .field("priority", &self.priority)
+            .field("enabled", &self.enabled)
+            .field("words", &self.words.len())
+            .finish()
+    }
+}
+
 /// Profile-level policy configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyProfile {
     pub profile_id: String,
     pub mode_default: EvaluationMode,
@@ -196,6 +221,28 @@ pub struct PolicyProfile {
     pub disabled_builtin_rules: Vec<String>,
     #[serde(default)]
     pub ner_enabled: bool,
+    /// Dictionary rules of the profile. An empty list disables the feature.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dictionary_rules: Vec<DictionaryRule>,
+}
+
+impl fmt::Debug for PolicyProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PolicyProfile")
+            .field("profile_id", &self.profile_id)
+            .field("mode_default", &self.mode_default)
+            .field("category_actions", &self.category_actions)
+            .field("mask_visible_suffix", &self.mask_visible_suffix)
+            .field("max_hits_per_request", &self.max_hits_per_request)
+            .field("custom_rules", &self.custom_rules)
+            .field("custom_rules_enabled", &self.custom_rules_enabled)
+            .field("disabled_builtin_rules", &self.disabled_builtin_rules)
+            .field("ner_enabled", &self.ner_enabled)
+            // Debug output is loggable: expose only the rule count, never
+            // words or stand-in values.
+            .field("dictionary_rules", &self.dictionary_rules.len())
+            .finish()
+    }
 }
 
 const fn default_max_hits_per_request() -> u32 {

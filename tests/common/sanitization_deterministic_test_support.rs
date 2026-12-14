@@ -1,14 +1,15 @@
 use pokrov_config::model::{
     DeterministicNormalizationMode, DeterministicPatternConfig, DeterministicRecognizerConfig,
+    RuleAction,
 };
-use pokrov_core::types::{DetectionCategory, PolicyAction};
+use pokrov_core::types::DetectionCategory;
 
 /// Returns a baseline deterministic recognizer fixture reused by contract and flow tests.
 pub fn payment_card_recognizer_fixture() -> DeterministicRecognizerConfig {
     DeterministicRecognizerConfig {
         id: "payment_card".to_string(),
         category: DetectionCategory::Secrets,
-        action: PolicyAction::Block,
+        action: RuleAction::Block,
         family_priority: 600,
         enabled: true,
         patterns: vec![DeterministicPatternConfig {
@@ -20,7 +21,7 @@ pub fn payment_card_recognizer_fixture() -> DeterministicRecognizerConfig {
         }],
         denylist_exact: vec!["9999 0000 0000 0000".to_string()],
         allowlist_exact: vec!["4111 1111 1111 1111".to_string()],
-        replacement: None,
+        constant: None,
         context: None,
     }
 }

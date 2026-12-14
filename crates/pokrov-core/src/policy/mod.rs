@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 
-use crate::types::{DetectionCategory, DetectionHit, PolicyAction, ResolvedSpan};
+use crate::{
+    rehydrate::CompiledSubstitution,
+    types::{DetectionCategory, DetectionHit, PolicyAction, ResolvedSpan},
+};
 
 pub fn resolve_overlaps(hits: &[DetectionHit]) -> Vec<ResolvedSpan> {
     let mut ordered_hits = hits.iter().collect::<Vec<_>>();
@@ -22,14 +25,7 @@ pub fn resolve_overlaps(hits: &[DetectionHit]) -> Vec<ResolvedSpan> {
                 resolved.push(to_span(hit, Vec::new()));
             }
             Some(last) => {
-                let new_wins = compare_winner(
-                    hit.action,
-                    hit.priority,
-                    &hit.rule_id,
-                    last.effective_action,
-                    last.priority,
-                    &last.winning_rule_id,
-                );
+                let new_wins = compare_winner(hit, last);
 
                 if new_wins {
                     let mut suppressed = vec![last.winning_rule_id.clone()];
@@ -101,18 +97,29 @@ fn to_span(hit: &DetectionHit, suppressed_rule_ids: Vec<String>) -> ResolvedSpan
     }
 }
 
-fn compare_winner(
-    new_action: PolicyAction,
-    new_priority: u16,
-    new_rule_id: &str,
-    old_action: PolicyAction,
-    old_priority: u16,
-    old_rule_id: &str,
-) -> bool {
-    new_action.strictness_rank() > old_action.strictness_rank()
-        || (new_action == old_action
-            && (new_priority > old_priority
-                || (new_priority == old_priority && new_rule_id < old_rule_id)))
+fn is_substitution_template(template: Option<&str>) -> bool {
+    template.is_some_and(|template| CompiledSubstitution::template_index(template).is_some())
+}
+
+/// Actions that always win over a dictionary stand-in: a stand-in value
+/// must never downgrade an operator's mask, redact or block decision.
+fn overrides_substitution(action: PolicyAction) -> bool {
+    matches!(action, PolicyAction::Mask | PolicyAction::Redact | PolicyAction::Block)
+}
+
+fn compare_winner(hit: &DetectionHit, last: &ResolvedSpan) -> bool {
+    let new_is_substitution = is_substitution_template(hit.replacement_template.as_deref());
+    let old_is_substitution = is_substitution_template(last.replacement_template.as_deref());
+    if new_is_substitution && overrides_substitution(last.effective_action) {
+        return false;
+    }
+    if old_is_substitution && overrides_substitution(hit.action) {
+        return true;
+    }
+    hit.action.strictness_rank() > last.effective_action.strictness_rank()
+        || (hit.action == last.effective_action
+            && (hit.priority > last.priority
+                || (hit.priority == last.priority && hit.rule_id < last.winning_rule_id)))
 }
 
 #[cfg(test)]
@@ -150,6 +157,38 @@ mod tests {
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].winning_rule_id, "rule-b");
         assert_eq!(resolved[0].effective_action, PolicyAction::Block);
+    }
+
+    #[test]
+    fn overlapping_mask_hit_wins_when_substitution_is_incumbent() {
+        let hits = vec![
+            DetectionHit {
+                rule_id: "custom.words".to_string(),
+                category: DetectionCategory::Custom,
+                json_pointer: "/payload".to_string(),
+                start: 0,
+                end: 6,
+                action: PolicyAction::Replace,
+                priority: 99,
+                replacement_template: Some("[PKV_SUBST:0]".to_string()),
+            },
+            DetectionHit {
+                rule_id: "custom.mask".to_string(),
+                category: DetectionCategory::Custom,
+                json_pointer: "/payload".to_string(),
+                start: 3,
+                end: 9,
+                action: PolicyAction::Mask,
+                priority: 1,
+                replacement_template: None,
+            },
+        ];
+
+        let resolved = resolve_overlaps(&hits);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].winning_rule_id, "custom.mask");
+        assert_eq!(resolved[0].effective_action, PolicyAction::Mask);
+        assert_eq!(resolved[0].suppressed_rule_ids, ["custom.words"]);
     }
 
     #[test]
@@ -271,3 +310,7 @@ mod tests {
         assert_eq!(counts.get("pii"), Some(&2));
     }
 }
+
+#[cfg(test)]
+#[path = "action_precedence_tests.rs"]
+mod action_precedence_tests;

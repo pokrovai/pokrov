@@ -57,6 +57,7 @@ fn engine_with_rules(custom_rules: Vec<CustomRule>) -> SanitizationEngine {
         disabled_builtin_rules: Vec::new(),
         custom_rules,
         ner_enabled: false,
+        dictionary_rules: Vec::new(),
     };
     SanitizationEngine::new(EvaluatorConfig {
         default_profile: "strict".to_string(),

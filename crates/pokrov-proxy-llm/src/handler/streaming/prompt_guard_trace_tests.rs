@@ -166,6 +166,7 @@ fn blocking_engine() -> SanitizationEngine {
         custom_rules_enabled: true,
         disabled_builtin_rules: Vec::new(),
         ner_enabled: false,
+        dictionary_rules: Vec::new(),
     };
     SanitizationEngine::new(EvaluatorConfig {
         default_profile: "strict".to_string(),

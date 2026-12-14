@@ -37,6 +37,7 @@ fn instruction_role_engine() -> SanitizationEngine {
             deterministic: None,
         }],
         ner_enabled: false,
+        dictionary_rules: Vec::new(),
     };
 
     SanitizationEngine::new(EvaluatorConfig {

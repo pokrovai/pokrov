@@ -49,8 +49,7 @@ sanitization:
         - id: custom.acme_marker
           category: custom
           pattern: "(?i)acme"
-          action: replace
-          replacement: "[PKV_TOKEN]"
+          action: token
           priority: 100
           enabled: true
 llm:

@@ -14,6 +14,7 @@ mod escaping;
 mod fallback;
 mod limits;
 mod restore;
+mod substitution;
 
 fn deriver() -> TokenDeriver {
     TokenDeriver::new(b"task-one-tool-arguments")

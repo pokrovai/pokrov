@@ -1,15 +1,16 @@
 use std::{collections::BTreeMap, path::Path};
 
-use pokrov_core::types::{DetectionCategory, EvaluationMode, PolicyAction};
+use pokrov_core::types::{DetectionCategory, EvaluationMode};
 
 use super::validate_runtime_config;
 use crate::model::{
-    ApiKeyBinding, AuthConfig, CategoryActionsConfig, CustomRuleConfig, DeterministicPatternConfig,
-    DeterministicRecognizerConfig, IdentityConfig, IdentitySource, LlmConfig, LlmDefaultsConfig,
-    LlmProviderAuthConfig, LlmProviderConfig, LlmRouteConfig, LogFormat, LogLevel, LoggingConfig,
-    McpConfig, McpDefaultsConfig, McpServerDefinition, McpToolPolicy, ObservabilityConfig,
-    RuntimeConfig, SanitizationConfig, SanitizationProfile, SanitizationProfiles, SecurityConfig,
-    ServerConfig, ShutdownConfig, TlsServerConfig, ToolArgumentConstraints, UpstreamAuthMode,
+    ApiKeyBinding, AuthConfig, CategoryAction, CategoryActionsConfig, CustomRuleConfig,
+    DeterministicPatternConfig, DeterministicRecognizerConfig, IdentityConfig, IdentitySource,
+    LlmConfig, LlmDefaultsConfig, LlmProviderAuthConfig, LlmProviderConfig, LlmRouteConfig,
+    LogFormat, LogLevel, LoggingConfig, McpConfig, McpDefaultsConfig, McpServerDefinition,
+    McpToolPolicy, ObservabilityConfig, RuleAction, RuntimeConfig, SanitizationConfig,
+    SanitizationProfile, SanitizationProfiles, SecurityConfig, ServerConfig, ShutdownConfig,
+    TlsServerConfig, ToolArgumentConstraints, UpstreamAuthMode,
 };
 
 fn valid_config() -> RuntimeConfig {
@@ -56,9 +57,9 @@ fn valid_config() -> RuntimeConfig {
                 minimal: SanitizationProfile {
                     mode_default: EvaluationMode::Enforce,
                     categories: CategoryActionsConfig {
-                        secrets: PolicyAction::Mask,
-                        pii: PolicyAction::Allow,
-                        corporate_markers: PolicyAction::Allow,
+                        secrets: CategoryAction::Mask,
+                        pii: CategoryAction::Allow,
+                        corporate_markers: CategoryAction::Allow,
                         custom: None,
                     },
                     mask_visible_suffix: 4,
@@ -72,9 +73,9 @@ fn valid_config() -> RuntimeConfig {
                 strict: SanitizationProfile {
                     mode_default: EvaluationMode::Enforce,
                     categories: CategoryActionsConfig {
-                        secrets: PolicyAction::Block,
-                        pii: PolicyAction::Redact,
-                        corporate_markers: PolicyAction::Mask,
+                        secrets: CategoryAction::Block,
+                        pii: CategoryAction::Redact,
+                        corporate_markers: CategoryAction::Mask,
                         custom: None,
                     },
                     mask_visible_suffix: 4,
@@ -88,9 +89,9 @@ fn valid_config() -> RuntimeConfig {
                 custom: SanitizationProfile {
                     mode_default: EvaluationMode::DryRun,
                     categories: CategoryActionsConfig {
-                        secrets: PolicyAction::Redact,
-                        pii: PolicyAction::Mask,
-                        corporate_markers: PolicyAction::Mask,
+                        secrets: CategoryAction::Redact,
+                        pii: CategoryAction::Mask,
+                        corporate_markers: CategoryAction::Mask,
                         custom: None,
                     },
                     mask_visible_suffix: 4,
@@ -98,10 +99,11 @@ fn valid_config() -> RuntimeConfig {
                     custom_rules: vec![CustomRuleConfig {
                         id: "custom.pattern".to_string(),
                         category: DetectionCategory::Custom,
-                        pattern: "(?i)project\\s+andromeda".to_string(),
-                        action: PolicyAction::Redact,
+                        pattern: Some("(?i)project\\s+andromeda".to_string()),
+                        action: RuleAction::Redact,
                         priority: 100,
-                        replacement: None,
+                        constant: None,
+                        dictionary: None,
                         enabled: true,
                     }],
                     disabled_builtin_rules: Vec::new(),
@@ -231,23 +233,21 @@ fn rejects_unknown_api_key_profile() {
 }
 
 #[test]
-fn rejects_replace_custom_rule_without_replacement_template() {
+fn rejects_constant_rule_without_constant_field() {
     let mut config = valid_config();
-    config.sanitization.profiles.custom.custom_rules[0].action = PolicyAction::Replace;
-    config.sanitization.profiles.custom.custom_rules[0].replacement = None;
+    config.sanitization.profiles.custom.custom_rules[0].action = RuleAction::Constant;
+    config.sanitization.profiles.custom.custom_rules[0].constant = None;
 
     let error = validate_runtime_config(&config, Path::new("config.yaml"))
         .expect_err("config should fail validation");
 
-    assert!(error.to_string().contains("is required when action=replace"));
+    assert!(error.to_string().contains("is required when action is constant"));
 }
 
 #[test]
-fn rejects_pkv_token_rule_without_rehydration_key() {
+fn rejects_token_rule_without_rehydration_key() {
     let mut config = valid_config();
-    config.sanitization.profiles.custom.custom_rules[0].action = PolicyAction::Replace;
-    config.sanitization.profiles.custom.custom_rules[0].replacement =
-        Some("[PKV_TOKEN]".to_string());
+    config.sanitization.profiles.custom.custom_rules[0].action = RuleAction::Token;
     config.sanitization.rehydration_key = None;
 
     let error = validate_runtime_config(&config, Path::new("config.yaml"))
@@ -300,9 +300,7 @@ fn enforces_rehydration_token_hex_len_range() {
 #[test]
 fn rejects_rehydration_key_with_invalid_reference_format() {
     let mut config = valid_config();
-    config.sanitization.profiles.custom.custom_rules[0].action = PolicyAction::Replace;
-    config.sanitization.profiles.custom.custom_rules[0].replacement =
-        Some("[PKV_TOKEN]".to_string());
+    config.sanitization.profiles.custom.custom_rules[0].action = RuleAction::Token;
     config.sanitization.rehydration_key = Some("plaintext-key".to_string());
 
     let error = validate_runtime_config(&config, Path::new("config.yaml"))
@@ -312,7 +310,7 @@ fn rejects_rehydration_key_with_invalid_reference_format() {
 }
 
 #[test]
-fn accepts_pkv_token_rule_with_resolvable_rehydration_key() {
+fn accepts_token_rule_with_resolvable_rehydration_key() {
     // File refs keep the test independent of process environment.
     let key_path = std::env::temp_dir()
         .join(format!("pokrov-validate-rehydration-{}.key", std::process::id()));
@@ -320,9 +318,7 @@ fn accepts_pkv_token_rule_with_resolvable_rehydration_key() {
         .expect("temp key file should be written");
 
     let mut config = valid_config();
-    config.sanitization.profiles.custom.custom_rules[0].action = PolicyAction::Replace;
-    config.sanitization.profiles.custom.custom_rules[0].replacement =
-        Some("[PKV_TOKEN]".to_string());
+    config.sanitization.profiles.custom.custom_rules[0].action = RuleAction::Token;
     config.sanitization.rehydration_key = Some(format!("file:{}", key_path.display()));
 
     validate_runtime_config(&config, Path::new("config.yaml"))
@@ -334,9 +330,7 @@ fn accepts_pkv_token_rule_with_resolvable_rehydration_key() {
 #[test]
 fn rejects_unresolvable_rehydration_key_reference() {
     let mut config = valid_config();
-    config.sanitization.profiles.custom.custom_rules[0].action = PolicyAction::Replace;
-    config.sanitization.profiles.custom.custom_rules[0].replacement =
-        Some("[PKV_TOKEN]".to_string());
+    config.sanitization.profiles.custom.custom_rules[0].action = RuleAction::Token;
     config.sanitization.rehydration_key =
         Some("env:POKROV_TEST_UNSET_REHYDRATION_KEY_9F3A".to_string());
 
@@ -362,9 +356,7 @@ fn rejects_short_rehydration_key_material() {
     std::fs::write(&key_path, "x").expect("temp key file should be written");
 
     let mut config = valid_config();
-    config.sanitization.profiles.custom.custom_rules[0].action = PolicyAction::Replace;
-    config.sanitization.profiles.custom.custom_rules[0].replacement =
-        Some("[PKV_TOKEN]".to_string());
+    config.sanitization.profiles.custom.custom_rules[0].action = RuleAction::Token;
     config.sanitization.rehydration_key = Some(format!("file:{}", key_path.display()));
 
     let error = validate_runtime_config(&config, Path::new("config.yaml"))
@@ -966,7 +958,7 @@ fn rejects_duplicate_deterministic_recognizer_ids() {
         DeterministicRecognizerConfig {
             id: "payment_card".to_string(),
             category: DetectionCategory::Secrets,
-            action: PolicyAction::Block,
+            action: RuleAction::Block,
             family_priority: 600,
             enabled: true,
             patterns: vec![DeterministicPatternConfig {
@@ -979,19 +971,19 @@ fn rejects_duplicate_deterministic_recognizer_ids() {
             denylist_exact: Vec::new(),
             allowlist_exact: Vec::new(),
             context: None,
-            replacement: None,
+            constant: None,
         },
         DeterministicRecognizerConfig {
             id: "payment_card".to_string(),
             category: DetectionCategory::Secrets,
-            action: PolicyAction::Block,
+            action: RuleAction::Block,
             family_priority: 600,
             enabled: true,
             patterns: Vec::new(),
             denylist_exact: Vec::new(),
             allowlist_exact: Vec::new(),
             context: None,
-            replacement: None,
+            constant: None,
         },
     ];
 
@@ -1007,7 +999,7 @@ fn rejects_invalid_deterministic_pattern_expression() {
         vec![DeterministicRecognizerConfig {
             id: "invalid_pattern".to_string(),
             category: DetectionCategory::Secrets,
-            action: PolicyAction::Block,
+            action: RuleAction::Block,
             family_priority: 600,
             enabled: true,
             patterns: vec![DeterministicPatternConfig {
@@ -1020,7 +1012,7 @@ fn rejects_invalid_deterministic_pattern_expression() {
             denylist_exact: Vec::new(),
             allowlist_exact: Vec::new(),
             context: None,
-            replacement: None,
+            constant: None,
         }];
 
     let error = validate_runtime_config(&config, Path::new("config.yaml"))

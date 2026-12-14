@@ -8,6 +8,7 @@ use super::*;
 use crate::rehydrate::{EventRehydrator, RehydrationMap, SseStreamRehydrator, TokenDeriver};
 
 mod abbreviation;
+mod substitution;
 
 const FIELDS: [&str; 2] = ["content", "reasoning_content"];
 

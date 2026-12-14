@@ -34,6 +34,7 @@ fn profile(rules: Vec<CustomRule>) -> PolicyProfile {
         disabled_builtin_rules: Vec::new(),
         custom_rules: rules,
         ner_enabled: false,
+        dictionary_rules: Vec::new(),
     }
 }
 

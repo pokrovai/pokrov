@@ -222,22 +222,19 @@ sanitization:
         - id: custom.token_a
           category: custom
           pattern: 'acme"corp'
-          action: replace
-          replacement: "[PKV_TOKEN]"
+          action: token
           priority: 100
           enabled: true
         - id: custom.token_b
           category: custom
           pattern: 'globex"corp'
-          action: replace
-          replacement: "[PKV_TOKEN]"
+          action: token
           priority: 100
           enabled: true
         - id: custom.token_c
           category: custom
           pattern: 'initech"corp'
-          action: replace
-          replacement: "[PKV_TOKEN]"
+          action: token
           priority: 100
           enabled: true
         - id: custom.mask
@@ -255,8 +252,8 @@ sanitization:
         - id: custom.replace
           category: custom
           pattern: "replace-me"
-          action: replace
-          replacement: "REPLACED"
+          action: constant
+          constant: "REPLACED"
           priority: 200
           enabled: true
         - id: custom.block
@@ -488,6 +485,7 @@ pub fn parity_profile() -> PolicyProfile {
             rule("custom.block", "block-me", PolicyAction::Block, None),
         ],
         ner_enabled: false,
+        dictionary_rules: Vec::new(),
     }
 }
 pub fn parity_engine() -> SanitizationEngine {

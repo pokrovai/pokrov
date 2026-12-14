@@ -413,8 +413,8 @@ async fn responses_single_slot_never_overwrites_policy_transformed_role() {
             r#"        - id: custom.role_user_to_{suffix}
           category: custom
           pattern: '{pattern}'
-          action: replace
-          replacement: "{replacement}"
+          action: constant
+          constant: "{replacement}"
           priority: 100
           enabled: true
 "#
@@ -486,8 +486,8 @@ async fn responses_single_slot_never_overwrites_policy_transformed_role() {
             r#"        - id: custom.synthesized_{suffix}
           category: custom
           pattern: '{pattern}'
-          action: replace
-          replacement: "{replacement}"
+          action: constant
+          constant: "{replacement}"
           priority: 100
           enabled: true
 "#

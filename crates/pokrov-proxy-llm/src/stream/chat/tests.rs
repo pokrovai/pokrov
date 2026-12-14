@@ -36,6 +36,7 @@ fn engine() -> SanitizationEngine {
         custom_rules_enabled: false,
         disabled_builtin_rules: Vec::new(),
         ner_enabled: false,
+        dictionary_rules: Vec::new(),
     };
     SanitizationEngine::new(EvaluatorConfig {
         default_profile: "strict".to_string(),
@@ -314,6 +315,7 @@ fn buffered_block_keeps_policy_error_contract() {
         custom_rules_enabled: true,
         disabled_builtin_rules: Vec::new(),
         ner_enabled: false,
+        dictionary_rules: Vec::new(),
     };
     let engine = SanitizationEngine::new(EvaluatorConfig {
         default_profile: "strict".to_string(),
@@ -366,6 +368,7 @@ fn parity_engine() -> SanitizationEngine {
             rule("custom.replace", "replace-me", PolicyAction::Replace, Some("REPLACED")),
         ],
         ner_enabled: false,
+        dictionary_rules: Vec::new(),
     };
     SanitizationEngine::new(EvaluatorConfig {
         default_profile: "strict".to_string(),

@@ -144,8 +144,8 @@ sanitization:
         - id: custom.project_andromeda
           category: corporate_markers
           pattern: "(?i)project\\s+andromeda"
-          action: replace
-          replacement: "[CODE]"
+          action: constant
+          constant: "[CODE]"
           priority: 900
           enabled: true
 "#

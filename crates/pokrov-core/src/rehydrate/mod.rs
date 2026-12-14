@@ -1,12 +1,17 @@
 //! Reversible tokenization: deterministic keyed pseudonyms with per-request
 //! restore maps. Fragments marked by the `[PKV_TOKEN]` replacement template are
 //! substituted with identifier-safe tokens before upstream forwarding and
-//! restored verbatim on the response path back to the client.
+//! restored verbatim on the response path back to the client. Configured
+//! dictionary rules render case-matched stand-in values and are restored from
+//! the same request-scoped map.
 
 use std::{collections::BTreeMap, fmt, ops::Bound};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+use holdback::{holdback_index, is_proper_token_prefix};
+use substitution::SubstitutionTable;
 
 use crate::{traversal::map_string_leaves, types::EvaluateResult};
 
@@ -40,11 +45,17 @@ pub(crate) const MAX_TOKEN_BYTES: usize =
     TOKEN_PREFIX.len() + MAX_TOKEN_HEX_LEN + "_c".len() + 8 + TOKEN_SUFFIX.len();
 
 mod abbreviation;
+mod holdback;
 mod sse;
+mod substitution;
 
 pub use sse::{
     event_boundary_end, has_ambiguous_chat_tool_members, EventRehydrator, SseStreamRehydrator,
     MAX_EVENT_BUFFER_BYTES,
+};
+
+pub use substitution::{
+    compile_substitutions, CompiledSubstitution, MAX_SUBSTITUTION_BYTES, SUBSTITUTION_PLACEHOLDER,
 };
 
 /// Derives deterministic pseudonym tokens from secret key material.
@@ -81,12 +92,14 @@ impl fmt::Debug for TokenDeriver {
     }
 }
 
-/// Per-request token ↔ original map. Deliberately not serializable: original
-/// fragments must never reach audit, logs, or API responses.
+/// Per-request token and substitution-variant map. Deliberately not
+/// serializable: original fragments must never reach audit, logs, or API
+/// responses.
 #[derive(Clone)]
 pub struct RehydrationMap {
     token_to_fragment: BTreeMap<String, String>,
     fragment_to_token: BTreeMap<String, String>,
+    substitutions: SubstitutionTable,
     spans_total: u32,
     token_hex_len: usize,
 }
@@ -96,6 +109,7 @@ impl Default for RehydrationMap {
         Self {
             token_to_fragment: BTreeMap::new(),
             fragment_to_token: BTreeMap::new(),
+            substitutions: SubstitutionTable::default(),
             spans_total: 0,
             token_hex_len: DEFAULT_TOKEN_HEX_LEN,
         }
@@ -118,11 +132,18 @@ impl RehydrationMap {
         Self { token_hex_len: len, ..Self::default() }
     }
 
+    /// Whether no token or substitution variant was recorded for this request.
     pub fn is_empty(&self) -> bool {
-        self.token_to_fragment.is_empty()
+        self.token_to_fragment.is_empty() && !self.substitutions.is_active()
     }
 
-    /// Total resolved spans that were tokenized (same fragment may repeat).
+    /// Whether any substitution variant was registered for this request.
+    pub(crate) fn has_substitutions(&self) -> bool {
+        self.substitutions.is_active()
+    }
+
+    /// Total resolved spans that were tokenized or substituted (same fragment
+    /// may repeat).
     pub fn spans_total(&self) -> u32 {
         self.spans_total
     }
@@ -210,6 +231,7 @@ impl fmt::Debug for RehydrationMap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RehydrationMap")
             .field("tokens", &self.token_to_fragment.len())
+            .field("substitutions", &self.substitutions.len())
             .field("spans_total", &self.spans_total)
             .finish()
     }
@@ -227,24 +249,30 @@ pub struct EvaluateOutcome {
 }
 
 /// Borrowed context threaded through the transform stage so `replace` rules
-/// carrying the reversible sentinel can allocate tokens and record originals.
+/// carrying the reversible sentinel or an index-only substitution template can
+/// allocate tokens or variants and record originals.
 pub struct RehydrationContext<'a> {
     pub deriver: &'a TokenDeriver,
     pub map: &'a mut RehydrationMap,
+    /// Compiled substitutions of the evaluated profile, indexed by the
+    /// `[PKV_SUBST:<index>]` template position.
+    pub substitutions: &'a [CompiledSubstitution],
 }
 
-/// Restore-pass counters. `restored` counts map hits substituted back;
-/// `unrestored` counts `__PKV_` marker occurrences that matched no known
-/// token — model-mutated or foreign tokens left visible by design.
+/// Restore-pass counters. `restored` counts map hits — tokens and substitution
+/// variants — substituted back; `unrestored` counts `__PKV_` marker
+/// occurrences that matched no known token — model-mutated or foreign tokens
+/// left visible by design.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RehydrateReport {
     pub restored: u32,
     pub unrestored: u32,
 }
 
-/// Restores every exact token occurrence in `text`. The input is scanned in a
-/// single pass and restored fragments are never re-scanned, so originals that
-/// themselves contain token-looking text cannot corrupt the output.
+/// Restores every exact token or substitution variant occurrence in `text`.
+/// The input is scanned in a single pass and restored fragments are never
+/// re-scanned, so originals that themselves contain token-looking text cannot
+/// corrupt the output.
 pub fn rehydrate_text(text: &str, map: &RehydrationMap) -> (String, RehydrateReport) {
     if map.is_empty() {
         return (text.to_string(), RehydrateReport::default());
@@ -257,9 +285,9 @@ pub fn rehydrate_text(text: &str, map: &RehydrationMap) -> (String, RehydrateRep
     (restored_text, report)
 }
 
-/// Restores token occurrences across all JSON string leaves, preserving
-/// structure. Takes the value by ownership so empty maps cost no clone on
-/// the hot response path.
+/// Restores token and substitution variant occurrences across all JSON string
+/// leaves, preserving structure. Takes the value by ownership so empty maps
+/// cost no clone on the hot response path.
 pub fn rehydrate_value(value: Value, map: &RehydrationMap) -> (Value, RehydrateReport) {
     if map.is_empty() {
         return (value, RehydrateReport::default());
@@ -274,75 +302,16 @@ pub fn rehydrate_value(value: Value, map: &RehydrationMap) -> (Value, RehydrateR
     (mapped, report)
 }
 
-/// Earliest index at which the pending tail is a proper prefix of a known
-/// token; bytes before it can never complete a token and may be emitted.
-/// Scans `__PKV_` occurrences left to right: complete token matches advance
-/// the resolved boundary so a token's own `__` terminator is not mistaken
-/// for the start of the next token.
-fn holdback_index(pending: &[u8], map: &RehydrationMap) -> usize {
-    let len = pending.len();
-    let mut resolved_end = 0usize;
-    let mut scan = 0usize;
-    while scan < len {
-        let Some(offset) = find_subslice(&pending[scan..], TOKEN_PREFIX.as_bytes()) else {
-            break;
-        };
-        let pos = scan + offset;
-        if let Some((token, _)) = map.longest_match_at(&pending[pos..]) {
-            resolved_end = pos + token.len();
-            scan = resolved_end;
-            continue;
-        }
-        if is_proper_token_prefix(&pending[pos..], map) {
-            return pos;
-        }
-        if abbreviation::hold_at(&pending[pos..], map) {
-            return pos;
-        }
-        if let Some(restored) = abbreviation::restore_at(&pending[pos..], map) {
-            // A complete abbreviation owns its trailing `__`; without this
-            // boundary the fallback below would mistake that suffix for the
-            // start of the next token.
-            resolved_end = pos + restored.consumed;
-            scan = resolved_end;
-            continue;
-        }
-        // A rejected marker stays wholly literal: skip its dot/underscore
-        // run so the fallback cannot restore a valid prefix of a malformed
-        // form (`__PKV_...__` from `...____`) or reuse its underscores.
-        resolved_end = resolved_end.max(pos + abbreviation::run_end(&pending[pos..], map));
-        scan = resolved_end;
-    }
-
-    // Tails shorter than `__PKV_` cannot be found by the scan above but may
-    // still grow into a token (e.g. a chunk ending in `__`). They are only
-    // considered beyond the last resolved token boundary.
-    let tail_start = len.saturating_sub(TOKEN_PREFIX.len() - 1).max(resolved_end);
-    for idx in tail_start..len {
-        if is_proper_token_prefix(&pending[idx..], map) {
-            return idx;
-        }
-    }
-    len
-}
-
-/// Whether `tail` is a non-empty strict prefix of at least one known
-/// token. Keys starting with `tail` sort adjacently, so the first
-/// `range` entry decides — no full-map scan per holdback check.
-fn is_proper_token_prefix(tail: &[u8], map: &RehydrationMap) -> bool {
-    if tail.is_empty() {
-        return false;
-    }
-    let Ok(tail) = std::str::from_utf8(tail) else {
-        return false;
-    };
-    map.token_to_fragment
-        .range::<str, _>((Bound::Included(tail), Bound::Unbounded))
-        .next()
-        .is_some_and(|(token, _)| token.len() > tail.len() && token.starts_with(tail))
-}
-
 fn rehydrate_bytes(data: &[u8], map: &RehydrationMap) -> (Vec<u8>, RehydrateReport) {
+    if map.has_substitutions() {
+        return rehydrate_tokens_and_variants(data, map);
+    }
+    rehydrate_tokens_only(data, map)
+}
+
+/// Restores `__PKV_` tokens only. This is the original single-pass loop used
+/// for profiles without dictionary rules.
+fn rehydrate_tokens_only(data: &[u8], map: &RehydrationMap) -> (Vec<u8>, RehydrateReport) {
     let mut out = Vec::with_capacity(data.len());
     let mut report = RehydrateReport::default();
     let mut rest = data;
@@ -367,6 +336,80 @@ fn rehydrate_bytes(data: &[u8], map: &RehydrationMap) -> (Vec<u8>, RehydrateRepo
         report.unrestored += 1;
         out.extend_from_slice(TOKEN_PREFIX.as_bytes());
         rest = &candidate[TOKEN_PREFIX.len()..];
+    }
+
+    out.extend_from_slice(rest);
+    (out, report)
+}
+
+/// Restores tokens and substitution variants. The next variant match is
+/// cached so token-heavy leaves do not rescan the remaining bytes per token.
+fn rehydrate_tokens_and_variants(data: &[u8], map: &RehydrationMap) -> (Vec<u8>, RehydrateReport) {
+    let mut out = Vec::with_capacity(data.len());
+    let mut report = RehydrateReport::default();
+    let mut rest = data;
+    let mut variant_match = map.substitutions.find(rest);
+    let mut token_match = find_subslice(rest, TOKEN_PREFIX.as_bytes());
+
+    loop {
+        // A complete variant before the next marker restores here. An exact
+        // tie stays with the token branch, matching the token-only path.
+        if let Some((offset, variant, original)) = variant_match {
+            if token_match.is_none_or(|pos| offset < pos) {
+                out.extend_from_slice(&rest[..offset]);
+                out.extend_from_slice(original.as_bytes());
+                report.restored += 1;
+                let skipped = offset + variant.len();
+                rest = &rest[skipped..];
+                variant_match = map.substitutions.find(rest);
+                // A marker search only shortens with the suffix, so a marker
+                // no longer present stays absent; one swallowed by this
+                // variant match is searched again.
+                token_match = match token_match {
+                    Some(pos) if pos >= skipped => Some(pos - skipped),
+                    Some(_) => find_subslice(rest, TOKEN_PREFIX.as_bytes()),
+                    None => None,
+                };
+                continue;
+            }
+        }
+        let Some(pos) = token_match else {
+            break;
+        };
+        out.extend_from_slice(&rest[..pos]);
+        let candidate = &rest[pos..];
+        let (restored, consumed) = if let Some((token, original)) = map.longest_match_at(candidate)
+        {
+            (Some(original), token.len())
+        } else if let Some(restored) = abbreviation::restore_at(candidate, map) {
+            (Some(restored.original), restored.consumed)
+        } else {
+            (None, TOKEN_PREFIX.len())
+        };
+        match restored {
+            Some(original) => {
+                out.extend_from_slice(original.as_bytes());
+                report.restored += 1;
+            }
+            None => {
+                // Any `__PKV_` marker surviving restoration is an anomaly
+                // worth counting: mutated tokens stay visible to the client.
+                report.unrestored += 1;
+                out.extend_from_slice(TOKEN_PREFIX.as_bytes());
+            }
+        }
+        rest = &candidate[consumed..];
+        token_match = find_subslice(rest, TOKEN_PREFIX.as_bytes());
+        // Keep the cached match while it stays ahead of the bytes consumed by
+        // this step; otherwise the scan resumes in the remaining suffix.
+        let skipped = pos + consumed;
+        variant_match = match variant_match {
+            Some((offset, variant, original)) if offset >= skipped => {
+                Some((offset - skipped, variant, original))
+            }
+            Some(_) => map.substitutions.find(rest),
+            None => None,
+        };
     }
 
     out.extend_from_slice(rest);
