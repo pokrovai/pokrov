@@ -1,3 +1,7 @@
+#[path = "common/codex_test_support.rs"]
+pub mod codex_test_support;
+#[path = "performance/codex_native_overhead.rs"]
+mod codex_native_overhead;
 #[path = "performance/bootstrap_probes.rs"]
 mod bootstrap_probes;
 #[path = "performance/hardening_release_overhead_budget.rs"]

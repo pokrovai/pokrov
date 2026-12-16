@@ -11,13 +11,19 @@ use crate::{
     guards::CompiledGuardPlan,
     types::{
         RouteMatchKind, RouteResolution, SelectedUpstreamCredential, UpstreamCredentialOrigin,
-        CHAT_COMPLETIONS_UPSTREAM_PATH,
     },
 };
 
 mod build;
 mod guards;
+/// Slot-aware native route selection, shape selection and mode preflight.
+mod native;
+/// Wildcard route records, longest-prefix matching and prefix substitution.
+mod wildcard;
 use build::build_route_map;
+use wildcard::{match_wildcard, WildcardEntry, WildcardRouteRecord};
+
+const NATIVE_UNMATCHED_MODEL_LABEL: &str = "<unmatched>";
 
 #[derive(Debug, Clone)]
 struct ProviderRecord {
@@ -25,6 +31,8 @@ struct ProviderRecord {
     profile_id: Option<String>,
     base_url: String,
     effective_upstream_path: String,
+    codex_passthrough: bool,
+    upstream_auth_mode: Option<UpstreamAuthMode>,
     api_key: Option<String>,
     upstream_headers: Arc<HeaderMap>,
     timeout_ms: u64,
@@ -47,6 +55,26 @@ struct RouteRecord {
     guard_plan: Option<Arc<CompiledGuardPlan>>,
 }
 
+/// Records claiming one normalized key: legacy for ordinary endpoints, up to
+/// one static and one passthrough native record selected by credential shape.
+#[derive(Debug, Clone)]
+struct RouteEntry<R> {
+    legacy: Option<R>,
+    native: [Option<R>; 2],
+}
+
+impl<R> Default for RouteEntry<R> {
+    fn default() -> Self {
+        Self { legacy: None, native: [None, None] }
+    }
+}
+
+impl<R> RouteEntry<R> {
+    fn records(&self) -> impl Iterator<Item = &R> {
+        self.legacy.iter().chain(self.native.iter().flatten())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelCatalogKind {
     Canonical,
@@ -61,17 +89,47 @@ pub struct ModelCatalogEntry {
     pub kind: ModelCatalogKind,
 }
 
-#[derive(Debug, Clone)]
-struct WildcardRouteRecord {
-    provider_id: String,
-    /// Index in the configured route list, used only for safe startup
-    /// diagnostics. Never model- or client-facing.
-    config_route_index: usize,
-    prefix: String,
-    pattern: String,
-    output_sanitization: bool,
-    guard_carrier: GuardCarrier,
-    guard_plan: Option<Arc<CompiledGuardPlan>>,
+#[derive(Clone, Copy)]
+enum MatchedRoute<'a> {
+    Exact(&'a RouteRecord),
+    Wildcard(&'a WildcardRouteRecord),
+}
+
+impl<'a> MatchedRoute<'a> {
+    fn provider_id(&self) -> &'a str {
+        match self {
+            Self::Exact(route) => &route.provider_id,
+            Self::Wildcard(route) => &route.provider_id,
+        }
+    }
+}
+
+/// Winning normalized entry for a model, before any slot selection.
+enum MatchedEntry<'a> {
+    Exact(&'a RouteEntry<RouteRecord>),
+    Wildcard(&'a WildcardEntry),
+}
+
+impl<'a> MatchedEntry<'a> {
+    fn legacy(&self) -> Option<MatchedRoute<'a>> {
+        match self {
+            Self::Exact(entry) => entry.legacy.as_ref().map(MatchedRoute::Exact),
+            Self::Wildcard(entry) => entry.legacy.as_ref().map(MatchedRoute::Wildcard),
+        }
+    }
+
+    fn native_candidates(&self) -> [Option<MatchedRoute<'a>>; 2] {
+        match self {
+            Self::Exact(entry) => [
+                entry.native[0].as_ref().map(MatchedRoute::Exact),
+                entry.native[1].as_ref().map(MatchedRoute::Exact),
+            ],
+            Self::Wildcard(entry) => [
+                entry.native[0].as_ref().map(MatchedRoute::Wildcard),
+                entry.native[1].as_ref().map(MatchedRoute::Wildcard),
+            ],
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -79,8 +137,8 @@ pub struct ProviderRouteTable {
     default_profile_id: String,
     stream_sanitization_max_buffer_bytes: usize,
     providers: BTreeMap<String, ProviderRecord>,
-    routes: BTreeMap<String, RouteRecord>,
-    wildcard_routes: Vec<WildcardRouteRecord>,
+    routes: BTreeMap<String, RouteEntry<RouteRecord>>,
+    wildcard_routes: Vec<WildcardEntry>,
     catalog: Vec<ModelCatalogEntry>,
     has_usable_route: bool,
 }
@@ -129,71 +187,63 @@ impl ProviderRouteTable {
     /// text never reaches diagnostics. Unmatched models keep the requested
     /// value for the existing `model_not_routed` diagnostic.
     pub fn audit_model_for_log(&self, model: &str) -> String {
-        let normalized_model = normalize_model_key(model);
-        if self.routes.contains_key(&normalized_model) {
-            return model.to_string();
+        match self.match_entry(model) {
+            Some(MatchedEntry::Exact(_)) => model.to_string(),
+            Some(MatchedEntry::Wildcard(wildcard)) => {
+                wildcard.pattern().unwrap_or(model).to_string()
+            }
+            None => model.to_string(),
         }
-
-        if let Some(wildcard) = self
-            .wildcard_routes
-            .iter()
-            .find(|wildcard| normalized_model.starts_with(&wildcard.prefix))
-        {
-            return wildcard.pattern.clone();
-        }
-
-        model.to_string()
     }
 
     pub fn resolve(&self, request_id: &str, model: &str) -> Result<RouteResolution, LLMProxyError> {
+        let Some(matched) = self.match_route(model) else {
+            return Err(LLMProxyError::model_not_routed(request_id, model.to_string()));
+        };
+        self.provider_resolution(request_id, model, matched, false)
+    }
+
+    /// Returns the winning provider's effective upstream auth mode without
+    /// copying credentials. Unmatched models and native-only winners retain
+    /// the global mode because legacy dispatch rejects them as not routed.
+    pub(crate) fn upstream_auth_mode_for_model(
+        &self,
+        model: &str,
+        global: UpstreamAuthMode,
+    ) -> UpstreamAuthMode {
+        let Some(matched) = self.match_route(model) else {
+            return global;
+        };
+        let Some(provider) = self.providers.get(matched.provider_id()) else {
+            return global;
+        };
+        if provider.codex_passthrough {
+            return global;
+        }
+        provider.upstream_auth_mode.unwrap_or(global)
+    }
+
+    fn match_entry(&self, model: &str) -> Option<MatchedEntry<'_>> {
         let normalized_model = normalize_model_key(model);
-
-        if let Some(route) = self.routes.get(&normalized_model) {
-            return self.provider_resolution(
-                request_id,
-                &route.provider_id,
-                route.canonical_model.clone(),
-                route.match_kind,
-                None,
-                route.output_sanitization,
-                route.guard_carrier,
-                route.guard_plan.clone(),
-            );
+        if let Some(entry) = self.routes.get(&normalized_model) {
+            return Some(MatchedEntry::Exact(entry));
         }
 
-        // Wildcard routes are sorted by prefix length, so the first match is
-        // also the longest match; bare `*` (empty prefix) is the last resort.
-        if let Some(wildcard) = self
-            .wildcard_routes
-            .iter()
-            .find(|wildcard| normalized_model.starts_with(&wildcard.prefix))
-        {
-            return self.provider_resolution(
-                request_id,
-                &wildcard.provider_id,
-                model.trim().to_string(),
-                RouteMatchKind::Wildcard,
-                Some(wildcard.pattern.clone()),
-                wildcard.output_sanitization,
-                wildcard.guard_carrier,
-                wildcard.guard_plan.clone(),
-            );
-        }
+        match_wildcard(&self.wildcard_routes, &normalized_model).map(MatchedEntry::Wildcard)
+    }
 
-        Err(LLMProxyError::model_not_routed(request_id, model.to_string()))
+    fn match_route(&self, model: &str) -> Option<MatchedRoute<'_>> {
+        self.match_entry(model)?.legacy()
     }
 
     fn provider_resolution(
         &self,
         request_id: &str,
-        provider_id: &str,
-        canonical_model: String,
-        match_kind: RouteMatchKind,
-        matched_pattern: Option<String>,
-        output_sanitization: bool,
-        guard_carrier: GuardCarrier,
-        guard_plan: Option<Arc<CompiledGuardPlan>>,
+        requested_model: &str,
+        matched: MatchedRoute<'_>,
+        native: bool,
     ) -> Result<RouteResolution, LLMProxyError> {
+        let provider_id = matched.provider_id();
         let provider = self.providers.get(provider_id).ok_or_else(|| {
             LLMProxyError::route_unavailable(
                 request_id,
@@ -201,6 +251,10 @@ impl ProviderRouteTable {
                 "provider is unavailable",
             )
         })?;
+        if provider.codex_passthrough != native {
+            let label = if native { NATIVE_UNMATCHED_MODEL_LABEL } else { requested_model };
+            return Err(LLMProxyError::model_not_routed(request_id, label.to_string()));
+        }
         if !provider.usable {
             return Err(LLMProxyError::route_unavailable(
                 request_id,
@@ -209,11 +263,39 @@ impl ProviderRouteTable {
             ));
         }
 
+        let (
+            canonical_model,
+            match_kind,
+            matched_pattern,
+            output_sanitization,
+            guard_carrier,
+            guard_plan,
+        ) = match matched {
+            MatchedRoute::Exact(route) => (
+                route.canonical_model.clone(),
+                route.match_kind,
+                None,
+                route.output_sanitization,
+                route.guard_carrier,
+                route.guard_plan.clone(),
+            ),
+            MatchedRoute::Wildcard(route) => (
+                route.canonical_model(requested_model),
+                RouteMatchKind::Wildcard,
+                Some(route.pattern.clone()),
+                route.output_sanitization,
+                route.guard_carrier,
+                route.guard_plan.clone(),
+            ),
+        };
+
         Ok(RouteResolution {
             provider_id: provider.id.clone(),
             provider_profile_id: provider.profile_id.clone(),
             base_url: provider.base_url.clone(),
             effective_upstream_path: provider.effective_upstream_path.clone(),
+            codex_passthrough: provider.codex_passthrough,
+            upstream_auth_mode: provider.upstream_auth_mode,
             canonical_model,
             match_kind,
             matched_pattern,
@@ -233,15 +315,14 @@ impl ProviderRouteTable {
 /// only turns true when at least one enabled route has a usable provider.
 fn route_table_has_usable_provider(
     providers: &BTreeMap<String, ProviderRecord>,
-    routes: &BTreeMap<String, RouteRecord>,
-    wildcard_routes: &[WildcardRouteRecord],
+    routes: &BTreeMap<String, RouteEntry<RouteRecord>>,
+    wildcard_routes: &[WildcardEntry],
 ) -> bool {
-    let usable = |provider_id: &str| {
-        providers.get(provider_id).is_some_and(|provider| provider.usable)
-    };
-
-    routes.values().any(|route| usable(&route.provider_id))
-        || wildcard_routes.iter().any(|route| usable(&route.provider_id))
+    let usable = |provider_id: &str| providers.get(provider_id).is_some_and(|p| p.usable);
+    routes.values().any(|entry| entry.records().any(|route| usable(&route.provider_id)))
+        || wildcard_routes
+            .iter()
+            .any(|entry| entry.records().any(|route| usable(&route.provider_id)))
 }
 
 fn build_provider_map(
@@ -253,13 +334,19 @@ fn build_provider_map(
 
     for provider in config.providers.iter().filter(|provider| provider.enabled) {
         let configured_api_key = provider.auth.api_key.trim();
-        let resolved_api_key = resolved_provider_keys.get(&provider.id).cloned();
         let mut usable = true;
 
         let api_key = if configured_api_key.is_empty() {
             None
-        } else if let Some(key) = resolved_api_key {
-            Some(key)
+        } else if let Some(key) = resolved_provider_keys.get(&provider.id) {
+            let trimmed = key.trim();
+            if HeaderValue::from_str(trimmed).is_err() {
+                usable = false;
+                warn_invalid_provider_key(&provider.id);
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
         } else {
             usable = false;
             None
@@ -308,8 +395,10 @@ fn build_provider_map(
                 effective_upstream_path: provider
                     .upstream_path
                     .as_deref()
-                    .unwrap_or(CHAT_COMPLETIONS_UPSTREAM_PATH)
+                    .unwrap_or(provider.default_upstream_path())
                     .to_string(),
+                codex_passthrough: provider.codex_passthrough,
+                upstream_auth_mode: provider.upstream_auth_mode,
                 api_key,
                 upstream_headers: Arc::new(upstream_headers),
                 timeout_ms: provider.timeout_ms,
@@ -343,6 +432,17 @@ fn warn_invalid_provider_header(provider_id: &str, header_name: &str) {
         provider_id = provider_id,
         header_name = header_name,
         "resolved provider auth header is invalid; provider marked unavailable"
+    );
+}
+
+/// The resolved key value is deliberately absent from diagnostics; only the
+/// provider identifies the failing binding.
+fn warn_invalid_provider_key(provider_id: &str) {
+    tracing::warn!(
+        component = "llm_proxy",
+        action = "llm_provider_key_invalid",
+        provider_id = provider_id,
+        "resolved provider auth key is invalid; provider marked unavailable"
     );
 }
 
@@ -380,11 +480,11 @@ pub fn route_provider_id(route: &LlmRouteConfig) -> &str {
 }
 
 pub fn select_upstream_credential(
-    mode: UpstreamAuthMode,
+    global_mode: UpstreamAuthMode,
     route: &RouteResolution,
     request_credential: Option<&str>,
 ) -> Option<SelectedUpstreamCredential> {
-    match mode {
+    match route.effective_auth_mode(global_mode) {
         UpstreamAuthMode::Static => route.api_key.clone().map(|token| SelectedUpstreamCredential {
             token,
             origin: UpstreamCredentialOrigin::Config,
@@ -400,543 +500,12 @@ pub fn select_upstream_credential(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{select_upstream_credential, ModelCatalogKind, ProviderRouteTable};
-    use crate::types::{RouteMatchKind, RouteResolution, UpstreamCredentialOrigin};
-    use pokrov_config::model::{
-        GuardCarrier, LlmConfig, LlmDefaultsConfig, LlmProviderAuthConfig, LlmProviderConfig,
-        LlmRouteConfig,
-    };
-    use pokrov_config::UpstreamAuthMode;
-    use std::collections::BTreeMap;
-    use std::sync::Arc;
-
-    fn llm_config() -> LlmConfig {
-        LlmConfig {
-            providers: vec![LlmProviderConfig {
-                id: "openai".to_string(),
-                base_url: "https://api.openai.com/v1".to_string(),
-                profile_id: None,
-                upstream_path: Some("/chat/completions".to_string()),
-                auth: LlmProviderAuthConfig {
-                    api_key: "env:OPENAI_API_KEY".to_string(),
-                    headers: BTreeMap::new().into(),
-                },
-                timeout_ms: 30000,
-                retry_budget: 1,
-                guards: None,
-                guard_carrier: None,
-                enabled: true,
-            }],
-            routes: vec![LlmRouteConfig {
-                model: "gpt-4o-mini".to_string(),
-                provider_id: "openai".to_string(),
-                aliases: vec!["openai/gpt-4o-mini".to_string()],
-                output_sanitization: Some(true),
-                guards: None,
-                guard_carrier: None,
-                enabled: true,
-            }],
-            defaults: LlmDefaultsConfig {
-                profile_id: "strict".to_string(),
-                output_sanitization: false,
-                guards: None,
-                stream_sanitization_max_buffer_bytes: 1024 * 1024,
-            },
-            prompt_guards: None,
-        }
-    }
-
-    fn route_record(model: &str, output_sanitization: Option<bool>) -> LlmRouteConfig {
-        LlmRouteConfig {
-            model: model.to_string(),
-            provider_id: "openai".to_string(),
-            aliases: Vec::new(),
-            output_sanitization,
-            guards: None,
-            guard_carrier: None,
-            enabled: true,
-        }
-    }
-
-    fn provider(id: &str, api_key: &str) -> LlmProviderConfig {
-        LlmProviderConfig {
-            id: id.to_string(),
-            base_url: format!("http://127.0.0.1:9/{id}"),
-            profile_id: None,
-            upstream_path: None,
-            auth: LlmProviderAuthConfig {
-                api_key: api_key.to_string(),
-                headers: BTreeMap::new().into(),
-            },
-            timeout_ms: 1_000,
-            retry_budget: 0,
-            guards: None,
-            guard_carrier: None,
-            enabled: true,
-        }
-    }
-
-    fn route_for(
-        model: &str,
-        provider_id: &str,
-        aliases: Vec<String>,
-        output_sanitization: Option<bool>,
-    ) -> LlmRouteConfig {
-        LlmRouteConfig {
-            model: model.to_string(),
-            provider_id: provider_id.to_string(),
-            aliases,
-            output_sanitization,
-            guards: None,
-            guard_carrier: None,
-            enabled: true,
-        }
-    }
-
-    fn table_with_routes(routes: Vec<LlmRouteConfig>) -> ProviderRouteTable {
-        let mut config = llm_config();
-        config.routes = routes;
-        let keys = BTreeMap::from([("openai".to_string(), "test-key".to_string())]);
-        ProviderRouteTable::from_config(&config, &keys, &BTreeMap::new())
-            .expect("table should build from valid config")
-    }
-
-    #[test]
-    fn resolves_route_deterministically() {
-        let config = llm_config();
-        let keys = BTreeMap::from([("openai".to_string(), "test-key".to_string())]);
-        let table = ProviderRouteTable::from_config(&config, &keys, &BTreeMap::new())
-            .expect("table should build from valid config");
-
-        let resolution =
-            table.resolve("req-1", "gpt-4o-mini").expect("configured model should resolve");
-
-        assert_eq!(resolution.provider_id, "openai");
-        assert_eq!(resolution.match_kind, RouteMatchKind::Canonical);
-        assert_eq!(resolution.matched_pattern, None);
-        assert_eq!(resolution.canonical_model, "gpt-4o-mini");
-        assert_eq!(resolution.effective_upstream_path, "/chat/completions");
-        assert!(resolution.output_sanitization);
-        assert_eq!(resolution.stream_sanitization_max_buffer_bytes, 1024 * 1024);
-    }
-
-    #[test]
-    fn resolves_alias_case_insensitively_to_canonical_route() {
-        let config = llm_config();
-        let keys = BTreeMap::from([("openai".to_string(), "test-key".to_string())]);
-        let table = ProviderRouteTable::from_config(&config, &keys, &BTreeMap::new())
-            .expect("table should build from valid config");
-
-        let resolution =
-            table.resolve("req-1", "OPENAI/GPT-4O-MINI").expect("alias should resolve");
-
-        assert_eq!(resolution.match_kind, RouteMatchKind::Alias);
-        assert_eq!(resolution.matched_pattern, None);
-        assert_eq!(resolution.canonical_model, "gpt-4o-mini");
-    }
-
-    #[test]
-    fn returns_model_not_routed_when_model_is_missing() {
-        let config = llm_config();
-        let keys = BTreeMap::from([("openai".to_string(), "test-key".to_string())]);
-        let table = ProviderRouteTable::from_config(&config, &keys, &BTreeMap::new())
-            .expect("table should build from valid config");
-
-        let error = table.resolve("req-2", "unknown-model").expect_err("unknown model should fail");
-
-        assert_eq!(error.code().as_str(), "model_not_routed");
-    }
-
-    #[test]
-    fn returns_canonical_and_alias_entries_in_model_catalog() {
-        let config = llm_config();
-        let keys = BTreeMap::from([("openai".to_string(), "test-key".to_string())]);
-        let table = ProviderRouteTable::from_config(&config, &keys, &BTreeMap::new())
-            .expect("table should build from valid config");
-
-        assert_eq!(table.model_catalog().len(), 2);
-        assert_eq!(table.model_catalog()[0].kind, ModelCatalogKind::Canonical);
-        assert_eq!(table.model_catalog()[1].kind, ModelCatalogKind::Alias);
-    }
-
-    #[test]
-    fn resolves_unlisted_model_via_wildcard_and_preserves_requested_model() {
-        let table = table_with_routes(vec![route_record("zai/*", Some(false))]);
-
-        let resolution = table
-            .resolve("req-1", "  zai/glm-5.4  ")
-            .expect("unlisted wildcard model should resolve");
-
-        assert_eq!(resolution.canonical_model, "zai/glm-5.4");
-        assert_eq!(resolution.match_kind, RouteMatchKind::Wildcard);
-        assert_eq!(resolution.matched_pattern.as_deref(), Some("zai/*"));
-        assert!(!resolution.output_sanitization);
-    }
-
-    #[test]
-    fn exact_route_wins_over_wildcard() {
-        let table = table_with_routes(vec![
-            route_record("gpt-4o-mini", Some(true)),
-            route_record("*", Some(false)),
-        ]);
-
-        let resolution =
-            table.resolve("req-1", "gpt-4o-mini").expect("exact route should resolve");
-
-        assert_eq!(resolution.canonical_model, "gpt-4o-mini");
-        assert_eq!(resolution.match_kind, RouteMatchKind::Canonical);
-        assert!(resolution.output_sanitization);
-    }
-
-    #[test]
-    fn longest_wildcard_prefix_wins() {
-        let table = table_with_routes(vec![
-            route_record("zai/*", Some(false)),
-            route_record("zai/glm-*", Some(true)),
-            route_record("*", Some(false)),
-        ]);
-
-        let resolution =
-            table.resolve("req-1", "zai/glm-5.4").expect("wildcard model should resolve");
-
-        assert_eq!(resolution.canonical_model, "zai/glm-5.4");
-        assert!(resolution.output_sanitization);
-    }
-
-    #[test]
-    fn bare_star_matches_any_unlisted_model() {
-        let table = table_with_routes(vec![route_record("*", Some(true))]);
-
-        let resolution =
-            table.resolve("req-1", "vendor/unknown-model").expect("catch-all should match");
-
-        assert_eq!(resolution.canonical_model, "vendor/unknown-model");
-        assert!(resolution.output_sanitization);
-    }
-
-    #[test]
-    fn wildcard_only_table_reports_routes_loaded() {
-        let table = table_with_routes(vec![route_record("zai/*", None)]);
-
-        assert!(table.routes_loaded());
-        assert!(table.model_catalog().is_empty());
-    }
-
-    #[test]
-    fn returns_model_not_routed_when_no_wildcard_matches() {
-        let table = table_with_routes(vec![route_record("zai/*", None)]);
-
-        let error = table
-            .resolve("req-2", "gpt-4o-mini")
-            .expect_err("model outside wildcard prefix should fail");
-
-        assert_eq!(error.code().as_str(), "model_not_routed");
-    }
-
-    #[test]
-    fn selects_static_credential_from_route() {
-        let route = RouteResolution {
-            provider_id: "openai".to_string(),
-            provider_profile_id: None,
-            base_url: "https://api.openai.com/v1".to_string(),
-            effective_upstream_path: "/chat/completions".to_string(),
-            canonical_model: "gpt-4o-mini".to_string(),
-            match_kind: RouteMatchKind::Canonical,
-            matched_pattern: None,
-            api_key: Some("static-key".to_string()),
-            upstream_headers: Arc::new(http::HeaderMap::new()),
-            timeout_ms: 30_000,
-            retry_budget: 1,
-            output_sanitization: true,
-            guard_carrier: GuardCarrier::None,
-            guard_plan: None,
-            stream_sanitization_max_buffer_bytes: 1024,
-        };
-
-        let selected = select_upstream_credential(UpstreamAuthMode::Static, &route, None)
-            .expect("static mode should always resolve");
-        assert_eq!(selected.token, "static-key");
-        assert_eq!(selected.origin, UpstreamCredentialOrigin::Config);
-    }
-
-    #[test]
-    fn selects_passthrough_credential_from_request() {
-        let route = RouteResolution {
-            provider_id: "openai".to_string(),
-            provider_profile_id: None,
-            base_url: "https://api.openai.com/v1".to_string(),
-            effective_upstream_path: "/chat/completions".to_string(),
-            canonical_model: "gpt-4o-mini".to_string(),
-            match_kind: RouteMatchKind::Canonical,
-            matched_pattern: None,
-            api_key: Some("static-key".to_string()),
-            upstream_headers: Arc::new(http::HeaderMap::new()),
-            timeout_ms: 30_000,
-            retry_budget: 1,
-            output_sanitization: true,
-            guard_carrier: GuardCarrier::None,
-            guard_plan: None,
-            stream_sanitization_max_buffer_bytes: 1024,
-        };
-
-        let selected = select_upstream_credential(
-            UpstreamAuthMode::Passthrough,
-            &route,
-            Some(" provider-key "),
-        )
-        .expect("passthrough mode should use request credential");
-        assert_eq!(selected.token, "provider-key");
-        assert_eq!(selected.origin, UpstreamCredentialOrigin::Request);
-    }
-
-    #[test]
-    fn passthrough_returns_none_when_request_credential_is_missing() {
-        let route = RouteResolution {
-            provider_id: "openai".to_string(),
-            provider_profile_id: None,
-            base_url: "https://api.openai.com/v1".to_string(),
-            effective_upstream_path: "/chat/completions".to_string(),
-            canonical_model: "gpt-4o-mini".to_string(),
-            match_kind: RouteMatchKind::Canonical,
-            matched_pattern: None,
-            api_key: Some("static-key".to_string()),
-            upstream_headers: Arc::new(http::HeaderMap::new()),
-            timeout_ms: 30_000,
-            retry_budget: 1,
-            output_sanitization: true,
-            guard_carrier: GuardCarrier::None,
-            guard_plan: None,
-            stream_sanitization_max_buffer_bytes: 1024,
-        };
-
-        assert!(select_upstream_credential(UpstreamAuthMode::Passthrough, &route, None).is_none());
-        assert!(
-            select_upstream_credential(UpstreamAuthMode::Passthrough, &route, Some("  ")).is_none()
-        );
-    }
-
-    #[test]
-    fn static_mode_allows_missing_config_credential() {
-        let route = RouteResolution {
-            provider_id: "local".to_string(),
-            provider_profile_id: None,
-            base_url: "http://localhost:1234/v1".to_string(),
-            effective_upstream_path: "/chat/completions".to_string(),
-            canonical_model: "local-model".to_string(),
-            match_kind: RouteMatchKind::Canonical,
-            matched_pattern: None,
-            api_key: None,
-            upstream_headers: Arc::new(http::HeaderMap::new()),
-            timeout_ms: 30_000,
-            retry_budget: 1,
-            output_sanitization: true,
-            guard_carrier: GuardCarrier::None,
-            guard_plan: None,
-            stream_sanitization_max_buffer_bytes: 1024,
-        };
-
-        assert!(select_upstream_credential(UpstreamAuthMode::Static, &route, None).is_none());
-    }
-
-    #[test]
-    fn applies_resolved_provider_headers_when_provider_is_usable() {
-        let mut config = llm_config();
-        config.providers[0]
-            .auth
-            .headers
-            .insert("x-api-key".to_string(), "env:PROVIDER_HEADER_KEY".to_string());
-        let keys = BTreeMap::from([("openai".to_string(), "test-key".to_string())]);
-        let headers = BTreeMap::from([(
-            "openai".to_string(),
-            BTreeMap::from([("x-api-key".to_string(), "header-key".to_string())]),
-        )]);
-
-        let table = ProviderRouteTable::from_config(&config, &keys, &headers)
-            .expect("table with resolved headers should build");
-        let resolution =
-            table.resolve("req-1", "gpt-4o-mini").expect("configured model should resolve");
-        let header_value =
-            resolution.upstream_headers.get("x-api-key").expect("configured header should be set");
-        assert_eq!(header_value.to_str().ok(), Some("header-key"));
-        assert!(header_value.is_sensitive(), "secret-backed header values must be sensitive");
-        assert!(table.routes_loaded());
-    }
-
-    #[test]
-    fn partially_resolved_provider_headers_mark_provider_unavailable() {
-        let mut config = llm_config();
-        config.providers[0]
-            .auth
-            .headers
-            .insert("x-api-key".to_string(), "env:PROVIDER_HEADER_KEY".to_string());
-        config.providers[0]
-            .auth
-            .headers
-            .insert("x-extra".to_string(), "env:PROVIDER_EXTRA_KEY".to_string());
-        let keys = BTreeMap::from([("openai".to_string(), "test-key".to_string())]);
-        // Only one of the two configured headers resolved; an extra
-        // unconfigured entry must never be forwarded either.
-        let headers = BTreeMap::from([(
-            "openai".to_string(),
-            BTreeMap::from([
-                ("x-api-key".to_string(), "header-key".to_string()),
-                ("x-unconfigured".to_string(), "extra-value".to_string()),
-            ]),
-        )]);
-
-        let table = ProviderRouteTable::from_config(&config, &keys, &headers)
-            .expect("partial resolved headers must not abort table construction");
-        let error = table
-            .resolve("req-1", "gpt-4o-mini")
-            .expect_err("provider with a missing configured header must be unavailable");
-        assert_eq!(error.code().as_str(), "upstream_unavailable");
-        assert_eq!(error.status_code(), http::StatusCode::SERVICE_UNAVAILABLE);
-        assert!(error.is_route_unavailable());
-        assert!(!table.routes_loaded());
-        assert!(table.model_catalog().is_empty());
-    }
-
-    #[test]
-    fn unresolved_provider_headers_mark_provider_unavailable() {
-        let mut config = llm_config();
-        config.providers[0]
-            .auth
-            .headers
-            .insert("x-api-key".to_string(), "env:PROVIDER_HEADER_KEY".to_string());
-        let keys = BTreeMap::from([("openai".to_string(), "test-key".to_string())]);
-
-        let table = ProviderRouteTable::from_config(&config, &keys, &BTreeMap::new())
-            .expect("table should build when a provider is unavailable");
-        let error = table
-            .resolve("req-1", "gpt-4o-mini")
-            .expect_err("unavailable provider must not serve its routes");
-        assert_eq!(error.code().as_str(), "upstream_unavailable");
-        assert!(!table.routes_loaded());
-        assert!(table.model_catalog().is_empty());
-    }
-
-    #[test]
-    fn invalid_resolved_header_value_marks_provider_unavailable() {
-        let mut config = llm_config();
-        config.providers[0]
-            .auth
-            .headers
-            .insert("x-api-key".to_string(), "env:PROVIDER_HEADER_KEY".to_string());
-        let keys = BTreeMap::from([("openai".to_string(), "test-key".to_string())]);
-        let headers = BTreeMap::from([(
-            "openai".to_string(),
-            BTreeMap::from([("x-api-key".to_string(), "bad\nvalue".to_string())]),
-        )]);
-
-        let table = ProviderRouteTable::from_config(&config, &keys, &headers)
-            .expect("invalid resolved header value must not abort table construction");
-        let error = table
-            .resolve("req-1", "gpt-4o-mini")
-            .expect_err("provider with an invalid resolved header must be unavailable");
-        assert_eq!(error.code().as_str(), "upstream_unavailable");
-        assert!(!table.routes_loaded());
-    }
-
-    #[test]
-    fn unavailable_exact_and_alias_routes_do_not_fall_back_to_wildcard() {
-        let mut config = llm_config();
-        config.providers = vec![
-            provider("openai", "env:OPENAI_API_KEY"),
-            provider("local", ""),
-        ];
-        config.routes = vec![
-            route_for(
-                "gpt-4o-mini",
-                "openai",
-                vec!["openai/gpt-4o-mini".to_string()],
-                Some(true),
-            ),
-            route_for("*", "local", Vec::new(), Some(false)),
-        ];
-
-        let table = ProviderRouteTable::from_config(&config, &BTreeMap::new(), &BTreeMap::new())
-            .expect("table with mixed availability should build");
-
-        assert!(table.routes_loaded(), "the local wildcard provider is usable");
-        for model in ["gpt-4o-mini", "openai/gpt-4o-mini"] {
-            let error = table
-                .resolve("req-1", model)
-                .expect_err("unavailable exact provider must win without wildcard fallback");
-            assert_eq!(error.code().as_str(), "upstream_unavailable");
-        }
-        let resolution = table
-            .resolve("req-1", "other-model")
-            .expect("unrelated model should use the healthy wildcard provider");
-        assert_eq!(resolution.provider_id, "local");
-        assert_eq!(resolution.match_kind, RouteMatchKind::Wildcard);
-    }
-
-    #[test]
-    fn unavailable_longest_wildcard_does_not_fall_back_to_shorter() {
-        let mut config = llm_config();
-        config.providers = vec![
-            provider("openai", "env:OPENAI_API_KEY"),
-            provider("local", ""),
-        ];
-        config.routes = vec![
-            route_for("zai/glm-*", "openai", Vec::new(), Some(true)),
-            route_for("zai/*", "local", Vec::new(), Some(false)),
-        ];
-
-        let table = ProviderRouteTable::from_config(&config, &BTreeMap::new(), &BTreeMap::new())
-            .expect("table with mixed availability should build");
-
-        let error = table
-            .resolve("req-1", "zai/glm-5.4")
-            .expect_err("longest wildcard provider must win without fallback");
-        assert_eq!(error.code().as_str(), "upstream_unavailable");
-        let resolution =
-            table.resolve("req-1", "zai/other").expect("shorter wildcard provider should serve");
-        assert_eq!(resolution.provider_id, "local");
-    }
-
-    #[test]
-    fn all_unavailable_routes_report_not_loaded_and_empty_catalog() {
-        let config = llm_config();
-        let table = ProviderRouteTable::from_config(&config, &BTreeMap::new(), &BTreeMap::new())
-            .expect("table with an unavailable provider should build");
-
-        assert!(!table.routes_loaded());
-        assert!(table.model_catalog().is_empty());
-    }
-
-    #[test]
-    fn audit_model_for_log_hides_wildcard_client_text() {
-        let mut config = llm_config();
-        config.providers = vec![
-            provider("openai", "env:OPENAI_API_KEY"),
-            provider("local", ""),
-        ];
-        config.routes = vec![
-            route_for("gpt-4o-mini", "openai", Vec::new(), Some(true)),
-            route_for("zai/*", "local", Vec::new(), Some(false)),
-        ];
-        let table = ProviderRouteTable::from_config(&config, &BTreeMap::new(), &BTreeMap::new())
-            .expect("table should build");
-
-        assert_eq!(
-            table.audit_model_for_log("zai/secret-model"),
-            "zai/*",
-            "wildcard matches must not expose client text even when the provider is unavailable"
-        );
-        assert_eq!(table.audit_model_for_log("GPT-4O-MINI"), "GPT-4O-MINI");
-        assert_eq!(table.audit_model_for_log("unmatched-model"), "unmatched-model");
-    }
-
-    #[test]
-    fn rejects_wildcard_route_with_whitespace_before_star() {
-        let mut config = llm_config();
-        config.routes = vec![route_record("zai/ *", Some(false))];
-        let keys = BTreeMap::from([("openai".to_string(), "test-key".to_string())]);
-
-        let error = ProviderRouteTable::from_config(&config, &keys, &BTreeMap::new())
-            .expect_err("whitespace before the wildcard star must be rejected");
-        assert_eq!(error.code().as_str(), "alias_conflict");
-    }
-}
+mod codex_dual_tests;
+#[cfg(test)]
+mod codex_static_tests;
+#[cfg(test)]
+mod codex_tests;
+#[cfg(test)]
+mod prefix_alias_tests;
+#[cfg(test)]
+mod tests;

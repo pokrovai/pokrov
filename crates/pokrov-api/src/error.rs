@@ -1,10 +1,13 @@
 use axum::{
-    http::{header::HeaderName, HeaderValue, StatusCode},
+    http::{header::HeaderName, HeaderMap, HeaderValue, StatusCode},
     response::IntoResponse,
     Json,
 };
 use pokrov_config::model::ResponseMetadataMode;
-use pokrov_proxy_llm::errors::LLMProxyError;
+use pokrov_proxy_llm::{
+    errors::{LLMErrorCode, LLMProxyError},
+    handler::codex::upstream_meta::MetaValue,
+};
 use pokrov_proxy_mcp::errors::McpProxyError;
 use tracing::warn;
 
@@ -25,6 +28,8 @@ pub struct ApiError {
     pub details: Option<serde_json::Value>,
     pub rate_limit: Option<RateLimitDecision>,
     pub response_metadata_mode: ResponseMetadataMode,
+    pub upstream_fields: Vec<(&'static str, MetaValue)>,
+    pub upstream_headers: HeaderMap,
 }
 
 impl ApiError {
@@ -43,6 +48,8 @@ impl ApiError {
             details: None,
             rate_limit: None,
             response_metadata_mode: ResponseMetadataMode::Enabled,
+            upstream_fields: Vec::new(),
+            upstream_headers: HeaderMap::new(),
         }
     }
 
@@ -162,6 +169,64 @@ impl ApiError {
         mapped
     }
 
+    /// Maps native Codex proxy failures without formatting provider
+    /// diagnostics or unmatched client model text into logs or responses.
+    pub fn from_llm_proxy_for_codex(error: LLMProxyError) -> Self {
+        let unsupported = matches!(
+            &error,
+            LLMProxyError::InvalidRequest { message, .. }
+                if message.contains("does not support active prompt guards")
+                    || message.contains("minimal responses subset")
+        );
+        let status = match error.code() {
+            LLMErrorCode::UpstreamError
+                if matches!(error.upstream_status(), Some(401 | 403 | 429)) =>
+            {
+                error
+                    .upstream_status()
+                    .and_then(|status| StatusCode::from_u16(status).ok())
+                    .unwrap_or(StatusCode::BAD_GATEWAY)
+            }
+            _ => error.status_code(),
+        };
+        let (code, message) = match error.code() {
+            LLMErrorCode::InvalidRequest if unsupported => (
+                "unsupported_request_subset",
+                "request uses an unsupported native Codex subset",
+            ),
+            LLMErrorCode::InvalidRequest => ("invalid_request", "invalid native Codex request"),
+            LLMErrorCode::Unauthorized => ("unauthorized", "client is not authorized"),
+            LLMErrorCode::PolicyBlocked => ("policy_blocked", "Request blocked by policy"),
+            LLMErrorCode::ModelNotRouted => (
+                "model_not_routed",
+                "requested model is not routed to a configured provider",
+            ),
+            LLMErrorCode::AliasConflict => ("alias_conflict", "provider route alias conflict"),
+            LLMErrorCode::UpstreamError => ("upstream_error", "upstream request failed"),
+            LLMErrorCode::UpstreamUnavailable => {
+                ("upstream_unavailable", "upstream provider is unavailable")
+            }
+        };
+        let (upstream_fields, upstream_headers) = match error.upstream_meta() {
+            Some(meta) => (meta.fields.clone(), meta.headers.clone()),
+            None => (Vec::new(), HeaderMap::new()),
+        };
+        warn!(
+            component = "api",
+            action = "llm_proxy_error",
+            request_id = %error.request_id(),
+            error_code = error.code().as_str(),
+            status = %status.as_u16(),
+            provider_id = ?error.provider_id(),
+            upstream_status = ?error.upstream_status(),
+            "native codex proxy request failed"
+        );
+        let mut mapped = Self::new(status, code, error.request_id().to_string(), message);
+        mapped.upstream_fields = upstream_fields;
+        mapped.upstream_headers = upstream_headers;
+        mapped
+    }
+
     pub fn from_mcp_proxy(error: McpProxyError) -> Self {
         warn!(
             component = "api",
@@ -211,6 +276,20 @@ impl IntoResponse for ApiError {
             error.insert("details".to_string(), details);
         }
 
+        // Forwarded provider fields are siblings of code/message; only the
+        // upstream-error path may replace the generic code and message.
+        let replace_generic = self.code == "upstream_error";
+        for (name, value) in self.upstream_fields {
+            if matches!(name, "code" | "message") && !replace_generic {
+                continue;
+            }
+            let forwarded = match value {
+                MetaValue::Token(token) => serde_json::Value::String(token),
+                MetaValue::Number(number) => serde_json::Value::Number(number.into()),
+            };
+            error.insert(name.to_string(), forwarded);
+        }
+
         payload.insert("error".to_string(), serde_json::Value::Object(error));
 
         if self.response_metadata_mode == ResponseMetadataMode::Enabled {
@@ -239,6 +318,7 @@ impl IntoResponse for ApiError {
         }
 
         let mut response = (self.status, Json(serde_json::Value::Object(payload))).into_response();
+        let has_rate_limit_retry_after = self.rate_limit.is_some();
         if let Some(rate_limit) = self.rate_limit {
             let retry_after_seconds = retry_after_header_seconds(rate_limit.retry_after_ms);
             if let Ok(value) = HeaderValue::from_str(&retry_after_seconds.to_string()) {
@@ -255,6 +335,12 @@ impl IntoResponse for ApiError {
                 response.headers_mut().insert(X_RATE_LIMIT_RESET, value);
             }
         }
+        for (name, value) in &self.upstream_headers {
+            if *name == RETRY_AFTER && has_rate_limit_retry_after {
+                continue;
+            }
+            response.headers_mut().insert(name.clone(), value.clone());
+        }
 
         response
     }
@@ -270,12 +356,111 @@ fn reset_header_seconds(reset_at_unix_ms: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use axum::response::IntoResponse;
-    use pokrov_config::rate_limit::RateLimitEnforcementMode;
+    use axum::{
+        http::{HeaderMap, HeaderValue},
+        response::IntoResponse,
+    };
+    use pokrov_config::{
+        model::ResponseMetadataMode,
+        rate_limit::RateLimitEnforcementMode,
+    };
+    use pokrov_proxy_llm::{
+        errors::LLMProxyError,
+        handler::codex::upstream_meta::{MetaValue, UpstreamErrorMetadata},
+    };
+    use serde_json::Value;
 
     use crate::app::{RateLimitDecision, RateLimitReason};
 
     use super::{retry_after_header_seconds, ApiError, RETRY_AFTER, X_RATE_LIMIT_RESET};
+
+    async fn response_json(response: axum::response::Response) -> Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("error body");
+        serde_json::from_slice(&bytes).expect("json error")
+    }
+
+    fn metadata(
+        fields: Vec<(&'static str, MetaValue)>,
+        headers: &[(&'static str, &'static str)],
+    ) -> UpstreamErrorMetadata {
+        let mut map = HeaderMap::new();
+        for (name, value) in headers {
+            map.insert(
+                axum::http::HeaderName::from_bytes(name.as_bytes()).expect("name"),
+                HeaderValue::from_str(value).expect("value"),
+            );
+        }
+        UpstreamErrorMetadata { fields, headers: map }
+    }
+
+    #[tokio::test]
+    async fn codex_upstream_error_forwards_validated_fields_and_headers() {
+        let mut error = LLMProxyError::upstream_error_with_status(
+            "req-1",
+            Some("corporate".to_string()),
+            Some(429),
+            "provider detail",
+        );
+        if let LLMProxyError::UpstreamError { upstream_meta, .. } = &mut error {
+            *upstream_meta = Some(Box::new(metadata(
+                vec![
+                    ("type", MetaValue::Token("usage_limit_reached".to_string())),
+                    ("code", MetaValue::Token("provider_code".to_string())),
+                    ("message", MetaValue::Token("Provider message".to_string())),
+                    ("resets_at", MetaValue::Number(1797429612)),
+                ],
+                &[("retry-after", "12"), ("x-codex-plan-type", "plus")],
+            )));
+        }
+        let response = ApiError::from_llm_proxy_for_codex(error).into_response();
+        assert_eq!(response.headers().get(RETRY_AFTER).unwrap(), "12");
+        assert_eq!(response.headers().get("x-codex-plan-type").unwrap(), "plus");
+        let body = response_json(response).await;
+        assert_eq!(body["error"]["code"], "provider_code");
+        assert_eq!(body["error"]["message"], "Provider message");
+        assert_eq!(body["error"]["type"], "usage_limit_reached");
+        assert_eq!(body["error"]["resets_at"], 1797429612);
+        assert_eq!(body["pokrov"]["error_code"], "upstream_error");
+    }
+
+    #[tokio::test]
+    async fn codex_forwarded_fields_keep_generic_code_for_non_upstream_errors() {
+        let mut error = ApiError::invalid_request("req-2", "safe message");
+        error.upstream_fields = vec![
+            ("code", MetaValue::Token("provider_code".to_string())),
+            ("message", MetaValue::Token("Provider message".to_string())),
+            ("type", MetaValue::Token("provider_type".to_string())),
+        ];
+        error.response_metadata_mode = ResponseMetadataMode::Suppressed;
+        let body = response_json(error.into_response()).await;
+        assert_eq!(body["error"]["code"], "invalid_request");
+        assert_eq!(body["error"]["message"], "safe message");
+        assert_eq!(body["error"]["type"], "provider_type");
+        assert!(body.get("pokrov").is_none());
+    }
+
+    #[tokio::test]
+    async fn rate_limit_retry_after_wins_over_forwarded_retry_after() {
+        let decision = RateLimitDecision {
+            allowed: false,
+            reason: RateLimitReason::RequestBudgetExhausted,
+            retry_after_ms: 1500,
+            limit: 10,
+            remaining: 0,
+            reset_at_unix_ms: 1_700_000_000_000,
+            enforcement_mode: RateLimitEnforcementMode::Enforce,
+        };
+        let mut error = ApiError::rate_limit_exceeded("req-3", decision);
+        error.upstream_headers.insert(RETRY_AFTER, HeaderValue::from_static("99"));
+        error.upstream_headers.insert("x-codex-plan-type", HeaderValue::from_static("plus"));
+        let response = error.into_response();
+        assert_eq!(response.headers().get(RETRY_AFTER).unwrap(), "2");
+        assert_eq!(response.headers().get("x-codex-plan-type").unwrap(), "plus");
+        let body = response_json(response).await;
+        assert_eq!(body["error"]["code"], "rate_limit_exceeded");
+    }
 
     #[test]
     fn retry_after_seconds_uses_ceiling_rounding() {

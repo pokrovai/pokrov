@@ -21,7 +21,8 @@ use pokrov_proxy_mcp::handler::McpProxyHandler;
 
 use crate::{
     handlers::{
-        chat_completions, evaluate, health, mcp_tool_call, metrics, models, ready, responses,
+        chat_completions, codex, evaluate, health, mcp_tool_call, metrics, models, ready,
+        responses,
     },
     middleware::{active_requests_middleware, rate_limit::RateLimiter, request_id_middleware},
 };
@@ -299,6 +300,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/chat/completions", post(chat_completions::handle_chat_completions))
         .route("/v1/models", get(models::handle_models))
         .route("/v1/responses", post(responses::handle_responses))
+        .route("/backend-api/codex/responses", post(codex::handle_codex_responses))
+        .route("/backend-api/codex/responses/compact", post(codex::handle_codex_compact))
         .route("/v1/mcp/tool-call", post(mcp_tool_call::handle_mcp_tool_call))
         .route(
             "/v1/mcp/tools/{tool_name}/invoke",

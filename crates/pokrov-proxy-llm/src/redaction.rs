@@ -17,7 +17,7 @@ use std::{
 
 use serde_json::Value;
 
-use crate::types::RouteResolution;
+use crate::types::{CodexCredentials, RouteResolution};
 
 /// Token written in place of every exact secret occurrence.
 pub const REDACTED: &str = "[REDACTED]";
@@ -26,6 +26,10 @@ pub const REDACTED: &str = "[REDACTED]";
 /// value would corrupt ordinary payload text far more often than it protects a
 /// real credential.
 const MIN_SECRET_LEN: usize = 4;
+
+/// Native Codex credentials are protocol-owned values, so every nonempty byte
+/// string is exact-match sensitive even when the legacy floor would skip it.
+const MIN_CODEX_SECRET_LEN: usize = 1;
 
 /// Immutable set of exact byte-string secrets, ordered longest-first so
 /// overlapping matches always resolve to the longest secret at a position.
@@ -50,10 +54,33 @@ impl SecretScrubber {
         I: IntoIterator<Item = S>,
         S: AsRef<[u8]>,
     {
+        Self::from_secrets(secrets, MIN_SECRET_LEN)
+    }
+
+    /// Collects the native route's configuration-owned header values plus the
+    /// request-scoped OAuth bearer and account identity.
+    ///
+    /// Unlike the legacy constructor, every nonempty value is retained so a
+    /// short credential cannot survive native response scrubbing.
+    pub fn for_codex(route: &RouteResolution, credentials: &CodexCredentials) -> Self {
+        let header_values = route.upstream_headers.values().map(|value| value.as_bytes());
+        Self::from_secrets(
+            header_values
+                .chain(std::iter::once(credentials.bearer().as_bytes()))
+                .chain(credentials.account_id().map(|value| value.as_bytes()).into_iter()),
+            MIN_CODEX_SECRET_LEN,
+        )
+    }
+
+    fn from_secrets<I, S>(secrets: I, min_len: usize) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<[u8]>,
+    {
         let mut unique = BTreeSet::new();
         for secret in secrets {
             let bytes = secret.as_ref();
-            if bytes.len() >= MIN_SECRET_LEN {
+            if bytes.len() >= min_len {
                 unique.insert(bytes.to_vec());
             }
         }
@@ -100,6 +127,44 @@ impl SecretScrubber {
         Cow::Owned(String::from_utf8(out).expect("secret redaction preserves UTF-8"))
     }
 
+    /// Longest prefix of `pending` that can be redacted and emitted without
+    /// splitting or extending an exact secret match.
+    ///
+    /// A trailing suffix that could still grow into a secret, including a
+    /// complete shorter secret that prefixes a longer one, is withheld. The
+    /// returned length is always a valid UTF-8 boundary.
+    pub fn safe_prefix_len(&self, pending: &str) -> usize {
+        if self.secrets.is_empty() {
+            return pending.len();
+        }
+        let bytes = pending.as_bytes();
+        let max_secret = self.secrets.first().map_or(0, Vec::len);
+        let mut index = 0usize;
+        while index < bytes.len() {
+            let remaining = &bytes[index..];
+            if remaining.len() < max_secret && self.is_proper_prefix(remaining) {
+                break;
+            }
+            if let Some(length) = self.match_len(remaining) {
+                index += length;
+                continue;
+            }
+            let step = pending[index..].chars().next().map_or(1, char::len_utf8);
+            index += step;
+        }
+        floor_char_boundary(pending, index)
+    }
+
+    /// Whether `tail` is a non-empty strict prefix of any known secret.
+    fn is_proper_prefix(&self, tail: &[u8]) -> bool {
+        if tail.is_empty() {
+            return false;
+        }
+        self.secrets
+            .iter()
+            .any(|secret| secret.len() > tail.len() && secret.starts_with(tail))
+    }
+
     /// Exact-byte replacement for non-UTF-8 SSE fallback.
     pub fn redact_bytes<'a>(&self, value: &'a [u8]) -> Cow<'a, [u8]> {
         if self.is_empty() || !self.contains_secret(value) {
@@ -128,7 +193,7 @@ impl SecretScrubber {
         redacted
     }
 
-    fn contains_secret(&self, value: &[u8]) -> bool {
+    pub(crate) fn contains_secret(&self, value: &[u8]) -> bool {
         self.secrets
             .iter()
             .any(|secret| value.windows(secret.len()).any(|window| window == secret.as_slice()))
@@ -157,6 +222,14 @@ impl SecretScrubber {
             .find(|secret| remaining.starts_with(secret.as_slice()))
             .map(Vec::len)
     }
+}
+
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
 }
 
 fn redact_json_value(scrubber: &SecretScrubber, value: &mut Value) -> bool {

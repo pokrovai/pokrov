@@ -314,6 +314,15 @@ removes the app and LaunchAgent and keeps the logs.
 - `llm.providers[*].id` must be unique and referenced by `llm.routes[*].provider_id`.
 - `llm.providers[*].profile_id` (optional) sets provider-level profile fallback.
 - Provider secrets must use `env:` or `file:` references in `llm.providers[*].auth.api_key`.
+- Native Codex routes (`codex_passthrough: true`) accept one enabled static claim
+  and one enabled passthrough claim per client-facing model key or wildcard
+  pattern; same-mode duplicates and ordinary/native collisions fail validation.
+  A request carrying any `Chatgpt-Account-Id` header value selects the
+  passthrough claim and any other request selects the static claim, with no
+  fallback between modes, slots or providers. A gateway key plus an OAuth
+  `Authorization: Bearer` without an account header selects the static claim
+  and ignores the Bearer. See "Codex native Responses passthrough" in
+  `docs/configuration.md`.
 - `llm.providers[*].auth.headers` adds static headers to every upstream request;
   values must be `env:` or `file:` references, and reserved/hop-by-hop header
   names (including `authorization`, `proxy-authorization`, and
@@ -326,9 +335,15 @@ removes the app and LaunchAgent and keeps the logs.
   wildcard or another provider. No configured credential keeps a provider
   eligible under the normal auth-mode rules.
 - `llm.routes[*].model` accepts an opt-in trailing-`*` prefix wildcard (`zai/*`, `gpt-*`,
-  or bare `*`). Exact routes win over wildcards, the longest wildcard prefix wins,
-  wildcard routes must not define `aliases`, and `/v1/models` lists only usable
-  exact/alias routes.
+  or bare `*`). Exact routes accept only exact `aliases`; wildcard routes accept only
+  single-trailing-`*` prefix aliases (for example `model: "gpt-*"` with
+  `aliases: ["pool/gpt-*"]`), which share the wildcard prefix namespace with `model`
+  patterns. A prefix alias forwards the route's configured model prefix plus the client
+  suffix after the alias prefix (`pool/gpt-6.2-sol` becomes `gpt-6.2-sol`). Exact routes
+  win, the longest matching prefix wins across model wildcards and prefix aliases, and
+  `/v1/models` lists only usable exact/alias routes; wildcard routes and prefix aliases
+  are not listed. Risk R5: `aliases: ["pool/*"]` on a bare `*` route exposes every
+  upstream model under `pool/`, the same exposure as bare `*`.
 - Wildcard matches forward the trimmed, case-preserved requested model only when
   input policy leaves the `/model` field unchanged. A policy transform of
   `/model` fails the request with `403 policy_blocked` before any upstream call;
@@ -341,6 +356,9 @@ removes the app and LaunchAgent and keeps the logs.
 - `llm.defaults.profile_id` controls fallback profile selection when payload metadata
   does not specify a valid profile.
 - Effective LLM profile precedence is: request `metadata.profile` -> provider `profile_id` ->
+  gateway/API key profile binding -> `llm.defaults.profile_id`. Native Codex routes
+  (`/backend-api/codex/responses[/compact]`) are server-side only: `metadata.profile` is
+  ignored and left in the payload, and the profile resolves from provider `profile_id` ->
   gateway/API key profile binding -> `llm.defaults.profile_id`.
 - `llm.routes[*].output_sanitization` overrides `llm.defaults.output_sanitization`
   per model route.

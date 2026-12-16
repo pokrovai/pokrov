@@ -22,6 +22,9 @@ pub struct LLMAuditEvent {
     pub block_reason: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upstream_status: Option<u16>,
+    /// Validated provider error type token for native account-status failures.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_error_type: Option<String>,
     pub duration_ms: u64,
     pub estimated_token_units: u32,
     pub auth_mode: String,
@@ -62,6 +65,7 @@ impl LLMAuditEvent {
             block_reason = self.block_reason.unwrap_or("none"),
             terminal_outcome = terminal_outcome.unwrap_or("none"),
             upstream_status = ?self.upstream_status,
+            upstream_error_type = self.upstream_error_type.as_deref(),
             duration_ms = self.duration_ms,
             estimated_token_units = self.estimated_token_units,
             auth_mode = %self.auth_mode,

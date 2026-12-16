@@ -21,7 +21,7 @@ use super::super::{support::mode_as_str, LLMProxyHandler};
 /// Deferred terminal accounting shared by passthrough and live sanitized
 /// streams.
 mod audit;
-pub(super) use audit::{StreamAuditContext, StreamEnd};
+pub(in crate::handler) use audit::{StreamAuditContext, StreamEnd};
 
 /// Client-visible endpoint that carries modern Chat Completions tool calls.
 /// Tool-argument restoration must never run for the Responses compatibility

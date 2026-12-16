@@ -1,5 +1,6 @@
 use std::{ops::Range, sync::Arc, time::Instant};
 use futures_util::StreamExt;
+use http::HeaderMap;
 use pokrov_config::UpstreamAuthMode;
 use pokrov_core::{rehydrate::RehydrationMap, types::PolicyAction};
 use serde_json::Value;
@@ -10,11 +11,10 @@ use crate::{
     stream::{
         convert_chat_sse_to_responses_sse, rehydrate_chat_sse_stream, rehydrate_sse_stream,
         sanitize_chat_sse_stream, sanitize_sse_stream, BarrierKind, ChatPolicyBody, FrameReader,
-        ResponsesChunkConverter,
     },
     types::{
-        LLMProxyBody, LLMProxyResponse, RouteResolution, SseBodyStream,
-        UpstreamCredentialOrigin, UpstreamStreamResponse, RESPONSES_ENDPOINT,
+        LLMProxyBody, LLMProxyResponse, RouteResolution, UpstreamCredentialOrigin,
+        UpstreamStreamResponse, RESPONSES_ENDPOINT,
     },
     upstream::route_redacts_details,
 };
@@ -38,13 +38,16 @@ struct BufferedPolicyOutcome {
 
 /// Live passthrough rehydration and the deferred terminal audit it reports
 /// through.
-mod passthrough;
+pub(super) mod passthrough;
 
 /// Live sanitized Chat driver.
 mod sanitized;
 
 /// Buffered body reading and response-trace finalization.
 mod buffered;
+
+/// Restored live SSE response construction.
+mod restored;
 
 use self::buffered::read_stream_body_with_limit;
 use self::sanitized::{sanitized_chat_stream, LiveChatPolicy};
@@ -186,6 +189,7 @@ impl LLMProxyHandler {
             return Ok(LLMProxyResponse {
                 request_id,
                 status,
+                headers: HeaderMap::new(),
                 body: LLMProxyBody::SseStream(stream),
             });
         }
@@ -417,6 +421,7 @@ impl LLMProxyHandler {
             return Ok(LLMProxyResponse {
                 request_id,
                 status,
+                headers: HeaderMap::new(),
                 body: LLMProxyBody::Sse(stream_body),
             });
         }
@@ -435,116 +440,23 @@ impl LLMProxyHandler {
             )
         };
 
-        if endpoint == RESPONSES_ENDPOINT {
-            let restored_stream = self.rehydrating_byte_stream(
-                source_stream,
-                rehydration_map,
-                self.stream_audit(
-                    endpoint,
-                    &request_id,
-                    &profile_id,
-                    &model,
-                    &route,
-                    final_action,
-                    total_hits,
-                    status.as_u16(),
-                    started,
-                    estimated_token_units,
-                    auth_mode,
-                    credential_origin,
-                    tokenized_spans_total,
-                ),
-            );
-            let converted_stream = converting_responses_stream(restored_stream, request_id.clone());
-
-            return Ok(LLMProxyResponse {
-                request_id,
-                status,
-                body: LLMProxyBody::SseStream(converted_stream),
-            });
-        }
-
-        let audit = self.stream_audit(
+        Ok(self.restored_live_response(
+            request_id,
             endpoint,
-            &request_id,
             &profile_id,
             &model,
             &route,
             final_action,
             total_hits,
-            status.as_u16(),
+            status,
             started,
             estimated_token_units,
             auth_mode,
             credential_origin,
             tokenized_spans_total,
-        );
-        let restored_stream =
-            self.rehydrating_byte_stream(source_stream, rehydration_map, audit);
-        Ok(LLMProxyResponse { request_id, status, body: LLMProxyBody::SseStream(restored_stream) })
+            source_stream,
+            rehydration_map,
+        ))
     }
-}
-
-/// Wraps the rehydrated chat-SSE stream with conversion to `/v1/responses`
-/// event shape. The converter's pending tail is flushed on end of stream and
-/// ahead of a forwarded error so already-received bytes never vanish.
-fn converting_responses_stream(stream: SseBodyStream, request_id: String) -> SseBodyStream {
-    struct State {
-        stream: SseBodyStream,
-        converter: ResponsesChunkConverter,
-        pending_error: Option<reqwest::Error>,
-        done: bool,
-    }
-
-    futures_util::stream::unfold(
-        State {
-            stream,
-            converter: ResponsesChunkConverter::new(&request_id),
-            pending_error: None,
-            done: false,
-        },
-        |mut state| async move {
-            if let Some(error) = state.pending_error.take() {
-                // Brief yield so the transport can flush the converter tail
-                // before the error aborts the connection.
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                return Some((Err(error), state));
-            }
-            if state.done {
-                return None;
-            }
-            match state.stream.next().await {
-                Some(Ok(chunk)) => {
-                    let converted = state.converter.feed(&chunk);
-                    Some((Ok(bytes::Bytes::from(converted)), state))
-                }
-                Some(Err(error)) => {
-                    let tail = state.converter.finish();
-                    if tail.is_empty() {
-                        Some((Err(error), state))
-                    } else {
-                        state.pending_error = Some(error);
-                        Some((Ok(bytes::Bytes::from(tail)), state))
-                    }
-                }
-                None => {
-                    let tail = state.converter.finish();
-                    if tail.is_empty() {
-                        None
-                    } else {
-                        state.done = true;
-                        Some((Ok(bytes::Bytes::from(tail)), state))
-                    }
-                }
-            }
-        },
-    )
-    .filter(|item| {
-        std::future::ready(match item {
-            Ok(bytes) => !bytes.is_empty(),
-            Err(_) => true,
-        })
-    })
-    .boxed()
 }
 

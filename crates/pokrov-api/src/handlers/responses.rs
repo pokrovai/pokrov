@@ -33,13 +33,23 @@ pub async fn handle_responses(
     })?;
     let is_stream_request = payload.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
+    let global_auth_mode = state.auth.upstream_auth_mode;
+    let effective_auth_mode = match (
+        state.llm.handler.as_ref(),
+        payload.get("model").and_then(Value::as_str),
+    ) {
+        (Some(handler), Some(model)) => {
+            handler.upstream_auth_mode_for_model(model, global_auth_mode)
+        }
+        _ => global_auth_mode,
+    };
     let context = resolve_request_context(
         &state,
         &headers,
         &gateway_auth,
         &request_id,
         "/v1/responses",
-        UpstreamCredentialRequirement::Required,
+        UpstreamCredentialRequirement::RequiredFor(effective_auth_mode),
         &RequestContextHooks { on_auth_stage, emit_auth_stage, map_error: None },
     )
     .map_err(|error| error.with_response_metadata_mode(metadata_mode))?;
@@ -156,7 +166,7 @@ pub async fn handle_responses(
     }
 }
 
-fn on_auth_stage(
+pub(super) fn on_auth_stage(
     state: &AppState,
     mode: &'static str,
     stage: &'static str,
@@ -165,7 +175,7 @@ fn on_auth_stage(
     state.metrics.on_responses_auth_stage(mode, stage, decision);
 }
 
-fn emit_auth_stage(
+pub(super) fn emit_auth_stage(
     request_id: &str,
     endpoint: &'static str,
     mode: &'static str,
@@ -226,7 +236,7 @@ fn map_chat_to_responses_envelope(body: Value, metadata_mode: ResponseMetadataMo
     Value::Object(envelope)
 }
 
-fn estimate_responses_token_units(payload: &Value) -> u32 {
+pub(super) fn estimate_responses_token_units(payload: &Value) -> u32 {
     match payload {
         Value::Object(map) => {
             let input_units = map.get("input").map(estimate_responses_input_units).unwrap_or(1);
@@ -263,7 +273,7 @@ fn saturating_add_instruction_units(input_units: u32, instructions: Option<&Valu
     input_units.saturating_add(instruction_units)
 }
 
-fn map_json_rejection(request_id: String, rejection: JsonRejection) -> ApiError {
+pub(super) fn map_json_rejection(request_id: String, rejection: JsonRejection) -> ApiError {
     match rejection {
         JsonRejection::BytesRejection(_) => {
             ApiError::payload_too_large(request_id, "request body exceeds configured size limit")

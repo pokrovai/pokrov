@@ -54,14 +54,64 @@ $defs:
       base_url:
         type: string
         format: uri
+      upstream_path:
+        type: string
+        minLength: 1
+        pattern: '^/'
+        description: >-
+          Upstream endpoint path. Must be a normalized absolute path without
+          query, fragment, traversal, repeated slashes or trailing slash.
+          Defaults to /responses when codex_passthrough is true and to
+          /chat/completions otherwise. Compact native requests append the
+          fixed /compact suffix.
+      codex_passthrough:
+        type: boolean
+        default: false
+        description: >-
+          Opts this provider into the isolated native Codex Responses
+          endpoints POST /backend-api/codex/responses and
+          POST /backend-api/codex/responses/compact. Requires an http:// or
+          https:// base_url and no static Chatgpt-Account-Id or
+          X-Pokrov-Api-Key header; auth.headers is optional and free-form under
+          the generic provider header validation. Credential selection follows
+          the effective upstream_auth_mode: static requires a non-empty
+          auth.api_key secret reference used as the configured bearer
+          credential, while passthrough requires an empty auth.api_key and
+          request-supplied OAuth plus account credentials. One enabled static
+          and one enabled passthrough native provider may claim the same model
+          or wildcard pattern; a request carrying any Chatgpt-Account-Id
+          header value selects the passthrough claim and any other request
+          selects the static claim, with no fallback between modes, slots or
+          providers.
+      upstream_auth_mode:
+        type: string
+        enum:
+          - static
+          - passthrough
+        description: >-
+          Provider-scoped override of auth.upstream_auth_mode. When omitted
+          the provider inherits the global auth.upstream_auth_mode. Native
+          codex_passthrough providers accept either effective mode: static
+          uses the configured auth.api_key, and passthrough uses request
+          OAuth and account credentials. Two native providers with opposite
+          effective modes may claim the same model or wildcard pattern; the
+          request credential shape selects the slot.
       auth:
         type: object
         additionalProperties: false
         properties:
           api_key:
             $ref: '#/$defs/SecretRef'
+            description: >-
+              Configured upstream credential reference. Required and non-empty
+              when the effective upstream_auth_mode is static; prohibited when
+              it is passthrough.
           headers:
             type: object
+            description: >-
+              Optional free-form static upstream headers. Header names follow
+              the generic provider rules (no reserved or duplicate names) and
+              every value must be an env: or file: secret reference.
             additionalProperties:
               $ref: '#/$defs/SecretRef'
       timeout_ms:
@@ -96,6 +146,32 @@ $defs:
         type: string
         minLength: 2
         maxLength: 64
+      aliases:
+        type: array
+        items:
+          type: string
+          minLength: 1
+          maxLength: 128
+        description: >-
+          Alternative client-facing model IDs. Exact routes accept only exact
+          aliases. Wildcard routes (model ending in a single trailing '*',
+          including bare '*') accept only prefix aliases ending in a single
+          trailing '*', such as pool/* or pool/gpt-*; exact aliases on a wildcard
+          route and prefix aliases on an exact route are rejected. Prefix
+          aliases share the wildcard prefix namespace with model patterns, so
+          at most one enabled ordinary route and at most one enabled native
+          claim per effective upstream_auth_mode may claim a normalized prefix.
+          A prefix-alias match (trimmed client model compared
+          case-insensitively against the alias prefix) forwards the route's
+          configured model prefix followed by the client suffix: with
+          model: "gpt-*" and aliases: ["pool/gpt-*"], client model
+          pool/gpt-6.2-sol is forwarded as gpt-6.2-sol. Exact matches win,
+          then the longest matching prefix across model wildcards and prefix
+          aliases, with no fall-through.
+          Wildcard and prefix-alias matches use the matched configured pattern
+          in logs and audit, never client model text. Risk R5: aliases:
+          ["pool/*"] on a bare "*" route exposes every upstream model under
+          pool/.
       output_sanitization:
         type: boolean
       guards:
@@ -189,7 +265,11 @@ $defs:
 
 x-validation-rules:
   - provider ids must be unique
-  - each model must map to at most one enabled route
+  - "each model key, alias or wildcard pattern must map to at most one enabled ordinary route"
+  - "exact routes accept only exact aliases; wildcard routes accept only single-trailing-'*' prefix aliases, and prefix aliases share the normalized wildcard prefix namespace with model patterns"
+  - "per client-facing key or wildcard pattern, at most one enabled native static claim and at most one enabled native passthrough claim are allowed"
+  - "native claims with the same effective upstream_auth_mode on one key, alias or wildcard pattern are rejected, and a legacy route and a native route must not claim the same key or wildcard pattern"
+  - "a request carries the passthrough native credential shape when it has any Chatgpt-Account-Id header value and the static shape otherwise; the selected slot applies with no fallback between modes, slots or providers"
   - route provider_id must reference an existing enabled provider
   - "secrets must be referenced via env: or file: only"
   - "auth.headers values must be env: or file: secret references"
@@ -203,3 +283,10 @@ x-validation-rules:
   - guard containers reject explicit null, empty scalars and wrong types; guard_carrier accepts only none, system, developer, single-system or single-developer
   - guard_rejection is rejected whenever the key is present at provider or route scope, including none and null
   - builtin_precedence is not configurable
+  - provider upstream_auth_mode overrides auth.upstream_auth_mode for that provider and omitted values inherit the global mode
+  - "provider upstream_path defaults to /responses when codex_passthrough=true and /chat/completions otherwise, and compact requests append the fixed /compact suffix"
+  - "codex_passthrough=true requires an http or https base_url with nonempty authority and no embedded credentials, query or fragment, and no static Chatgpt-Account-Id or X-Pokrov-Api-Key header; auth.headers is optional and free-form under the generic provider header validation"
+  - "codex_passthrough=true requires auth.api_key to be configured when the effective upstream_auth_mode is static, and prohibits auth.api_key when the effective upstream_auth_mode is passthrough"
+  - "an omitted provider upstream_auth_mode inherits auth.upstream_auth_mode, so the provider-only schema cannot determine the effective mode; runtime validation applies the static or passthrough credential rule"
+  - "enabled codex_passthrough routes require auth.gateway_auth_mode=api_key with non-empty security.api_keys and must not have an active prompt guard list"
+  - "native endpoints accept only codex_passthrough providers; ordinary endpoints never route to codex_passthrough providers"

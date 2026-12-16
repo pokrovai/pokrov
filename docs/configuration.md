@@ -21,6 +21,7 @@ Complete reference for all YAML configuration fields in `pokrov.example.yaml`.
   - [NER profile fields](#ner-profile-fields)
 - [prompt_injection](#prompt_injection)
 - [llm](#llm)
+  - [Codex native Responses passthrough](#codex-native-responses-passthrough)
 - [mcp](#mcp)
 - [response_envelope](#response_envelope)
 - [Evaluate API Request Fields](#evaluate-api-request-fields)
@@ -252,14 +253,16 @@ auth:
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `upstream_auth_mode` | `enum` | `static` | How upstream provider credentials are handled. `static` = Pokrov uses config credentials. `passthrough` = client-supplied bearer token forwarded to provider. |
-| `allow_single_bearer_passthrough` | `bool` | `false` | Allow a single `Authorization: Bearer ...` header to serve as both gateway auth and upstream provider credential. Only valid in `passthrough` mode. |
+| `upstream_auth_mode` | `enum` | `static` | Global default credential mode. `static` = Pokrov uses config credentials. `passthrough` = client-supplied bearer token forwarded to provider. A provider-level `llm.providers[].upstream_auth_mode` overrides this for requests routed to that provider; omitted provider values inherit this setting. |
+| `allow_single_bearer_passthrough` | `bool` | `false` | Allow a single `Authorization: Bearer ...` header to serve as both gateway auth and upstream provider credential for ordinary endpoints. Only valid when the global `auth.upstream_auth_mode` is `passthrough`. Native static authentication accepts an authenticated gateway Bearer as gateway authentication only; it is never reused as an upstream OAuth credential, and passthrough native requests still require an independent `X-Pokrov-Api-Key`. See [Codex native Responses passthrough](#codex-native-responses-passthrough). |
 | `gateway_auth_mode` | `enum` | `api_key` | Gateway authentication mode. `api_key` = validate against `security.api_keys`. `internal_mtls` = validate via client TLS certificates. `mesh_mtls` = validate via mesh identity header. |
 | `internal_mtls.identity_header` | `string` | `x-pokrov-client-cert-subject` | Header name for passing client certificate subject in internal mTLS mode. |
 | `internal_mtls.require_header` | `bool` | `true` | Whether the identity header must be present in internal mTLS mode. |
 | `mesh.identity_header` | `string` | `x-forwarded-client-cert` | Header name for mesh identity (e.g., Istio `x-forwarded-client-cert`). |
 | `mesh.required_spiffe_trust_domain` | `string?` | `null` | Optional SPIFFE trust domain to validate mesh identity. |
 | `mesh.require_header` | `bool` | `true` | Whether the mesh identity header must be present. |
+
+Effective upstream authentication is selected per request from the winning provider: `llm.providers[].upstream_auth_mode` when present, otherwise `auth.upstream_auth_mode`. In `static` mode Pokrov uses the provider's resolved `auth.api_key` (when configured) and configured `auth.headers`; in `passthrough` mode it forwards the client's `Authorization: Bearer` credential and does not install a configured `auth.api_key`. Provider-level overrides make mixed deployments possible: one instance can serve static-key providers and a provider configured for `passthrough` (including native Codex providers, which accept either effective mode). Any enabled provider-level passthrough override participates in the global passthrough gateway-safety validation: with `gateway_auth_mode: api_key`, `security.api_keys` must be non-empty; with `mesh_mtls`, `auth.mesh.require_header` must be true. Enabled `codex_passthrough` routes additionally require `gateway_auth_mode: api_key` and at least one `security.api_keys` entry.
 
 ### Upstream TLS trust via environment
 
@@ -1185,9 +1188,11 @@ llm:
 | `id` | `string` | _required_ | Unique provider identifier. Referenced by routes. |
 | `base_url` | `string` | _required_ | Provider API base URL. |
 | `profile_id` | `string?` | `null` | Optional provider-level fallback profile for LLM sanitization. Must be one of `minimal`, `strict`, `custom`. |
-| `upstream_path` | `string?` | `null` | Override upstream endpoint path. Must start with `/`. Normalized to remove trailing slashes and double slashes. |
-| `auth.api_key` | `string` | `""` | Optional provider API key reference: `env:VAR_NAME` or `file:/path`. Leave empty for local/no-auth upstreams; Pokrov skips the upstream `Authorization` header when no key is configured. A configured reference that cannot be resolved keeps the provider's routes selectable but marks the provider unavailable; selected requests return `503 upstream_unavailable` with no fallback. |
-| `auth.headers` | `map<string,string>` | `{}` | Static extra HTTP headers sent on every upstream LLM request (JSON and SSE). Each value must be an `env:VAR_NAME` or `file:/path` secret reference. Reserved/hop-by-hop names (`authorization`, `proxy-authorization`, `proxy-authenticate`, `host`, `content-length`, `content-type`, `connection`, `transfer-encoding`, `upgrade`, `te`, `trailer`, `proxy-connection`, `keep-alive`) are rejected, as are case-insensitive duplicate names. Duplicate exact keys are rejected while parsing the config. If any configured header reference cannot be resolved, or a resolved name/value is not a valid HTTP header, the provider is marked unavailable; a partial header set is never sent. |
+| `upstream_path` | `string?` | conditional | Upstream endpoint path. Must start with `/` and be a normalized absolute path without traversal, query, fragment, repeated slashes or trailing slash. Defaults to `/responses` when `codex_passthrough` is `true` and `/chat/completions` otherwise. An explicit value is preserved; native `/backend-api/codex/responses/compact` requests append the fixed `/compact` suffix. |
+| `codex_passthrough` | `bool` | `false` | Opts this provider into the isolated native Codex Responses endpoints `POST /backend-api/codex/responses` and `POST /backend-api/codex/responses/compact`. Native protocol selection is independent of credential selection. See [Codex native Responses passthrough](#codex-native-responses-passthrough). |
+| `upstream_auth_mode` | `enum?` | inherit `auth.upstream_auth_mode` | Provider-scoped credential mode: `static` or `passthrough`. When omitted the provider inherits the global `auth.upstream_auth_mode`. Native `codex_passthrough` providers accept either effective mode: `static` uses the configured `auth.api_key` as the upstream bearer credential, and `passthrough` uses request OAuth and account credentials. |
+| `auth.api_key` | `string` | `""` | Optional provider API key reference: `env:VAR_NAME` or `file:/path`. Leave empty for local/no-auth upstreams; Pokrov skips the upstream `Authorization` header when no key is configured. Native `codex_passthrough` providers require a non-empty reference when the effective `upstream_auth_mode` is `static` (used as the configured account pool gateway bearer credential) and must leave it empty when the effective mode is `passthrough`. A configured reference that cannot be resolved keeps the provider's routes selectable but marks the provider unavailable; selected requests return `503 upstream_unavailable` with no fallback. |
+| `auth.headers` | `map<string,string>` | `{}` | Static extra HTTP headers sent on every upstream LLM request (JSON and SSE). Each value must be an `env:VAR_NAME` or `file:/path` secret reference. Reserved/hop-by-hop names (`authorization`, `proxy-authorization`, `proxy-authenticate`, `host`, `content-length`, `content-type`, `connection`, `transfer-encoding`, `upgrade`, `te`, `trailer`, `proxy-connection`, `keep-alive`) are rejected, as are case-insensitive duplicate names. Duplicate exact keys are rejected while parsing the config. If any configured header reference cannot be resolved, or a resolved name/value is not a valid HTTP header, the provider is marked unavailable; a partial header set is never sent. `auth.headers` on a `codex_passthrough` provider is optional and free-form under the generic rules above; no header is required by the native protocol. With none configured, static requests send only the configured `auth.api_key` bearer and passthrough requests send only the request OAuth Bearer and account ID. Headers such as `X-Upstream-Api-Key` are ordinary optional configured headers; static `Chatgpt-Account-Id` and `X-Pokrov-Api-Key` headers remain rejected. |
 | `timeout_ms` | `u64` | `30000` | Total upstream request deadline (ms), including the full streaming body. Range: `100..=600000`. |
 | `retry_budget` | `u8` | `0` | Number of retry attempts on upstream failure (5xx/network). `0` = no retries. |
 | `guards` | `array?` | inherit | Ordered guard IDs (up to 16 before deduplication). A present list replaces the inherited value; `[]` disables composition for routes that inherit it. References must be declared definitions or `preserve-pkv`. |
@@ -1198,9 +1203,9 @@ llm:
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `model` | `string` | _required_ | Canonical model ID exposed to clients. May instead be a prefix wildcard with exactly one trailing `*`: `zai/*`, `gpt-*`, or bare `*`. A `*` elsewhere, a non-final `*`, or whitespace immediately before `*` is rejected. Exact routes always win over wildcard routes; wildcard matches use the longest normalized prefix, with bare `*` as the last-resort catch-all. Wildcard routes must not define `aliases`. For a wildcard match the client-requested model (trimmed, original case) is forwarded unchanged only while input policy leaves the `/model` field byte-identical; if policy modifies, removes, or type-converts it, the request fails with `403 policy_blocked` before any upstream call, and logs/audit use the configured wildcard pattern rather than the client model. Exact/alias routes always forward the configured canonical model. `/v1/models` lists only exact/alias routes. |
+| `model` | `string` | _required_ | Canonical model ID exposed to clients. May instead be a prefix wildcard with exactly one trailing `*`: `zai/*`, `gpt-*`, or bare `*`. A `*` elsewhere, a non-final `*`, or whitespace immediately before `*` is rejected. Exact routes always win over wildcard routes; wildcard matches use the longest normalized prefix across model wildcards and prefix aliases, with bare `*` as the last-resort catch-all. Wildcard routes accept only prefix aliases ending in `*` (see `aliases`). For a direct wildcard match the client-requested model (trimmed, original case) is forwarded unchanged only while input policy leaves the `/model` field byte-identical; for a prefix-alias match the forwarded model is the route's configured model prefix plus the client suffix after the alias prefix. If policy modifies, removes, or type-converts `/model`, the request fails with `403 policy_blocked` before any upstream call, and logs/audit use the matched configured wildcard or alias pattern rather than the client model. Exact/alias routes always forward the configured canonical model. `/v1/models` lists only exact/alias routes; wildcard routes and prefix aliases are not listed. |
 | `provider_id` | `string` | _required_ | Provider to route requests to. Must reference a valid `providers[].id`. |
-| `aliases` | `array` | `[]` | Alternative model IDs that map to this route. Normalized to lowercase for comparison. Max 128 chars per alias. Must be empty for wildcard routes. |
+| `aliases` | `array` | `[]` | Alternative client-facing model IDs. On exact routes these are exact aliases only (normalized to lowercase for ASCII case-insensitive comparison, max 128 chars per alias); a prefix alias ending in `*` on an exact route fails with `prefix aliases ending in '*' require a wildcard route model`. On wildcard routes only prefix aliases ending in a single trailing `*` are accepted, with the same shape rules as a wildcard `model` (`pool/*`, `pool/gpt-*`, `*`); exact aliases on a wildcard route are rejected. Prefix aliases share the wildcard prefix namespace with `model` patterns, so at most one enabled ordinary route and at most one enabled native claim per effective `upstream_auth_mode` may claim a normalized prefix. A prefix-alias match (trimmed client model compared case-insensitively against the alias prefix) forwards the route's configured `model` prefix plus the client suffix after the alias prefix, preserving the suffix's case: `model: "gpt-*"` with `aliases: ["pool/gpt-*"]` forwards `pool/gpt-6.2-sol` as `gpt-6.2-sol`, and `model: "*"` with `aliases: ["pool/*"]` also forwards it as `gpt-6.2-sol`. Precedence is unchanged: exact > longest matching prefix across model wildcards and alias prefixes, with no fall-through; prefix-alias matches use `match_kind = Wildcard` and report the matched alias pattern in logs and audit, never client model text. **Risk R5:** `aliases: ["pool/*"]` on a bare `*` route exposes every upstream model under `pool/` — the same exposure as bare `*` itself, and visible in configuration. |
 | `output_sanitization` | `bool?` | `null` | Override default output sanitization for this route. `null` = use `llm.defaults.output_sanitization`. |
 | `guards` | `array?` | inherit | Ordered guard IDs; a present list replaces provider and default lists. `[]` explicitly disables composition on this route. Overridden and inactive lists are still validated. |
 | `guard_carrier` | `enum?` | inherit (`none`) | Overrides the provider carrier. It also selects the synthesized `/v1/responses` instruction baseline role even when the effective guard list is empty. |
@@ -1214,6 +1219,306 @@ llm:
 | `output_sanitization` | `bool` | `true` | Whether to sanitize LLM responses. |
 | `guards` | `array?` | `null` (no guards) | Order of precedence: route list, then provider list, then this list. `[]` is equivalent to omitting the key at defaults; it does not override a narrower provider or route list. |
 | `stream_sanitization_max_buffer_bytes` | `usize` | `1048576` | Cumulative upstream byte budget for SSE output sanitization, including SSE framing. Range: `1024..=16777216` (1 KiB-16 MiB). It is not reset per event. See [Streaming output sanitization](#streaming-output-sanitization). |
+
+### Codex native Responses passthrough
+
+`llm.providers[].codex_passthrough: true` opts a provider into two isolated native endpoints:
+
+- `POST /backend-api/codex/responses`
+- `POST /backend-api/codex/responses/compact`
+
+A client that addresses the native Codex backend by base URL uses `https://<pokrov-host>/backend-api/codex` and appends `/responses` or `/responses/compact`. Pokrov authenticates the gateway and preserves the native Responses envelope and native SSE events without translating through Chat Completions. When these fields are absent, existing Chat, legacy Responses, routing, policy and model catalog behavior are unchanged.
+
+#### Provider, auth and gateway requirements
+
+- **Inheritance and effective credentials.** Effective upstream authentication is selected per request from the winning provider: `llm.providers[].upstream_auth_mode` when present, otherwise `auth.upstream_auth_mode`. A native provider accepts either effective mode. In `static` mode the selected upstream credential is the provider's resolved `auth.api_key` reference (for example the account pool gateway access key), sent as `Authorization: Bearer <pool-key>` together with all configured `auth.headers`; in `passthrough` mode the upstream credential is the client's request OAuth Bearer and matching account ID, and `auth.api_key` must be empty. `auth.upstream_auth_mode: static` with a provider-level `passthrough` override is valid mixed mode and keeps other static providers unchanged; a provider-level `static` override over global `passthrough` is equally valid. Any enabled provider-level passthrough override participates in existing gateway-safety validation, and enabled `codex_passthrough` routes specifically require `gateway_auth_mode: api_key` with a non-empty `security.api_keys` list. When two enabled native providers claim the same key or wildcard pattern with opposite effective modes, the request credential shape selects the slot as described in [Dual-mode selection](#dual-mode-selection).
+- **Gateway and request credentials.** Gateway authentication is checked first in both modes: native routes require an authenticated gateway credential from an enabled `security.api_keys` entry, provided as an unambiguous `X-Pokrov-Api-Key` header or, for static-mode authentication, as a single unambiguous gateway `Authorization: Bearer <gateway-key>`. In `passthrough` mode the request must also present exactly one valid `Authorization: Bearer <oauth>` credential (case-insensitive `Bearer` scheme, one or more separating spaces, RFC 6750 `b64token` syntax) and exactly one nonempty `Chatgpt-Account-Id` (no commas, whitespace or control characters); a resolved gateway key reused in the Bearer slot is rejected with `422 upstream_credential_invalid` before dispatch, and `allow_single_bearer_passthrough` does not relax the native gateway-key requirement. In `static` mode a client-supplied `Chatgpt-Account-Id` header is rejected with `400 invalid_request` regardless of value (valid, blank, repeated or non-text), and an additional client OAuth Bearer beside a dedicated gateway key is never selected as the upstream credential; a gateway Bearer is used only for gateway authentication and is never reused as the upstream OAuth credential. The gateway key is never forwarded upstream. Static requests send only the configured `auth.api_key` bearer, the allow-listed protocol headers and configured static headers; passthrough requests send only the request OAuth Bearer, account ID, the allow-listed protocol headers and configured static headers. Inbound `X-Upstream-Api-Key` is ignored for forwarding in both modes.
+- **Provider constraints.** `base_url` must be `http://` or `https://` with a nonempty authority and no embedded credentials, query or fragment. With `http://`, the configured upstream key, any configured header values and any request credentials travel unencrypted from Pokrov to the upstream, so plaintext is acceptable only inside a protected network and HTTPS is required otherwise. In effective `static` mode `auth.api_key` is required and must be a non-empty `env:` or `file:` secret reference; in effective `passthrough` mode it must be empty. `auth.headers` on a `codex_passthrough` provider is optional and free-form under the existing generic header validation (reserved/hop-by-hop names, case-insensitive duplicates and invalid secret references are rejected); no header is required by the native protocol. With none configured, static requests send only the configured `auth.api_key` bearer and the allow-listed protocol headers; passthrough requests send only the request OAuth Bearer, account ID and the allow-listed protocol headers. Configured headers are ordinary optional headers forwarded unchanged. Static `Chatgpt-Account-Id` and `X-Pokrov-Api-Key` headers are rejected. Existing reserved-header, case-insensitive duplicate, header parsing and secret-resolution rules remain. An unresolved configured secret marks the provider unavailable: selecting its route returns `503 upstream_unavailable` with no fallback (`security.fail_on_unresolved_provider_keys: true` fails startup instead).
+- **Sanitization engine and policy.** An enabled sanitization engine with the selected profile is required. Native input enforcement always runs, even with `output_sanitization: false`; a missing evaluator fails closed with `403 policy_blocked`. Profile resolution is server-side only and follows the existing order among server-side sources (provider `profile_id`, gateway key profile, `llm.defaults.profile_id`). A client-supplied `metadata.profile` hint is ignored on native routes and left unchanged in the forwarded payload.
+- **Prompt guards.** An effective nonempty prompt-guard list on a native route (defaults -> provider -> route) is unsupported; remove the guard activation from the effective native list. A guarded native request fails before dispatch with `400 unsupported_request_subset` rather than bypassing the guards.
+- **Account scope.** Account identity is request-scoped only and is never written into shared route, provider or client state.
+
+#### Dual-mode selection
+
+One native model key, alias or wildcard pattern may be claimed by at most one
+enabled native provider in each effective credential mode: one `static` claim
+and one `passthrough` claim. Load-time validation rejects same-mode duplicates
+on one key, alias or wildcard pattern, and keeps rejecting a key or pattern
+claimed by both an ordinary provider and a native provider. A model claimed by
+only one native provider keeps that provider's mode-specific contract for both
+request shapes, including its existing rejections.
+
+Per request, route selection runs first (exact, alias, longest wildcard prefix,
+bare `*`), then the request's credential shape selects the slot of the winning
+key or pattern. The shape is **passthrough** when the request carries any
+`Chatgpt-Account-Id` header value — valid, blank or repeated — and **static**
+otherwise. Detection is header presence only; the selected claim's existing
+validator decides whether a present account header is acceptable, so a
+malformed account header can never reach a static provider. A winning wildcard
+prefix is never overridden by a route in the other mode: the longest matching
+prefix wins before the shape is considered, so declare the identical pattern on
+both claims to enable shape selection.
+
+The following table covers a model claimed by both a static and a passthrough
+native provider unless a single-claimant case is stated.
+
+| Inbound request | Selected slot | Result |
+|---|---|---|
+| Gateway key + OAuth Bearer + exactly one valid `Chatgpt-Account-Id` | passthrough | `200`; upstream receives the OAuth Bearer, account ID and the passthrough provider's configured `auth.headers` |
+| Gateway key only (static profile) | static | `200`; upstream receives the configured `auth.api_key` and the static provider's configured `auth.headers`, with no account header |
+| Gateway key + OAuth Bearer without an account header | static | `200`; the OAuth Bearer is ignored, never forwarded or registered with the scrubber (risk R1) |
+| Gateway key + account header, OAuth Bearer missing or invalid | passthrough | `422 upstream_credential_missing` or `422 upstream_credential_invalid`; zero dispatch |
+| Gateway Bearer mechanism + account header | passthrough | `401 passthrough_requires_api_key_gateway_auth`; the rejected Bearer never falls back to static |
+| Gateway Bearer mechanism without an account header | static | `200`; static accepts one unambiguous gateway Bearer |
+| Duplicate, blank or whitespace/comma-containing account header | passthrough | `400 invalid_request` naming only `Chatgpt-Account-Id`; zero dispatch |
+| OAuth Bearer equal to a configured gateway key | passthrough | `422 upstream_credential_invalid`; zero dispatch |
+| Account header present on a static-only model | static (sole claim) | `400 invalid_request`; zero dispatch |
+| No account header on a passthrough-only model | passthrough (sole claim) | `400 invalid_request`; zero dispatch |
+| Selected slot's provider unusable (for example an unresolved secret) | that slot | `503 upstream_unavailable`; the other slot, mode and provider stay untouched |
+| Identical static and passthrough wildcard pattern | shape | Same selection as an exact dual claim |
+| Different prefixes, for example a static shorter prefix and a passthrough longer prefix | longest matching prefix | The longer prefix wins and applies its sole claimant's contract; without an account header the passthrough match returns the `400` account error and never falls back to the shorter static prefix (risk R2) |
+
+In both modes no rejection falls back to another mode, slot, provider or less
+specific route, and every rejection occurs before upstream dispatch. Both slots
+of a dual claim share gateway identity, rate-limit profile and sanitization
+profile selection; the shape changes only the upstream credential slot. Inbound
+headers other than the mode-specific credential headers and the allow-listed
+protocol headers are never forwarded in either mode.
+
+**Risk R1 (documented, accepted).** A gateway key plus an OAuth
+`Authorization: Bearer` with no `Chatgpt-Account-Id` header has the static
+shape. On a dual-claimed or static-capable model it selects the static slot and
+the OAuth Bearer is ignored — never forwarded upstream and never registered
+with the credential scrubber. Rejecting this combination would change the
+existing static-native contract, so it is documented rather than rejected.
+
+#### Passthrough (OAuth) mixed-mode example
+
+```yaml
+security:
+  api_keys:
+    - key: env:POKROV_POOL_API_KEY
+      profile: strict
+
+auth:
+  gateway_auth_mode: api_key
+  upstream_auth_mode: static
+  allow_single_bearer_passthrough: false
+
+llm:
+  providers:
+    - id: ordinary-openai
+      enabled: true
+      base_url: https://api.openai.com/v1
+      auth:
+        api_key: env:OPENAI_API_KEY
+
+    - id: corporate-gateway
+      enabled: true
+      codex_passthrough: true
+      upstream_auth_mode: passthrough
+      base_url: https://codex-gateway.corp.example/v1
+      upstream_path: /responses
+      auth:
+        headers:
+          X-Upstream-Api-Key: env:UPSTREAM_API_KEY
+      timeout_ms: 120000
+      retry_budget: 0
+
+  routes:
+    - model: gpt-4o-mini
+      provider_id: ordinary-openai
+      output_sanitization: true
+    - model: gpt-5.4
+      provider_id: corporate-gateway
+      output_sanitization: true
+
+  defaults:
+    profile_id: strict
+    output_sanitization: true
+    stream_sanitization_max_buffer_bytes: 1048576
+```
+
+Provision the pool gateway's key (`env:POKROV_POOL_API_KEY`) independently of the corporate `X-Upstream-Api-Key` header; they are separate credentials and neither substitutes for the other. An enabled sanitization engine with the selected profile is required, and `file:` secret references are supported anywhere `env:` is shown. Pokrov supplies neither the pool gateway plugin (registration, header injection, OAuth refresh or account balancing) nor a custom CA or trust-store modification; use the existing outbound TLS trust mechanism (`SSL_CERT_FILE`) when a private CA is required.
+
+#### Static-key pool-gateway example
+
+This worked fragment merges into an existing installation with enabled sanitization and a `strict` profile. The client uses Pokrov's native base URL, not the pool gateway's listener.
+
+```yaml
+security:
+  api_keys:
+    - key: env:POKROV_API_KEY
+      profile: strict
+
+auth:
+  gateway_auth_mode: api_key
+  upstream_auth_mode: static
+  allow_single_bearer_passthrough: false
+
+llm:
+  providers:
+    - id: pool-codex
+      enabled: true
+      codex_passthrough: true
+      upstream_auth_mode: static
+      base_url: http://127.0.0.1:8080/backend-api/codex
+      upstream_path: /responses
+      auth:
+        api_key: file:/run/secrets/pool-api-key
+        headers:
+          X-Upstream-Api-Key: file:/run/secrets/upstream-api-key
+      timeout_ms: 120000
+      retry_budget: 0
+
+  routes:
+    - model: gpt-5.4
+      provider_id: pool-codex
+      output_sanitization: true
+
+  defaults:
+    profile_id: strict
+    output_sanitization: true
+    stream_sanitization_max_buffer_bytes: 1048576
+```
+
+With this provider, configured static requests reach the pool gateway at:
+
+```text
+http://127.0.0.1:8080/backend-api/codex/responses
+http://127.0.0.1:8080/backend-api/codex/responses/compact
+```
+
+The gateway token (`env:POKROV_API_KEY`), the pool gateway access key (`auth.api_key`) and the corporate upstream key (`X-Upstream-Api-Key`) are distinct credentials; none substitutes for another. The client sends its gateway credential plus the native payload without a `Chatgpt-Account-Id` header, and any client OAuth Bearer is not selected as the upstream credential. The separately maintained pool gateway plugin must carry the inbound corporate header onward through its configured `header:X-Upstream-Api-Key: $X-Upstream-Api-Key` attribute; client forwarding is limited to the allow-listed protocol headers described below. The passthrough example above covers a single passthrough claimant; when both a static-key and an OAuth passthrough provider claim the same native model, see [Dual-mode selection](#dual-mode-selection) and [Dual-mode example](#dual-mode-example).
+
+#### Dual-mode example
+
+Both routes below claim the same native model key: `native-static` in effective
+`static` mode and `native-passthrough` in effective `passthrough` mode. The
+fragment merges into an existing installation with enabled sanitization and a
+`strict` profile.
+
+```yaml
+security:
+  api_keys:
+    - key: env:POKROV_API_KEY
+      profile: strict
+
+auth:
+  gateway_auth_mode: api_key
+  upstream_auth_mode: static
+  allow_single_bearer_passthrough: false
+
+llm:
+  providers:
+    - id: native-static
+      enabled: true
+      codex_passthrough: true
+      upstream_auth_mode: static
+      base_url: https://static-upstream.example/v1
+      upstream_path: /responses
+      auth:
+        api_key: file:/run/secrets/static-upstream-key
+        headers:
+          X-Upstream-Tenant: env:UPSTREAM_TENANT
+      timeout_ms: 120000
+      retry_budget: 0
+
+    - id: native-passthrough
+      enabled: true
+      codex_passthrough: true
+      upstream_auth_mode: passthrough
+      base_url: https://passthrough-upstream.example/v1
+      upstream_path: /responses
+      auth:
+        headers:
+          X-Upstream-Tenant: env:UPSTREAM_TENANT
+      timeout_ms: 120000
+      retry_budget: 0
+
+  routes:
+    - model: gpt-5.4
+      provider_id: native-static
+      output_sanitization: true
+    - model: gpt-5.4
+      provider_id: native-passthrough
+      output_sanitization: true
+
+  defaults:
+    profile_id: strict
+    output_sanitization: true
+    stream_sanitization_max_buffer_bytes: 1048576
+```
+
+A request carrying any `Chatgpt-Account-Id` header value reaches
+`native-passthrough` with its OAuth Bearer, account ID and the passthrough
+provider's configured `X-Upstream-Tenant` header; a request without that header
+reaches `native-static` with the configured `auth.api_key` and the static
+provider's headers. The same dual claim works on an identical wildcard pattern,
+such as `shared/*`, declared once with a static provider and once with a
+passthrough provider. When a request carries the gateway key and an OAuth
+`Authorization: Bearer` but no `Chatgpt-Account-Id` header, the static slot is
+selected and the OAuth Bearer is ignored (risk R1 in
+[Dual-mode selection](#dual-mode-selection)). No rejection falls back to the
+other slot, mode or provider.
+
+#### Paths, isolation, redirects and retries
+
+- **Default paths and compact suffix.** Default `upstream_path` is `/responses` for `codex_passthrough: true` providers and `/chat/completions` for ordinary providers. An explicit `upstream_path` is preserved. Native compact requests append the fixed `/compact` suffix to the resolved path (`/responses` becomes `/responses/compact`).
+- **Endpoint isolation.** Native endpoints accept only `codex_passthrough` providers; ordinary endpoints (`/v1/chat/completions`, `/v1/responses`, `/v1/models`) never route to a `codex_passthrough` provider. Route selection (exact, alias, longest wildcard or prefix-alias prefix, bare `*`) happens before endpoint compatibility; an incompatible or unavailable winning route fails without falling through to a less specific route. Native providers and routes are not advertised in `/v1/models`.
+- **Redirect protection.** Outbound upstream redirects remain disabled: any 3xx response returns `502 upstream_error`, the `Location` target is never contacted, and no redirect body or `Location` header is relayed.
+- **Retries and timeouts.** `retry_budget` applies only before a successful upstream response is handed to the native body processor (retryable 429/5xx statuses and timeout/connect transport failures). A JSON read or SSE stream is never restarted after that handoff. `timeout_ms` applies per upstream attempt, so each retry receives a fresh attempt deadline and total elapsed time can exceed `timeout_ms` across retries.
+- **Protocol headers.** On JSON, SSE and compact requests in both credential modes, Pokrov forwards only these client headers when present and valid: `OpenAI-Beta`, `Originator`, `User-Agent`, `Version`, `session_id`, `conversation_id`, `X-Codex-Turn-State`, `X-Codex-Turn-Metadata`, `X-Codex-Window-Id`, `X-Codex-Beta-Features`, `X-Codex-Routing-Hint` and `X-Client-Request-Id`. Each name must appear at most once with a non-empty ASCII value after trimming, at most 8192 bytes per value and at most 16384 bytes in total; a violation returns `400 invalid_request` with a fixed message naming only the header, before routing and dispatch. Configured provider `auth.headers` with the same name override forwarded values. `Authorization` and `Chatgpt-Account-Id` follow only the mode-specific credential rules; `X-Pokrov-Api-Key`, `X-Upstream-Api-Key`, `x-api-key`, `Cookie`, `Host`, `Content-Type`, `Content-Length`, `Connection`, `Transfer-Encoding`, `Accept`, `Accept-Encoding`, hop-by-hop and every unlisted header are never forwarded. Forwarded values never enter logs or audit; audit gains no fields.
+- **Input and JSON output processing.** Native envelope fields (`input`, `instructions`, `tools`, `tool_choice`, `reasoning`, `include`, call history and allowed extensions) are preserved; function arguments are parsed structurally and sanitized. Policy changes to protocol structural fields fail closed. JSON and compact responses always pass **credential scrub -> output policy when enabled -> permitted restoration -> emission** and return the native envelope without Chat conversion. Compact responses accept either `response` or `response.compaction` as the native object discriminator. Protocol `logprobs` members (envelope, item and output-text content-part locations) are removed before policy processing; `response.metadata` and tool-argument payloads are untouched. Credential redaction covers both configured static secrets (the configured `auth.api_key` bearer and every configured `auth.headers` value, including `X-Upstream-Api-Key`) plus, in passthrough mode, the request OAuth Bearer and account ID. The same scrubber removes exact occurrences from decoded JSON keys and values, compact envelopes, split SSE deltas and done/item/terminal snapshots, including escaped and overlapping occurrences; the native scrubber keeps a one-byte minimum so short nonempty credentials are still removed.
+
+#### Difference from legacy `/v1/responses`
+
+Legacy `/v1/responses` is unchanged: it uses only ordinary providers, converts responses through Chat Completions and buffers sanitized output. Native endpoints preserve native envelopes and events, never convert through Chat, accept only `codex_passthrough` providers, and can deliver live SSE. A model routed only to a native provider returns `422 model_not_routed` on legacy endpoints and is absent from `/v1/models`.
+
+#### Native status mapping
+
+| Condition | Native response |
+|---|---|
+| Missing/invalid gateway auth | `401 gateway_unauthorized` or `401 passthrough_requires_api_key_gateway_auth` |
+| Passthrough missing/ambiguous OAuth Bearer | `422 upstream_credential_missing` or `422 upstream_credential_invalid` |
+| Static `Chatgpt-Account-Id` header, passthrough invalid account header or malformed native request | `400 invalid_request` |
+| Active prompt guards or unsupported native subset | `400 unsupported_request_subset` |
+| Input or output policy block | `403 policy_blocked` |
+| Unmatched model or endpoint-incompatible winning route | `422 model_not_routed` |
+| Upstream HTTP 401, 403 or 429 | Original status class preserved with a safe structured `upstream_error` body plus allow-listed error fields and quota headers (see "Upstream error and quota metadata") |
+| Upstream unavailable or unresolved provider secret | `503 upstream_unavailable` |
+| Other upstream failure, redirect or malformed provider envelope | `502 upstream_error` |
+
+ Legacy `/v1/responses` error mapping is unchanged.
+
+#### Upstream error and quota metadata
+
+On the native path, an upstream 401, 403 or 429 failure may forward a strictly allow-listed, payload-free subset of provider metadata so a client can cool down exhausted accounts. From an error body read with a maximum of 8192 bytes (invalid JSON or an oversized body yields no fields), only these fields are forwarded from the `error` object — or from the top-level object for `type` and `code` only when `error` is not an object:
+
+- `type`, `code`, `plan_type`: lowercase token matching `^[a-z][a-z0-9_]{0,63}$`;
+- `message`: 1–200 characters containing only ASCII letters, space and `. , ; : ! ? ' ( ) "` (no digits, hyphens, underscores, slashes, backslashes, `@`, `=`, or non-ASCII);
+- `resets_at`, `resets_in_seconds`, `limit_window_minutes`: JSON integer in `0..=1000000000000`.
+
+Values that fail validation are dropped, never truncated. Forwarded fields appear as siblings of `code` and `message` in the `error` object; a forwarded `code` or `message` replaces the generic value only when the generic Pokrov code is `upstream_error`, while `pokrov.error_code` always remains the Pokrov code (for example `upstream_error`). `response_metadata_mode: suppressed` does not remove forwarded fields or headers because they are the provider's own error contract.
+
+Response headers on native success responses and 401, 403 and 429 failures are limited to `retry-after` (matching `^[0-9]{1,7}$`) and the exact `x-codex-plan-type`, `x-codex-active-limit`, `x-codex-limit-reached` names plus the prefixes `x-codex-primary-`, `x-codex-secondary-`, `x-codex-credits-`, `x-codex-additional-`, `x-codex-code-review-` and `x-codex-bengalfox-` when the value matches `^[A-Za-z0-9._-]{1,64}$`. Copied names are lowercase and at most 32 headers are forwarded. A forwarded `retry-after` never overrides a Pokrov rate-limit `retry_after`. Allowed error fields (tokens, messages and bounded numeric metadata) and allow-listed response headers are also filtered against known native credentials (the configured static `auth.api_key` bearer, every configured `auth.headers` value, and request OAuth/account values in passthrough mode): a field or header whose name or value contains a known secret is removed entirely before forwarding, error-type audit/log reporting or `pokrov.error_code`, and a removed upstream `type` is never substituted or logged; safe fields and headers remain available. Everything else from a provider error body or response header — including `x-codex-turn-*`, `x-codex-window-id`, `x-codex-beta-features`, `x-codex-routing-hint`, `x-codex-parent-thread-id`, cookies, `set-cookie` and all other fields — never reaches the client. Other non-2xx statuses do not read the provider body, forward no headers, and keep the existing generic error.
+
+#### Native SSE guarantee
+
+- Native lifecycle events are forwarded live and in source order: `response.created`, `response.output_item.added`, text and reasoning deltas, `response.output_item.done`, `response.completed`, `response.incomplete` and `response.failed`. The first approved event can reach the client before the provider completes generation; delivery follows downstream demand.
+- Credential scrubbing and reversible-marker restoration keep bounded per-field holdback for a suffix that could still complete a known credential or reversible marker, separately per text/reasoning field identity (item/output/content or summary index). With `output_sanitization: false`, safe prefixes release as soon as possible while scrubbing and restoration remain active.
+- With `output_sanitization: true`, policy contexts that cannot prove a safe prefix wait for a complete logical field boundary (text, part or item completion); buffered deltas are then released consistently with the done, item and terminal representations. Arbitrary cross-event regex detection and unconditional token-by-token release are not provided.
+- Function-call argument deltas are assembled independently per call `(item_id, output_index)`. Executable arguments are released only after the complete argument JSON is valid and passes credential scrub, optional output policy and permitted string restoration. Repeated full representations (`response.function_call_arguments.done`, `response.output_item.done`, `response.completed`) are checked and rewritten to the same approved value; malformed or conflicting repeats fail closed. On unsuccessful terminals (`response.incomplete`, `response.failed`), completed calls keep their already-approved arguments after consistency checking, while unfinished calls and partial argument fragments are discarded. Custom (freeform) tool calls follow the same per-call assembly, release and consistency rules for `input`, without a JSON validity gate.
+- The cumulative upstream limit remains `llm.defaults.stream_sanitization_max_buffer_bytes` (default `1048576`, range `1024..=16777216`), counted in wire order including SSE framing and not reset per event; the same cap applies to native JSON and compact response bodies. Additional pending-event, text, tool-argument and rendered-output state is bounded; exceeding any bound fails closed.
+- Protocol `logprobs` members on native SSE events (event envelope, item, and output-text content-part `part.logprobs` / `content[*].logprobs` locations) are removed before policy processing and never emitted; `response.metadata` and tool-argument payloads are untouched.
+- After HTTP `200` is committed, a local failure emits exactly one fixed bounded `response.failed` event (safe `policy_blocked` or `upstream_error` code and message, no provider diagnostics or blocked content) followed by EOF. Pokrov never synthesizes `response.completed`, never emits a success marker, never restarts a stream after handoff, and records one metadata-only terminal audit outcome; client cancellation stops source reading and drops the upstream stream.
+
+#### Diagnostics and operational boundaries
+
+- Native payload traces are disabled in both directions for the entire native exchange, even when `observability.llm_payload_trace` is enabled with a configured sink. OAuth tokens, account IDs, gateway or corporate keys, request/response values, tool arguments, provider diagnostic text and raw SSE never enter logs, audit records or traces; the only provider-derived log and audit value is the validated allow-listed error `type` token for native account-status failures, and a removed credential-bearing `type` never enters audit or warning logs. Audit stays metadata-only with exactly one terminal result per native request, including validation failures, policy blocks, transport errors, completion, upstream failure and cancellation; auth-stage and rate-limit observations stay separate and nonterminal. Whenever the winning native provider is known, terminal audit records report `auth_mode: static` with `credential_origin: Config` for static mode and `auth_mode: passthrough` with `credential_origin: Request` for passthrough mode.
+- Account values remain request-scoped; they are never copied into shared route or provider state.
+- Unsupported guards must be removed from the effective native activation list, including inherited default and provider lists; active guards are rejected explicitly.
+- Pokrov does not supply a pool gateway plugin, custom CA deployment, trust-store modification, OAuth refresh, account balancing or native compatibility layer for the corporate upstream. Provision the separately maintained pool gateway plugin and native `/responses`, `/responses/compact` and SSE support in the corporate upstream before production rollout.
 
 ### Streaming output sanitization
 
@@ -1478,10 +1783,10 @@ Guard IDs are 1-64 ASCII lowercase letters, digits, `_` or `-`, starting with a 
 
 ### Provider availability, catalog, and readiness
 
-- Route selection is independent of credential/header availability. Exact, alias, and wildcard routes are built from all enabled configured providers, then the winning route is chosen as exact -> alias -> longest wildcard -> bare `*`.
+- Route selection is independent of credential/header availability. Exact, alias, and wildcard routes (including prefix aliases) are built from all enabled configured providers, then the winning route is chosen as exact -> alias -> longest wildcard or prefix-alias prefix -> bare `*`.
 - After selection, the winning provider must be usable. A configured non-empty `auth.api_key` with no resolved secret, a non-empty `auth.headers` set that is not fully resolved, or any resolved header name/value that fails HTTP header parsing marks the provider unavailable.
 - An unavailable winner is never skipped in favor of a broader wildcard or another provider: the request returns `503 upstream_unavailable` without contacting any upstream. Providers with no configured credentials remain eligible under the normal auth-mode rules.
-- `/v1/models` lists only usable exact/alias entries; wildcard routes and unavailable providers are never listed. Readiness is `ready` iff at least one enabled exact/alias/wildcard route points to a usable provider.
+- `/v1/models` lists only usable exact/alias entries; wildcard routes (including prefix aliases) and unavailable providers are never listed. Readiness is `ready` iff at least one enabled exact/alias/wildcard route points to a usable provider.
 
 ### Redirects
 
@@ -1491,11 +1796,11 @@ Guard IDs are 1-64 ASCII lowercase letters, digits, `_` or `-`, starting with a 
 
 ### Wildcard routes and input policy
 
-- A wildcard match forwards the requested model trimmed with its original case only when input policy leaves the `/model` field exactly unchanged.
+- A direct wildcard match forwards the requested model trimmed with its original case only when input policy leaves the `/model` field exactly unchanged. A prefix-alias match forwards the route's configured model prefix plus the client suffix after the alias prefix, preserving the suffix's original case.
 - If input policy replaces, removes, or type-converts `/model`, the request fails closed with `403 policy_blocked` before credential selection or any upstream call. The original model is not restored or forwarded.
-- Diagnostics and terminal audit events for wildcard matches use the configured wildcard pattern (for example `zai/*`) or `<wildcard>`, never the client-supplied model text.
+- Diagnostics and terminal audit events for wildcard matches (including prefix-alias matches) use the matched configured wildcard or alias pattern (for example `zai/*` or `pool/gpt-*`) or `<wildcard>`, never the client-supplied model text.
 - Ordinary upstream failure logs for wildcard matches are reduced to trusted metadata (status, attempt, retry budget, timeout, credential presence, transport-error class, retry decision). Provider-controlled header values, error type/code/param/message, body keys/size/format, stream-read errors, and raw transport error/source strings are omitted.
-- The separately enabled `observability.llm_payload_trace` debug stream records upstream payloads with one exception: matches of Pokrov-owned secrets in decoded JSON strings and keys are replaced with `[REDACTED]`. That covers the resolved `auth.api_key`, every resolved `auth.headers` value, and the credential selected for the request. It may still contain the submitted model (wildcard routes forward the client model unchanged) and other provider data; keep it disabled outside isolated local debugging.
+- The separately enabled `observability.llm_payload_trace` debug stream records upstream payloads with one exception: matches of Pokrov-owned secrets in decoded JSON strings and keys are replaced with `[REDACTED]`. That covers the resolved `auth.api_key`, every resolved `auth.headers` value, and the credential selected for the request. It may still contain the submitted model (direct wildcard routes forward the client model unchanged; prefix-alias matches forward the substituted model) and other provider data; keep it disabled outside isolated local debugging.
 
 ### Credential redaction in client responses
 
@@ -1512,6 +1817,8 @@ Effective profile is selected in this order:
 2. `llm.providers[].profile_id` for the resolved provider.
 3. Gateway/API key profile binding.
 4. `llm.defaults.profile_id`.
+
+For native Codex routes (`POST /backend-api/codex/responses` and `POST /backend-api/codex/responses/compact`), step 1 does not apply: `metadata.profile` is ignored and the profile resolves from the server-side sources in steps 2-4 while the hint stays in the forwarded payload.
 
 ---
 

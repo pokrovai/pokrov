@@ -6,6 +6,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use std::time::Instant;
+use pokrov_proxy_llm::{handler::codex::CodexAudit, types::CodexEndpoint};
 use uuid::Uuid;
 
 use crate::app::{
@@ -23,6 +24,23 @@ pub mod rate_limit;
 pub mod request_id;
 
 const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
+
+/// Marks a native Codex rejection produced locally so middleware metrics do
+/// not classify upstream 403/429 responses as local blocks.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum NativeLocalBlock {
+    Policy,
+    RateLimit,
+}
+
+impl NativeLocalBlock {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Policy => "policy",
+            Self::RateLimit => "rate_limit",
+        }
+    }
+}
 
 pub async fn request_id_middleware(
     _state: State<AppState>,
@@ -75,6 +93,13 @@ pub async fn active_requests_middleware(
     if matches!(runtime_state, RuntimeStateView::Draining | RuntimeStateView::Stopped)
         && path != "/ready"
     {
+        if let Some(endpoint) = native_codex_endpoint(&path) {
+            let mut audit = CodexAudit::new(request_id.clone(), endpoint, state.metrics.clone());
+            if let Some(profile) = policy_profile.as_deref() {
+                audit.bind_request(profile, false, 0);
+            }
+            audit.reject("runtime_not_ready");
+        }
         tracing::info!(
             component = "runtime",
             action = "request_rejected",
@@ -110,15 +135,32 @@ pub async fn active_requests_middleware(
 
     let response = next.run(request).await;
     let status_code = response.status().as_u16();
-    let decision = if (200..300).contains(&status_code) {
+    let route = normalize_route(&path);
+    let path_class = classify_path(&path);
+    let native_route = matches!(
+        route,
+        "/backend-api/codex/responses" | "/backend-api/codex/responses/compact"
+    );
+    let native_block = if native_route {
+        response.extensions().get::<NativeLocalBlock>().copied()
+    } else {
+        None
+    };
+    let decision = if native_route {
+        if native_block.is_some() {
+            "blocked"
+        } else if (200..300).contains(&status_code) {
+            "allowed"
+        } else {
+            "errored"
+        }
+    } else if (200..300).contains(&status_code) {
         "allowed"
     } else if status_code == 429 || status_code == 403 {
         "blocked"
     } else {
         "errored"
     };
-    let route = normalize_route(&path);
-    let path_class = classify_path(&path);
 
     state.lifecycle.on_request_finished();
     state.metrics.on_request_finished();
@@ -129,19 +171,27 @@ pub async fn active_requests_middleware(
         decision,
         started.elapsed().as_secs_f64(),
     );
-    if status_code == 429 {
+    if let Some(block) = native_block {
         state.metrics.on_blocked_request(
             route,
-            "rate_limit",
+            block.label(),
             policy_profile.as_deref().unwrap_or("custom"),
         );
-    }
-    if status_code == 403 {
-        state.metrics.on_blocked_request(
-            route,
-            "policy",
-            policy_profile.as_deref().unwrap_or("custom"),
-        );
+    } else if !native_route {
+        if status_code == 429 {
+            state.metrics.on_blocked_request(
+                route,
+                "rate_limit",
+                policy_profile.as_deref().unwrap_or("custom"),
+            );
+        }
+        if status_code == 403 {
+            state.metrics.on_blocked_request(
+                route,
+                "policy",
+                policy_profile.as_deref().unwrap_or("custom"),
+            );
+        }
     }
     tracing::info!(
         component = "runtime",
@@ -402,6 +452,14 @@ fn resolve_client_identity(
     })
 }
 
+fn native_codex_endpoint(path: &str) -> Option<CodexEndpoint> {
+    match path {
+        "/backend-api/codex/responses" => Some(CodexEndpoint::Responses),
+        "/backend-api/codex/responses/compact" => Some(CodexEndpoint::Compact),
+        _ => None,
+    }
+}
+
 fn normalize_route(path: &str) -> &'static str {
     if path.starts_with("/v1/mcp/tools/") && path.ends_with("/invoke") {
         return "/v1/mcp/tools/{toolName}/invoke";
@@ -415,6 +473,8 @@ fn normalize_route(path: &str) -> &'static str {
         "/v1/chat/completions" => "/v1/chat/completions",
         "/v1/models" => "/v1/models",
         "/v1/responses" => "/v1/responses",
+        "/backend-api/codex/responses" => "/backend-api/codex/responses",
+        "/backend-api/codex/responses/compact" => "/backend-api/codex/responses/compact",
         "/v1/mcp/tool-call" => "/v1/mcp/tool-call",
         _ => "other",
     }
@@ -425,6 +485,7 @@ fn classify_path(path: &str) -> &'static str {
         "/health" | "/ready" | "/metrics" => "runtime",
         "/v1/sanitize/evaluate" => "sanitization",
         "/v1/chat/completions" | "/v1/models" | "/v1/responses" => "llm",
+        "/backend-api/codex/responses" | "/backend-api/codex/responses/compact" => "llm",
         _ if path.starts_with("/v1/mcp") => "mcp",
         _ => "runtime",
     }

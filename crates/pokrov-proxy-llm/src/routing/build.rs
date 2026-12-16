@@ -6,28 +6,43 @@
 
 use std::collections::BTreeMap;
 
-use pokrov_config::{normalize_model_key, wildcard_model_prefix};
+use pokrov_config::{normalize_model_key, wildcard_model_prefix, UpstreamAuthMode};
 
 use crate::{errors::LLMProxyError, types::RouteMatchKind};
 
 use super::{
     guards::{compile_route_guard_plan, resolve_guard_carrier},
-    ModelCatalogEntry, ModelCatalogKind, ProviderRecord, RouteRecord, WildcardRouteRecord,
+    ModelCatalogEntry, ModelCatalogKind, ProviderRecord, RouteEntry, RouteRecord, WildcardEntry,
+    WildcardRouteRecord,
 };
+
+#[derive(Clone, Copy)]
+enum RouteSlot {
+    Legacy,
+    Native(Option<UpstreamAuthMode>),
+}
+
+fn route_slot(provider: &ProviderRecord) -> RouteSlot {
+    if provider.codex_passthrough {
+        RouteSlot::Native(provider.upstream_auth_mode)
+    } else {
+        RouteSlot::Legacy
+    }
+}
 
 pub(super) fn build_route_map(
     config: &pokrov_config::model::LlmConfig,
     providers: &BTreeMap<String, ProviderRecord>,
 ) -> Result<
     (
-        BTreeMap<String, RouteRecord>,
-        Vec<WildcardRouteRecord>,
+        BTreeMap<String, RouteEntry<RouteRecord>>,
+        Vec<WildcardEntry>,
         Vec<ModelCatalogEntry>,
     ),
     LLMProxyError,
 > {
-    let mut routes = BTreeMap::new();
-    let mut wildcard_routes = Vec::new();
+    let mut routes: BTreeMap<String, RouteEntry<RouteRecord>> = BTreeMap::new();
+    let mut wildcard_routes: BTreeMap<String, RouteEntry<WildcardRouteRecord>> = BTreeMap::new();
     let mut catalog = Vec::new();
 
     for (config_route_index, route) in
@@ -36,6 +51,7 @@ pub(super) fn build_route_map(
         let Some(provider) = providers.get(&route.provider_id) else {
             continue;
         };
+        let slot = route_slot(provider);
 
         let output_sanitization =
             route.output_sanitization.unwrap_or(config.defaults.output_sanitization);
@@ -56,16 +72,65 @@ pub(super) fn build_route_map(
                     ),
                 ));
             };
+            // The configured pattern may carry surrounding whitespace; a
+            // direct wildcard match forwards the trimmed request model, so a
+            // prefix-alias substitution must use the trimmed prefix as well.
+            let model_prefix = prefix.trim().to_string();
+            let normalized_prefix = normalize_model_key(prefix);
 
-            wildcard_routes.push(WildcardRouteRecord {
-                provider_id: route.provider_id.clone(),
-                config_route_index,
-                prefix: normalize_model_key(prefix),
-                pattern: route.model.clone(),
-                output_sanitization,
-                guard_carrier,
-                guard_plan,
-            });
+            insert_route_entry(
+                &mut wildcard_routes,
+                &normalized_prefix,
+                slot,
+                WildcardRouteRecord {
+                    provider_id: route.provider_id.clone(),
+                    config_route_index,
+                    prefix: normalized_prefix.clone(),
+                    pattern: route.model.clone(),
+                    model_prefix: model_prefix.clone(),
+                    prefix_alias: false,
+                    output_sanitization,
+                    guard_carrier,
+                    guard_plan: guard_plan.clone(),
+                },
+                |record: &WildcardRouteRecord| {
+                    providers.get(&record.provider_id).and_then(|provider| provider.upstream_auth_mode)
+                },
+            )?;
+
+            // Prefix aliases share the wildcard namespace with the route
+            // model and substitute the same configured model prefix upstream.
+            for alias in &route.aliases {
+                let Some(alias_prefix) = wildcard_model_prefix(alias) else {
+                    return Err(LLMProxyError::alias_conflict(
+                        "system",
+                        format!(
+                            "prefix alias '{}' must be a single trailing '*' with no whitespace before it",
+                            alias
+                        ),
+                    ));
+                };
+                let normalized_alias_prefix = normalize_model_key(alias_prefix);
+                insert_route_entry(
+                    &mut wildcard_routes,
+                    &normalized_alias_prefix,
+                    slot,
+                    WildcardRouteRecord {
+                        provider_id: route.provider_id.clone(),
+                        config_route_index,
+                        prefix: normalized_alias_prefix.clone(),
+                        pattern: alias.clone(),
+                        model_prefix: model_prefix.clone(),
+                        prefix_alias: true,
+                        output_sanitization,
+                        guard_carrier,
+                        guard_plan: guard_plan.clone(),
+                    },
+                    |record: &WildcardRouteRecord| {
+                        providers.get(&record.provider_id).and_then(|provider| provider.upstream_auth_mode)
+                    },
+                )?;
+            }
             continue;
         }
 
@@ -75,6 +140,7 @@ pub(super) fn build_route_map(
         insert_route_key(
             &mut routes,
             &canonical_key,
+            slot,
             RouteRecord {
                 provider_id: route.provider_id.clone(),
                 config_route_index,
@@ -84,9 +150,12 @@ pub(super) fn build_route_map(
                 guard_carrier,
                 guard_plan: guard_plan.clone(),
             },
+            |record: &RouteRecord| {
+                providers.get(&record.provider_id).and_then(|provider| provider.upstream_auth_mode)
+            },
         )?;
 
-        if provider.usable {
+        if provider.usable && !provider.codex_passthrough {
             catalog.push(ModelCatalogEntry {
                 id: canonical_model.clone(),
                 canonical_model: canonical_model.clone(),
@@ -100,6 +169,7 @@ pub(super) fn build_route_map(
             insert_route_key(
                 &mut routes,
                 &alias_key,
+                slot,
                 RouteRecord {
                     provider_id: route.provider_id.clone(),
                     config_route_index,
@@ -110,8 +180,11 @@ pub(super) fn build_route_map(
                     guard_carrier,
                     guard_plan: guard_plan.clone(),
                 },
+                |record: &RouteRecord| {
+                    providers.get(&record.provider_id).and_then(|provider| provider.upstream_auth_mode)
+                },
             )?;
-            if provider.usable {
+            if provider.usable && !provider.codex_passthrough {
                 catalog.push(ModelCatalogEntry {
                     id: alias.clone(),
                     canonical_model: canonical_model.clone(),
@@ -122,6 +195,14 @@ pub(super) fn build_route_map(
         }
     }
 
+    let mut wildcard_routes: Vec<WildcardEntry> = wildcard_routes
+        .into_iter()
+        .map(|(prefix, entry)| WildcardEntry {
+            prefix,
+            legacy: entry.legacy,
+            native: entry.native,
+        })
+        .collect();
     wildcard_routes.sort_by(|left, right| {
         right
             .prefix
@@ -133,10 +214,19 @@ pub(super) fn build_route_map(
     Ok((routes, wildcard_routes, catalog))
 }
 
-fn insert_route_key(
-    routes: &mut BTreeMap<String, RouteRecord>,
+fn key_collision(key: &str) -> LLMProxyError {
+    LLMProxyError::alias_conflict(
+        "system",
+        format!("normalized key '{key}' collides with another enabled route"),
+    )
+}
+
+fn insert_route_key<R>(
+    routes: &mut BTreeMap<String, RouteEntry<R>>,
     key: &str,
-    record: RouteRecord,
+    slot: RouteSlot,
+    record: R,
+    record_mode: impl Fn(&R) -> Option<UpstreamAuthMode>,
 ) -> Result<(), LLMProxyError> {
     if key.is_empty() {
         return Err(LLMProxyError::alias_conflict(
@@ -145,13 +235,47 @@ fn insert_route_key(
         ));
     }
 
-    if routes.contains_key(key) {
-        return Err(LLMProxyError::alias_conflict(
-            "system",
-            format!("normalized key '{key}' collides with another enabled route"),
-        ));
-    }
+    insert_route_entry(routes, key, slot, record, record_mode)
+}
 
-    routes.insert(key.to_string(), record);
+/// Inserts one slot record; wildcard entries accept an empty bare-star prefix.
+fn insert_route_entry<R>(
+    routes: &mut BTreeMap<String, RouteEntry<R>>,
+    key: &str,
+    slot: RouteSlot,
+    record: R,
+    record_mode: impl Fn(&R) -> Option<UpstreamAuthMode>,
+) -> Result<(), LLMProxyError> {
+    let entry = routes.entry(key.to_string()).or_default();
+    match slot {
+        RouteSlot::Legacy => {
+            if entry.legacy.is_some() || entry.native.iter().any(Option::is_some) {
+                return Err(key_collision(key));
+            }
+            entry.legacy = Some(record);
+        }
+        RouteSlot::Native(configured_mode) => {
+            if entry.legacy.is_some() {
+                return Err(key_collision(key));
+            }
+            if entry
+                .native
+                .iter()
+                .flatten()
+                .any(|existing| record_mode(existing) == configured_mode)
+            {
+                return Err(LLMProxyError::alias_conflict(
+                    "system",
+                    format!(
+                        "normalized key '{key}' collides with another enabled route for the same upstream_auth_mode"
+                    ),
+                ));
+            }
+            let Some(free) = entry.native.iter_mut().find(|slot| slot.is_none()) else {
+                return Err(key_collision(key));
+            };
+            *free = Some(record);
+        }
+    }
     Ok(())
 }

@@ -403,6 +403,109 @@ fn prompt_guard_config_rejects_guard_rejection() {
     assert!(loaded.is_ok(), "unrelated legacy keys must remain accepted: {loaded:?}");
 }
 
+fn mixed_codex_config() -> String {
+    r#"
+server: {host: 127.0.0.1, port: 8080}
+logging: {level: info, format: json}
+shutdown: {drain_timeout_ms: 500, grace_period_ms: 1000}
+security: {api_keys: [{key: "env:POKROV_POOL_API_KEY", profile: strict}]}
+auth: {gateway_auth_mode: api_key, upstream_auth_mode: static, allow_single_bearer_passthrough: false}
+llm:
+  providers:
+    - {id: ordinary-openai, enabled: true, base_url: "https://api.openai.com/v1", auth: {api_key: "env:OPENAI_API_KEY"}}
+    - {id: corporate-gateway, enabled: true, codex_passthrough: true, upstream_auth_mode: passthrough, base_url: "https://codex-gateway.corp.example/v1", upstream_path: /responses, auth: {headers: {X-Upstream-Api-Key: "env:UPSTREAM_API_KEY"}}, timeout_ms: 120000, retry_budget: 0}
+  routes:
+    - {model: gpt-4o-mini, provider_id: ordinary-openai, output_sanitization: true}
+    - {model: gpt-5.4, provider_id: corporate-gateway, output_sanitization: true}
+  defaults: {profile_id: strict, output_sanitization: true, stream_sanitization_max_buffer_bytes: 1048576}
+"#
+    .to_string()
+}
+
+#[test]
+fn codex_config_contract_records_mode_and_default_paths() {
+    let raw = fs::read_to_string(llm_routing_schema_contract_path())
+        .expect("llm routing schema should exist");
+    let schema: serde_yaml::Value = serde_yaml::from_str(&raw).expect("llm schema should parse");
+    let provider = &schema["$defs"]["Provider"];
+    assert_eq!(provider["additionalProperties"].as_bool(), Some(false));
+    let required = schema_string_list(&provider["required"]);
+    for field in ["codex_passthrough", "upstream_auth_mode", "upstream_path"] {
+        assert!(!required.contains(&field), "{field} must stay optional");
+    }
+    let properties = &provider["properties"];
+    assert_eq!(properties["codex_passthrough"]["type"].as_str(), Some("boolean"));
+    assert_eq!(properties["codex_passthrough"]["default"].as_bool(), Some(false));
+    let mut modes = schema_string_list(&properties["upstream_auth_mode"]["enum"]);
+    modes.sort_unstable();
+    assert_eq!(modes, vec!["passthrough", "static"]);
+    assert_eq!(properties["upstream_path"]["type"].as_str(), Some("string"));
+    assert_eq!(properties["upstream_path"]["pattern"].as_str(), Some("^/"));
+    assert_eq!(properties["auth"]["properties"]["api_key"]["$ref"].as_str(), Some("#/$defs/SecretRef"));
+    assert_eq!(properties["timeout_ms"]["maximum"].as_u64(), Some(120000));
+
+    let loaded = pokrov_config::loader::load_runtime_config(&write_temp_config(&mixed_codex_config()))
+        .expect("mixed config should load");
+    assert_eq!(loaded.auth.gateway_auth_mode, pokrov_config::GatewayAuthMode::ApiKey);
+    assert_eq!(loaded.auth.upstream_auth_mode, pokrov_config::UpstreamAuthMode::Static);
+    assert!(!loaded.auth.allow_single_bearer_passthrough);
+    let llm = loaded.llm.expect("llm config should be present");
+    assert_eq!(llm.providers.len(), 2);
+    let ordinary = &llm.providers[0];
+    assert!(!ordinary.codex_passthrough);
+    assert_eq!(ordinary.upstream_auth_mode, None);
+    assert_eq!(ordinary.upstream_path.as_deref(), Some("/chat/completions"));
+    assert_eq!(ordinary.default_upstream_path(), "/chat/completions");
+    assert_eq!(
+        ordinary.effective_upstream_auth_mode(loaded.auth.upstream_auth_mode),
+        pokrov_config::UpstreamAuthMode::Static
+    );
+    let native = &llm.providers[1];
+    assert!(native.codex_passthrough);
+    assert_eq!(native.upstream_auth_mode, Some(pokrov_config::UpstreamAuthMode::Passthrough));
+    assert_eq!(native.upstream_path.as_deref(), Some("/responses"));
+    assert_eq!(native.default_upstream_path(), "/responses");
+    assert_eq!(
+        native.effective_upstream_auth_mode(loaded.auth.upstream_auth_mode),
+        pokrov_config::UpstreamAuthMode::Passthrough
+    );
+}
+
+#[test]
+fn codex_config_contract_mixed_example_loads() {
+    let loaded = pokrov_config::loader::load_runtime_config(&write_temp_config(&mixed_codex_config()))
+        .expect("documented mixed-mode example must load");
+    let llm = loaded.llm.expect("llm config should be present");
+    assert_eq!(llm.routes.len(), 2);
+    assert_eq!(llm.defaults.profile_id, "strict");
+    assert!(llm.defaults.output_sanitization);
+    assert_eq!(llm.defaults.stream_sanitization_max_buffer_bytes, 1_048_576);
+
+    let http = mixed_codex_config()
+        .replace("https://codex-gateway.corp.example/v1", "http://codex-gateway.internal:4000/backend-api/codex");
+    let loaded = pokrov_config::loader::load_runtime_config(&write_temp_config(&http))
+        .expect("http native provider must load");
+    assert_eq!(loaded.llm.expect("llm").providers[1].base_url, "http://codex-gateway.internal:4000/backend-api/codex");
+
+    let example_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config/pokrov.example.yaml");
+    let example = pokrov_config::loader::load_runtime_config(&example_path)
+        .expect("example config must stay valid");
+    let example_llm = example.llm.expect("example config must define llm");
+    for provider in &example_llm.providers {
+        assert!(!provider.codex_passthrough, "example provider {} opts into native mode", provider.id);
+        assert!(provider.upstream_auth_mode.is_none(), "example provider {} overrides mode", provider.id);
+        assert_eq!(
+            provider.upstream_path.as_deref(),
+            Some("/chat/completions"),
+            "example provider {} changed its default path",
+            provider.id
+        );
+    }
+    assert_eq!(example_llm.defaults.profile_id, "strict");
+    assert!(example_llm.defaults.output_sanitization);
+    assert_eq!(example_llm.defaults.stream_sanitization_max_buffer_bytes, 1_048_576);
+}
+
 /// The shipped example must stay loadable and guard-free: every guard key is
 /// documentation only, so a copy of the file starts with guards disabled.
 #[test]

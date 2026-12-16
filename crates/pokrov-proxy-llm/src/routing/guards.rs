@@ -30,16 +30,22 @@ impl ProviderRouteTable {
     ) -> impl Iterator<Item = (usize, GuardCarrier, &CompiledGuardPlan)> + '_ {
         self.routes
             .values()
+            .flat_map(|entry| entry.records())
             .filter_map(|route| {
                 route.guard_plan.as_deref().map(|plan| {
                     (route.config_route_index, route.guard_carrier, plan)
                 })
             })
-            .chain(self.wildcard_routes.iter().filter_map(|route| {
-                route.guard_plan.as_deref().map(|plan| {
-                    (route.config_route_index, route.guard_carrier, plan)
-                })
-            }))
+            .chain(
+                self.wildcard_routes
+                    .iter()
+                    .flat_map(|entry| entry.records())
+                    .filter_map(|route| {
+                        route.guard_plan.as_deref().map(|plan| {
+                            (route.config_route_index, route.guard_carrier, plan)
+                        })
+                    }),
+            )
     }
 }
 
@@ -164,6 +170,8 @@ mod tests {
                 base_url: "https://api.openai.com/v1".to_string(),
                 profile_id: None,
                 upstream_path: Some("/chat/completions".to_string()),
+                codex_passthrough: false,
+                upstream_auth_mode: None,
                 auth: LlmProviderAuthConfig {
                     api_key: "env:OPENAI_API_KEY".to_string(),
                     headers: BTreeMap::new().into(),

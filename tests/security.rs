@@ -1,3 +1,13 @@
+#[path = "security/codex_native_dual_auth.rs"]
+mod codex_native_dual_auth;
+#[path = "security/codex_native_metadata_leakage.rs"]
+mod codex_native_metadata_leakage;
+#[path = "security/codex_native_protocol_headers.rs"]
+mod codex_native_protocol_headers;
+#[path = "security/codex_native_static_auth.rs"]
+mod codex_native_static_auth;
+#[path = "common/codex_test_support.rs"]
+pub mod codex_test_support;
 #[path = "security/hardening_release_security_checks.rs"]
 mod hardening_release_security_checks;
 #[path = "common/hardening_test_support.rs"]

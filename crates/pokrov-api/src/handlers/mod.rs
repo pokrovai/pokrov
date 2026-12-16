@@ -1,4 +1,5 @@
 pub mod chat_completions;
+pub mod codex;
 pub mod evaluate;
 pub mod health;
 pub mod mcp_tool_call;

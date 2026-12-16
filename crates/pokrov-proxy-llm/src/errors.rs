@@ -1,5 +1,7 @@
 use http::StatusCode;
 
+use crate::handler::codex::upstream_meta::UpstreamErrorMetadata;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LLMErrorCode {
     InvalidRequest,
@@ -43,6 +45,7 @@ pub enum LLMProxyError {
         provider_id: Option<String>,
         upstream_status: Option<u16>,
         message: String,
+        upstream_meta: Option<Box<UpstreamErrorMetadata>>,
     },
     #[error("upstream unavailable: {message}")]
     UpstreamUnavailable {
@@ -92,6 +95,7 @@ impl LLMProxyError {
             provider_id,
             upstream_status: None,
             message: message.into(),
+            upstream_meta: None,
         }
     }
 
@@ -106,6 +110,7 @@ impl LLMProxyError {
             provider_id,
             upstream_status,
             message: message.into(),
+            upstream_meta: None,
         }
     }
 
@@ -210,6 +215,15 @@ impl LLMProxyError {
             Self::UpstreamError { upstream_status, .. }
             | Self::UpstreamUnavailable { upstream_status, .. } => *upstream_status,
             Self::RouteUnavailable { .. } => None,
+            _ => None,
+        }
+    }
+
+    /// Returns validated, allow-listed provider error metadata when the
+    /// native Codex path collected it for an account-status response.
+    pub fn upstream_meta(&self) -> Option<&UpstreamErrorMetadata> {
+        match self {
+            Self::UpstreamError { upstream_meta, .. } => upstream_meta.as_deref(),
             _ => None,
         }
     }

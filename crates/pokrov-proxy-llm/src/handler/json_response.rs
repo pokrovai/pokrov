@@ -7,6 +7,7 @@
 
 use std::time::Instant;
 
+use http::HeaderMap;
 use pokrov_config::{model::ResponseMetadataMode, UpstreamAuthMode};
 use pokrov_core::{
     rehydrate::{rehydrate_value, RehydrationMap},
@@ -227,6 +228,11 @@ impl LLMProxyHandler {
             unrestored_tokens_total: report.unrestored,
         });
 
-        Ok(LLMProxyResponse { request_id, status, body: LLMProxyBody::Json(body) })
+        Ok(LLMProxyResponse {
+            request_id,
+            status,
+            headers: HeaderMap::new(),
+            body: LLMProxyBody::Json(body),
+        })
     }
 }

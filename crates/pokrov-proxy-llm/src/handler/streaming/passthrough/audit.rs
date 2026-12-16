@@ -1,18 +1,20 @@
-//! Deferred terminal accounting for a passthrough response stream.
+//! Deferred terminal accounting for a passthrough response stream and native
+//! Codex requests.
 //!
 //! One context owns the terminal audit event for one request. The live
 //! sanitized driver reports policy decisions and restoration snapshots as it
 //! consumes frames, then calls [`StreamAuditContext::finish`] at the real
-//! terminal transition. If the body is dropped without an explicit finish,
-//! `Drop` records a bounded `ClientDropped` fallback. Explicit finish is
-//! idempotent, so at most one terminal event and one set of terminal metrics
-//! are emitted.
+//! terminal transition. If the request or body is dropped without an explicit
+//! finish, `Drop` records a bounded `ClientDropped` fallback. Explicit finish
+//! is idempotent, so at most one terminal event and one set of terminal
+//! metrics are emitted.
 
 use std::time::Instant;
 
 #[cfg(test)]
 use std::sync::mpsc::Sender;
 
+use pokrov_config::UpstreamAuthMode;
 use pokrov_core::{rehydrate::RehydrateReport, types::PolicyAction};
 use pokrov_metrics::hooks::SharedRuntimeMetricsHooks;
 
@@ -23,7 +25,12 @@ use crate::{audit::LLMAuditEvent, types::UpstreamCredentialOrigin};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StreamEnd {
     Complete,
+    Rejected,
+    InputBlocked,
     PolicyBlocked,
+    UpstreamRejected,
+    ProviderFailed,
+    ProviderIncomplete,
     InvalidFrame,
     InputLimit,
     EvaluationError,
@@ -36,7 +43,12 @@ impl StreamEnd {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Complete => "complete",
+            Self::Rejected => "rejected",
+            Self::InputBlocked => "input_blocked",
             Self::PolicyBlocked => "policy_blocked",
+            Self::UpstreamRejected => "upstream_rejected",
+            Self::ProviderFailed => "provider_failed",
+            Self::ProviderIncomplete => "provider_incomplete",
             Self::InvalidFrame => "invalid_frame",
             Self::InputLimit => "input_limit",
             Self::EvaluationError => "evaluation_error",
@@ -56,11 +68,13 @@ pub(crate) struct StreamAuditContext {
     profile_id: String,
     provider_id: Option<String>,
     model: String,
+    stream: bool,
     final_action: PolicyAction,
     rule_hits_total: u32,
     blocked: bool,
     block_reason: Option<&'static str>,
     upstream_status: Option<u16>,
+    upstream_error_type: Option<String>,
     started: Instant,
     estimated_token_units: u32,
     auth_mode: &'static str,
@@ -77,9 +91,9 @@ pub(crate) struct StreamAuditContext {
 }
 
 impl StreamAuditContext {
-    /// Captures the immutable request metadata and the already-known input
-    /// action and hit totals. No terminal record exists until `finish` or
-    /// `Drop`.
+    /// Captures the immutable legacy stream metadata and the already-known
+    /// input action and hit totals. Legacy contexts emit `stream=true`; no
+    /// terminal record exists until `finish` or `Drop`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         request_id: String,
@@ -103,11 +117,13 @@ impl StreamAuditContext {
             profile_id,
             provider_id,
             model,
+            stream: true,
             final_action,
             rule_hits_total,
             blocked: false,
             block_reason: None,
             upstream_status,
+            upstream_error_type: None,
             started,
             estimated_token_units,
             auth_mode,
@@ -124,9 +140,118 @@ impl StreamAuditContext {
         }
     }
 
+    /// Builds the native Codex audit context with fixed safe unresolved labels
+    /// and passthrough/request defaults that remain until the owning guard
+    /// binds request metadata, route metadata and the effective auth mode
+    /// before terminal emission.
+    pub(crate) fn native(
+        request_id: String,
+        endpoint: &'static str,
+        metrics: SharedRuntimeMetricsHooks,
+    ) -> Self {
+        Self {
+            request_id,
+            endpoint,
+            profile_id: "<unresolved>".to_string(),
+            provider_id: None,
+            model: "<unresolved>".to_string(),
+            stream: false,
+            final_action: PolicyAction::Allow,
+            rule_hits_total: 0,
+            blocked: false,
+            block_reason: None,
+            upstream_status: None,
+            upstream_error_type: None,
+            started: Instant::now(),
+            estimated_token_units: 0,
+            auth_mode: "passthrough",
+            credential_origin: UpstreamCredentialOrigin::Request,
+            tokenized_spans_total: 0,
+            metrics,
+            last_report: RehydrateReport::default(),
+            reported_restored: 0,
+            reported_unrestored: 0,
+            terminal_outcome: None,
+            emitted: false,
+            #[cfg(test)]
+            event_sender: None,
+        }
+    }
+
     /// Returns the request endpoint associated with this audit context.
     pub(super) fn endpoint(&self) -> &'static str {
         self.endpoint
+    }
+
+    /// Binds request-scoped metadata discovered after preflight.
+    pub(crate) fn bind_request(
+        &mut self,
+        profile_id: &str,
+        stream: bool,
+        estimated_token_units: u32,
+    ) {
+        self.profile_id = profile_id.to_string();
+        self.stream = stream;
+        self.estimated_token_units = estimated_token_units;
+    }
+
+    /// Binds the resolved configured provider and model label.
+    pub(crate) fn bind_route(&mut self, provider_id: &str, model: &str) {
+        self.provider_id = Some(provider_id.to_string());
+        self.model = model.to_string();
+    }
+
+    /// Binds the effective native authentication mode together with its
+    /// paired credential origin so terminal metadata always describes the
+    /// single upstream credential selected for the request.
+    pub(crate) fn bind_native_auth_mode(&mut self, mode: UpstreamAuthMode) {
+        match mode {
+            UpstreamAuthMode::Static => {
+                self.auth_mode = "static";
+                self.credential_origin = UpstreamCredentialOrigin::Config;
+            }
+            UpstreamAuthMode::Passthrough => {
+                self.auth_mode = "passthrough";
+                self.credential_origin = UpstreamCredentialOrigin::Request;
+            }
+        }
+    }
+
+    /// Seeds input-policy totals before output observation begins.
+    pub(crate) fn observe_input(&mut self, action: PolicyAction, hits: u32, spans: u32) {
+        if action.strictness_rank() > self.final_action.strictness_rank() {
+            self.final_action = action;
+        }
+        self.rule_hits_total = self.rule_hits_total.saturating_add(hits);
+        self.tokenized_spans_total = spans;
+    }
+
+    /// Records the upstream HTTP status as soon as it is known.
+    pub(crate) fn set_upstream_status(&mut self, status: u16) {
+        self.upstream_status = Some(status);
+    }
+
+    /// Records the already-validated provider error type token.
+    pub(crate) fn set_upstream_error_type(&mut self, token: Option<&str>) {
+        self.upstream_error_type = token.map(str::to_string);
+    }
+
+    /// Records a validated bounded rejection reason and emits the terminal
+    /// rejection record once.
+    pub(crate) fn reject(&mut self, reason: &'static str) {
+        if self.emitted {
+            return;
+        }
+        self.block_reason = Some(reason);
+        self.finish(StreamEnd::Rejected);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_event_sender(
+        &mut self,
+        sender: Sender<(LLMAuditEvent, Option<&'static str>)>,
+    ) {
+        self.event_sender = Some(sender);
     }
 
     /// Merges one client-visible policy decision into the terminal record.
@@ -156,16 +281,24 @@ impl StreamAuditContext {
         self.last_report = report;
     }
 
-    /// Records and emits the one terminal audit event for this stream.
+    /// Records and emits the one terminal audit event for this request.
     /// Repeated calls are no-ops, including the implicit `Drop` fallback.
     pub(crate) fn finish(&mut self, outcome: StreamEnd) {
         if self.emitted {
             return;
         }
-        if outcome == StreamEnd::PolicyBlocked {
-            self.final_action = PolicyAction::Block;
-            self.blocked = true;
-            self.block_reason = Some("output_policy_blocked");
+        match outcome {
+            StreamEnd::PolicyBlocked => {
+                self.final_action = PolicyAction::Block;
+                self.blocked = true;
+                self.block_reason = Some("output_policy_blocked");
+            }
+            StreamEnd::InputBlocked => {
+                self.final_action = PolicyAction::Block;
+                self.blocked = true;
+                self.block_reason = Some("input_policy_blocked");
+            }
+            _ => {}
         }
         self.terminal_outcome = Some(outcome.as_str());
         self.emit();
@@ -183,12 +316,13 @@ impl StreamAuditContext {
             profile_id: self.profile_id.clone(),
             provider_id: self.provider_id.clone(),
             model: self.model.clone(),
-            stream: true,
+            stream: self.stream,
             final_action: self.final_action,
             rule_hits_total: self.rule_hits_total,
             blocked: self.blocked,
             block_reason: self.block_reason,
             upstream_status: self.upstream_status,
+            upstream_error_type: self.upstream_error_type.clone(),
             duration_ms,
             estimated_token_units: self.estimated_token_units,
             auth_mode: self.auth_mode.to_string(),

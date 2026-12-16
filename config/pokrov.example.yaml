@@ -265,6 +265,43 @@ llm:
       # guards: [repo-conventions]
       # guard_carrier: single-system
       enabled: true
+    # Opt-in native Codex Responses providers (disabled by default). One
+    # static provider and one passthrough provider may claim the same native
+    # model or wildcard pattern: a request carrying any Chatgpt-Account-Id
+    # header value selects the passthrough provider, and any other request
+    # selects the static provider, with no fallback between modes, slots or
+    # providers. Requires auth.gateway_auth_mode: api_key with non-empty
+    # security.api_keys, an http:// or https:// base_url, and an effective auth
+    # mode matching each provider. Static providers need a non-empty
+    # auth.api_key and reject any client Chatgpt-Account-Id header; passthrough
+    # providers need an empty auth.api_key and forward the client's OAuth
+    # Bearer plus account ID. auth.headers is optional and free-form. A gateway
+    # key plus an OAuth Bearer without an account header selects the static
+    # slot and ignores the Bearer. See "Codex native Responses passthrough" in
+    # docs/configuration.md.
+    # - id: native-static
+    #   enabled: true
+    #   codex_passthrough: true
+    #   upstream_auth_mode: static
+    #   base_url: https://static-upstream.example/v1
+    #   upstream_path: /responses
+    #   auth:
+    #     api_key: file:/run/secrets/static-upstream-key
+    #     headers:
+    #       X-Upstream-Tenant: env:UPSTREAM_TENANT
+    #   timeout_ms: 120000
+    #   retry_budget: 0
+    # - id: native-passthrough
+    #   enabled: true
+    #   codex_passthrough: true
+    #   upstream_auth_mode: passthrough
+    #   base_url: https://passthrough-upstream.example/v1
+    #   upstream_path: /responses
+    #   auth:
+    #     headers:
+    #       X-Upstream-Tenant: env:UPSTREAM_TENANT
+    #   timeout_ms: 120000
+    #   retry_budget: 0
   routes:
     - model: gpt-4o-mini
       provider_id: openai
@@ -287,14 +324,36 @@ llm:
       # guard_carrier: system
       enabled: true
     # Opt-in prefix wildcard with exactly one trailing '*'. Exact routes win;
-    # the longest prefix wins; aliases are not allowed. The requested model is
-    # forwarded trimmed and case-preserved only if policy leaves /model
-    # unchanged; otherwise the request fails with 403 policy_blocked. Wildcard
-    # models are not listed by /v1/models and are not logged from client text.
+    # the longest matching prefix wins across model wildcards and prefix
+    # aliases. Wildcard routes accept only prefix aliases ending in '*', for
+    # example model: "gpt-*" with aliases: ["pool/gpt-*"]; prefix aliases share
+    # the wildcard prefix namespace with model patterns. A prefix alias
+    # forwards the configured model prefix plus the client suffix after the
+    # alias prefix: model: "gpt-*" with aliases: ["pool/gpt-*"] forwards
+    # pool/gpt-6.2-sol as gpt-6.2-sol. Risk R5: aliases: ["pool/*"] on a bare
+    # "*" route exposes every upstream model under pool/, the same exposure as
+    # bare "*". A direct wildcard match forwards the requested model trimmed
+    # and case-preserved only if policy leaves /model unchanged; a prefix-alias
+    # match forwards the substituted model. Policy modification of /model fails
+    # with 403 policy_blocked. Wildcard models and prefix aliases are not
+    # listed by /v1/models and are not logged from client text.
     # - model: "zai/*"
     #   provider_id: openai
+    #   aliases: ["pool/vendor-model-*"]
     #   output_sanitization: true
     #   enabled: true
+    # Native Codex routes for codex_passthrough providers. Remove any active
+    # prompt guard list from the effective defaults/provider/route activation.
+    # Profile selection is server-side only; metadata.profile is ignored and
+    # left unchanged in the forwarded payload. The two routes below claim the
+    # same wildcard pattern for the static and passthrough providers above; the
+    # request credential shape selects the slot.
+    # - model: "gpt-*"
+    #   provider_id: native-static
+    #   output_sanitization: true
+    # - model: "gpt-*"
+    #   provider_id: native-passthrough
+    #   output_sanitization: true
   defaults:
     profile_id: strict
     output_sanitization: true

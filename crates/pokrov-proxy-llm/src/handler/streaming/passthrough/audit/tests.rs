@@ -57,6 +57,7 @@ fn explicit_finish_captures_request_correlated_audit_once() {
     let (event, terminal_outcome) =
         receiver.try_recv().expect("terminal audit should be captured");
     assert_eq!(event.request_id, "req-audit");
+    assert!(event.stream, "legacy stream contexts keep stream=true");
     assert_eq!(event.final_action, PolicyAction::Redact);
     assert_eq!(event.rule_hits_total, 5);
     assert_eq!(terminal_outcome, Some("complete"));
@@ -253,6 +254,7 @@ fn legacy_audit_serialization_keeps_public_layout_without_terminal_outcome() {
         blocked: false,
         block_reason: None,
         upstream_status: Some(200),
+        upstream_error_type: None,
         duration_ms: 0,
         estimated_token_units: 0,
         auth_mode: "static".to_string(),

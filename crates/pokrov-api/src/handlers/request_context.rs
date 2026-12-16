@@ -1,4 +1,4 @@
-use axum::http::HeaderMap;
+use axum::http::{header, HeaderMap};
 
 use crate::{
     app::{AppState, GatewayAuthContext, GatewayAuthMechanism},
@@ -24,13 +24,68 @@ pub(super) struct RequestContextHooks {
     pub(super) map_error: Option<fn(ApiError) -> ApiError>,
 }
 
-pub(super) enum UpstreamCredentialRequirement {
+pub(super) enum UpstreamCredentialRequirement<'a> {
     Required,
     Optional,
+    RequiredFor(pokrov_config::UpstreamAuthMode),
+    ValidatedBearer(&'a str),
 }
 
 pub(super) fn passthrough_error(error: ApiError) -> ApiError {
     error
+}
+
+/// Result of validating the inbound Authorization header for native passthrough.
+pub(super) enum StrictBearer<'a> {
+    Missing,
+    Invalid,
+    Present(&'a str),
+}
+
+/// Validates that exactly one unambiguous OAuth Bearer credential is present
+/// using the case-insensitive HTTP Bearer scheme, one-or-more separating
+/// spaces, the RFC 6750 section 2.1 b64token grammar and every Authorization
+/// header value rather than the first one.
+pub(super) fn parse_strict_bearer(headers: &HeaderMap) -> StrictBearer<'_> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let Some(value) = values.next() else {
+        return StrictBearer::Missing;
+    };
+    if values.next().is_some() {
+        return StrictBearer::Invalid;
+    }
+    let Ok(text) = value.to_str() else {
+        return StrictBearer::Invalid;
+    };
+    let Some((scheme, rest)) = text.split_once(' ') else {
+        return StrictBearer::Invalid;
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return StrictBearer::Invalid;
+    }
+    let token = rest.trim_start_matches(' ');
+    if !is_bearer_token(token) {
+        return StrictBearer::Invalid;
+    }
+    StrictBearer::Present(token)
+}
+
+fn is_bearer_token(token: &str) -> bool {
+    let mut saw_base = false;
+    let mut padding = false;
+    for byte in token.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'+'
+            | b'/'
+                if !padding =>
+            {
+                saw_base = true;
+            }
+            b'=' if saw_base => padding = true,
+            _ => return false,
+        }
+    }
+    saw_base
 }
 
 /// Resolves gateway auth, identity profile, rate-limit profile, and upstream credential in one place.
@@ -41,10 +96,18 @@ pub(super) fn resolve_request_context(
     gateway_auth: &GatewayAuthContext,
     request_id: &str,
     endpoint: &'static str,
-    upstream_credential_requirement: UpstreamCredentialRequirement,
+    upstream_credential_requirement: UpstreamCredentialRequirement<'_>,
     hooks: &RequestContextHooks,
 ) -> Result<ResolvedRequestContext, ApiError> {
-    let mode_label = match state.auth.upstream_auth_mode {
+    let effective_mode = match &upstream_credential_requirement {
+        UpstreamCredentialRequirement::RequiredFor(mode) => *mode,
+        UpstreamCredentialRequirement::Required
+        | UpstreamCredentialRequirement::Optional => state.auth.upstream_auth_mode,
+        UpstreamCredentialRequirement::ValidatedBearer(_) => {
+            pokrov_config::UpstreamAuthMode::Passthrough
+        }
+    };
+    let mode_label = match effective_mode {
         pokrov_config::UpstreamAuthMode::Static => "static",
         pokrov_config::UpstreamAuthMode::Passthrough => "passthrough",
     };
@@ -94,11 +157,11 @@ pub(super) fn resolve_request_context(
         .or(gateway_profile)
         .unwrap_or_else(|| profile_id.clone());
 
-    let upstream_credential = match state.auth.upstream_auth_mode {
+    let upstream_credential = match effective_mode {
         pokrov_config::UpstreamAuthMode::Static => None,
         pokrov_config::UpstreamAuthMode::Passthrough => {
             // Local-only endpoints (for example, model catalog discovery) must not require provider credentials.
-            if matches!(upstream_credential_requirement, UpstreamCredentialRequirement::Optional) {
+            if matches!(&upstream_credential_requirement, UpstreamCredentialRequirement::Optional) {
                 return Ok(ResolvedRequestContext {
                     mode_label,
                     rate_limit_key: client_identity.to_string(),
@@ -120,37 +183,47 @@ pub(super) fn resolve_request_context(
                 map_error(ApiError::upstream_credential_missing(request_id.to_string()))
             };
 
-            let effective_gateway_mechanism = gateway_auth
-                .auth_mechanism
-                .or(gateway_credential.as_ref().map(|credential| credential.mechanism));
-            let credential = match effective_gateway_mechanism {
-                Some(GatewayAuthMechanism::ApiKey)
-                | Some(GatewayAuthMechanism::InternalMtls)
-                | Some(GatewayAuthMechanism::MeshMtls)
-                | None => {
-                    parse_bearer_token(headers).map(str::to_string).ok_or_else(missing_upstream)?
-                }
-                Some(GatewayAuthMechanism::Bearer) => {
-                    if !state.auth.allow_single_bearer_passthrough {
-                        (hooks.on_auth_stage)(state, mode_label, "upstream_credentials", "fail");
-                        (hooks.emit_auth_stage)(
-                            request_id,
-                            endpoint,
-                            mode_label,
-                            "upstream_credentials",
-                            "fail",
-                        );
-                        return Err(map_error(
-                            ApiError::passthrough_requires_api_key_gateway_auth(
-                                request_id.to_string(),
-                            ),
-                        ));
-                    }
+            let credential = match &upstream_credential_requirement {
+                UpstreamCredentialRequirement::ValidatedBearer(token) => (*token).to_string(),
+                _ => {
+                    let effective_gateway_mechanism = gateway_auth
+                        .auth_mechanism
+                        .or(gateway_credential.as_ref().map(|credential| credential.mechanism));
+                    match effective_gateway_mechanism {
+                        Some(GatewayAuthMechanism::ApiKey)
+                        | Some(GatewayAuthMechanism::InternalMtls)
+                        | Some(GatewayAuthMechanism::MeshMtls)
+                        | None => parse_bearer_token(headers)
+                            .map(str::to_string)
+                            .ok_or_else(missing_upstream)?,
+                        Some(GatewayAuthMechanism::Bearer) => {
+                            if !state.auth.allow_single_bearer_passthrough {
+                                (hooks.on_auth_stage)(
+                                    state,
+                                    mode_label,
+                                    "upstream_credentials",
+                                    "fail",
+                                );
+                                (hooks.emit_auth_stage)(
+                                    request_id,
+                                    endpoint,
+                                    mode_label,
+                                    "upstream_credentials",
+                                    "fail",
+                                );
+                                return Err(map_error(
+                                    ApiError::passthrough_requires_api_key_gateway_auth(
+                                        request_id.to_string(),
+                                    ),
+                                ));
+                            }
 
-                    // Compatibility mode allows single-bearer flow when explicitly enabled.
-                    gateway_credential
-                        .map(|credential| credential.token.to_string())
-                        .ok_or_else(missing_upstream)?
+                            // Compatibility mode allows single-bearer flow when explicitly enabled.
+                            gateway_credential
+                                .map(|credential| credential.token.to_string())
+                                .ok_or_else(missing_upstream)?
+                        }
+                    }
                 }
             };
             (hooks.on_auth_stage)(state, mode_label, "upstream_credentials", "pass");

@@ -5,6 +5,8 @@ use serde_json::json;
 use super::{redact_sse_body, redact_sse_stream, scrub_sse_frame, SecretScrubber, REDACTED};
 use crate::types::SseBodyStream;
 
+mod codex;
+
 fn scrubber(secrets: &[&str]) -> SecretScrubber {
     SecretScrubber::new(secrets.iter().copied())
 }
@@ -444,3 +446,4 @@ fn per_line_scrub_classifies_many_data_lines_once() {
 
     assert!(scrub_sse_frame(frame.as_bytes(), &scrubber, true).is_none());
 }
+

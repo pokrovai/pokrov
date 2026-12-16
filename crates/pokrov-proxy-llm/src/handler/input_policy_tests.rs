@@ -23,6 +23,8 @@ fn llm_config() -> LlmConfig {
             base_url: "http://127.0.0.1:1".to_string(),
             profile_id: None,
             upstream_path: None,
+            codex_passthrough: false,
+            upstream_auth_mode: None,
             auth: Default::default(),
             timeout_ms: 30_000,
             retry_budget: 0,

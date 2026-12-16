@@ -27,6 +27,7 @@ use crate::{
 };
 use support::{max_action, mode_as_str, TerminalEvent};
 
+pub mod codex;
 mod json_response;
 mod streaming;
 mod support;
@@ -104,6 +105,15 @@ impl LLMProxyHandler {
         self.routes.model_catalog()
     }
 
+    /// Returns the winning provider's effective upstream auth mode for a model.
+    pub fn upstream_auth_mode_for_model(
+        &self,
+        model: &str,
+        global: UpstreamAuthMode,
+    ) -> UpstreamAuthMode {
+        self.routes.upstream_auth_mode_for_model(model, global)
+    }
+
     pub async fn handle_chat_completion(
         &self,
         request_id: String,
@@ -157,6 +167,7 @@ impl LLMProxyHandler {
                 return Err(error);
             }
         };
+        let auth_mode = route.effective_auth_mode(auth_mode);
         // The resolved carrier selects the synthesized instruction baseline
         // before policy. Explicit client roles are never remapped, and a later
         // policy change to this role is never repaired.
@@ -463,6 +474,7 @@ impl LLMProxyHandler {
             blocked: event.blocked,
             block_reason: event.block_reason,
             upstream_status: event.upstream_status,
+            upstream_error_type: None,
             duration_ms: event.duration_ms,
             estimated_token_units: event.estimated_token_units,
             auth_mode: event.auth_mode.to_string(),

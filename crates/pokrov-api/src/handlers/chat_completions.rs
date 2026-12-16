@@ -32,13 +32,23 @@ pub async fn handle_chat_completions(
         map_json_rejection(request_id.clone(), rejection).with_response_metadata_mode(metadata_mode)
     })?;
 
+    let global_auth_mode = state.auth.upstream_auth_mode;
+    let effective_auth_mode = match (
+        state.llm.handler.as_ref(),
+        payload.get("model").and_then(Value::as_str),
+    ) {
+        (Some(handler), Some(model)) => {
+            handler.upstream_auth_mode_for_model(model, global_auth_mode)
+        }
+        _ => global_auth_mode,
+    };
     let context = resolve_request_context(
         &state,
         &headers,
         &gateway_auth,
         &request_id,
         "/v1/chat/completions",
-        UpstreamCredentialRequirement::Required,
+        UpstreamCredentialRequirement::RequiredFor(effective_auth_mode),
         &RequestContextHooks { on_auth_stage, emit_auth_stage, map_error: None },
     )
     .map_err(|error| error.with_response_metadata_mode(metadata_mode))?;

@@ -8,7 +8,10 @@ use std::time::Duration;
 
 use http::StatusCode;
 
-use crate::errors::LLMProxyError;
+use crate::{
+    errors::LLMProxyError,
+    handler::codex::upstream_meta::UpstreamErrorMetadata,
+};
 
 pub(super) fn should_retry_status(status: reqwest::StatusCode) -> bool {
     matches!(status, reqwest::StatusCode::TOO_MANY_REQUESTS) || status.is_server_error()
@@ -40,6 +43,15 @@ pub(super) fn map_upstream_status_error(
     provider_id: String,
     status: reqwest::StatusCode,
 ) -> LLMProxyError {
+    map_upstream_status_error_with_meta(request_id, provider_id, status, None)
+}
+
+pub(super) fn map_upstream_status_error_with_meta(
+    request_id: &str,
+    provider_id: String,
+    status: reqwest::StatusCode,
+    upstream_meta: Option<Box<UpstreamErrorMetadata>>,
+) -> LLMProxyError {
     if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
         return LLMProxyError::upstream_unavailable_with_status(
             request_id,
@@ -49,12 +61,13 @@ pub(super) fn map_upstream_status_error(
         );
     }
 
-    LLMProxyError::upstream_error_with_status(
-        request_id,
-        Some(provider_id),
-        Some(status.as_u16()),
-        format!("upstream returned status {}", status.as_u16()),
-    )
+    LLMProxyError::UpstreamError {
+        request_id: request_id.to_string(),
+        provider_id: Some(provider_id),
+        upstream_status: Some(status.as_u16()),
+        message: format!("upstream returned status {}", status.as_u16()),
+        upstream_meta,
+    }
 }
 
 pub(super) fn map_upstream_transport_error(

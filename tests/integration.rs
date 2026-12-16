@@ -8,6 +8,36 @@ mod byok_end_to_end_flow;
 mod byok_identity_policy_binding_path;
 #[path = "integration/byok_identity_rate_limit_isolation_path.rs"]
 mod byok_identity_rate_limit_isolation_path;
+#[path = "integration/codex_native_auth.rs"]
+mod codex_native_auth;
+#[path = "integration/codex_native_custom_tools.rs"]
+mod codex_native_custom_tools;
+#[path = "integration/codex_native_dual_auth.rs"]
+mod codex_native_dual_auth;
+#[path = "integration/codex_native_json.rs"]
+mod codex_native_json;
+#[path = "integration/codex_native_profile.rs"]
+mod codex_native_profile;
+#[path = "integration/codex_native_protocol_headers.rs"]
+mod codex_native_protocol_headers;
+#[path = "integration/codex_native_review_fixes.rs"]
+mod codex_native_review_fixes;
+#[path = "integration/codex_native_routing.rs"]
+mod codex_native_routing;
+#[path = "integration/codex_native_routing_prefix_alias.rs"]
+mod codex_native_routing_prefix_alias;
+#[path = "integration/codex_native_static_auth.rs"]
+mod codex_native_static_auth;
+#[path = "integration/codex_native_stream.rs"]
+mod codex_native_stream;
+#[path = "integration/codex_native_stream_media.rs"]
+mod codex_native_stream_media;
+#[path = "integration/codex_native_tools.rs"]
+mod codex_native_tools;
+#[path = "integration/codex_native_upstream_meta.rs"]
+mod codex_native_upstream_meta;
+#[path = "common/codex_test_support.rs"]
+pub mod codex_test_support;
 #[path = "integration/hardening_degraded_shutdown_flow.rs"]
 mod hardening_degraded_shutdown_flow;
 #[path = "integration/hardening_dry_run_observability_path.rs"]
@@ -108,6 +138,8 @@ mod prompt_guard_retries;
 mod prompt_guard_routing;
 #[path = "integration/prompt_guard_startup.rs"]
 mod prompt_guard_startup;
+#[path = "integration/provider_auth_override.rs"]
+mod provider_auth_override;
 #[path = "integration/rate_limit_request_budget_path.rs"]
 mod rate_limit_request_budget_path;
 #[path = "integration/rate_limit_token_budget_path.rs"]
