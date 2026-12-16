@@ -45,9 +45,13 @@ pub(crate) const MAX_TOKEN_BYTES: usize =
     TOKEN_PREFIX.len() + MAX_TOKEN_HEX_LEN + "_c".len() + 8 + TOKEN_SUFFIX.len();
 
 mod abbreviation;
+mod bounded;
 mod holdback;
 mod sse;
 mod substitution;
+
+pub use bounded::{rehydrate_text_bounded, RestoreLimitExceeded};
+use bounded::{restore_text, RestoreBuffer};
 
 pub use sse::{
     event_boundary_end, has_ambiguous_chat_tool_members, EventRehydrator, SseStreamRehydrator,
@@ -197,6 +201,19 @@ impl RehydrationMap {
         token
     }
 
+    /// Longest prefix of `pending` that can be restored and emitted without
+    /// splitting a known token, abbreviation or substitution variant.
+    ///
+    /// The returned length is always a valid UTF-8 boundary and leaves any
+    /// unresolved suffix for the next call. The map is never modified.
+    pub fn safe_prefix_len(&self, pending: &str) -> usize {
+        if self.is_empty() {
+            return pending.len();
+        }
+        let boundary = holdback::holdback_index(pending.as_bytes(), self).min(pending.len());
+        floor_char_boundary(pending, boundary)
+    }
+
     /// Longest known token matching the head of `text`, or `None`.
     /// Collision-suffixed tokens share the base prefix, so longest wins.
     /// The `__PKV_<hex body>` base narrows the BTreeMap range scan to the
@@ -274,15 +291,7 @@ pub struct RehydrateReport {
 /// re-scanned, so originals that themselves contain token-looking text cannot
 /// corrupt the output.
 pub fn rehydrate_text(text: &str, map: &RehydrationMap) -> (String, RehydrateReport) {
-    if map.is_empty() {
-        return (text.to_string(), RehydrateReport::default());
-    }
-    let (bytes, report) = rehydrate_bytes(text.as_bytes(), map);
-    // Tokens are pure ASCII; replacing them with UTF-8 fragments preserves
-    // validity of the surrounding text.
-    let restored_text = String::from_utf8(bytes)
-        .expect("rehydration replaces ASCII tokens within valid UTF-8 input");
-    (restored_text, report)
+    restore_text(text, map, None).expect("unbounded restoration cannot exceed a budget")
 }
 
 /// Restores token and substitution variant occurrences across all JSON string
@@ -302,31 +311,28 @@ pub fn rehydrate_value(value: Value, map: &RehydrationMap) -> (Value, RehydrateR
     (mapped, report)
 }
 
-fn rehydrate_bytes(data: &[u8], map: &RehydrationMap) -> (Vec<u8>, RehydrateReport) {
-    if map.has_substitutions() {
-        return rehydrate_tokens_and_variants(data, map);
-    }
-    rehydrate_tokens_only(data, map)
-}
 
 /// Restores `__PKV_` tokens only. This is the original single-pass loop used
 /// for profiles without dictionary rules.
-fn rehydrate_tokens_only(data: &[u8], map: &RehydrationMap) -> (Vec<u8>, RehydrateReport) {
-    let mut out = Vec::with_capacity(data.len());
+fn rehydrate_tokens_only(
+    data: &[u8],
+    map: &RehydrationMap,
+    out: &mut RestoreBuffer,
+) -> Result<RehydrateReport, RestoreLimitExceeded> {
     let mut report = RehydrateReport::default();
     let mut rest = data;
 
     while let Some(pos) = find_subslice(rest, TOKEN_PREFIX.as_bytes()) {
-        out.extend_from_slice(&rest[..pos]);
+        out.append(&rest[..pos])?;
         let candidate = &rest[pos..];
         if let Some((token, original)) = map.longest_match_at(candidate) {
-            out.extend_from_slice(original.as_bytes());
+            out.append(original.as_bytes())?;
             report.restored += 1;
             rest = &candidate[token.len()..];
             continue;
         }
         if let Some(restored) = abbreviation::restore_at(candidate, map) {
-            out.extend_from_slice(restored.original.as_bytes());
+            out.append(restored.original.as_bytes())?;
             report.restored += 1;
             rest = &candidate[restored.consumed..];
             continue;
@@ -334,18 +340,21 @@ fn rehydrate_tokens_only(data: &[u8], map: &RehydrationMap) -> (Vec<u8>, Rehydra
         // Any `__PKV_` marker surviving restoration is an anomaly worth
         // counting: mutated tokens stay visible to the client.
         report.unrestored += 1;
-        out.extend_from_slice(TOKEN_PREFIX.as_bytes());
+        out.append(TOKEN_PREFIX.as_bytes())?;
         rest = &candidate[TOKEN_PREFIX.len()..];
     }
 
-    out.extend_from_slice(rest);
-    (out, report)
+    out.append(rest)?;
+    Ok(report)
 }
 
 /// Restores tokens and substitution variants. The next variant match is
 /// cached so token-heavy leaves do not rescan the remaining bytes per token.
-fn rehydrate_tokens_and_variants(data: &[u8], map: &RehydrationMap) -> (Vec<u8>, RehydrateReport) {
-    let mut out = Vec::with_capacity(data.len());
+fn rehydrate_tokens_and_variants(
+    data: &[u8],
+    map: &RehydrationMap,
+    out: &mut RestoreBuffer,
+) -> Result<RehydrateReport, RestoreLimitExceeded> {
     let mut report = RehydrateReport::default();
     let mut rest = data;
     let mut variant_match = map.substitutions.find(rest);
@@ -356,8 +365,8 @@ fn rehydrate_tokens_and_variants(data: &[u8], map: &RehydrationMap) -> (Vec<u8>,
         // tie stays with the token branch, matching the token-only path.
         if let Some((offset, variant, original)) = variant_match {
             if token_match.is_none_or(|pos| offset < pos) {
-                out.extend_from_slice(&rest[..offset]);
-                out.extend_from_slice(original.as_bytes());
+                out.append(&rest[..offset])?;
+                out.append(original.as_bytes())?;
                 report.restored += 1;
                 let skipped = offset + variant.len();
                 rest = &rest[skipped..];
@@ -376,7 +385,7 @@ fn rehydrate_tokens_and_variants(data: &[u8], map: &RehydrationMap) -> (Vec<u8>,
         let Some(pos) = token_match else {
             break;
         };
-        out.extend_from_slice(&rest[..pos]);
+        out.append(&rest[..pos])?;
         let candidate = &rest[pos..];
         let (restored, consumed) = if let Some((token, original)) = map.longest_match_at(candidate)
         {
@@ -388,14 +397,14 @@ fn rehydrate_tokens_and_variants(data: &[u8], map: &RehydrationMap) -> (Vec<u8>,
         };
         match restored {
             Some(original) => {
-                out.extend_from_slice(original.as_bytes());
+                out.append(original.as_bytes())?;
                 report.restored += 1;
             }
             None => {
                 // Any `__PKV_` marker surviving restoration is an anomaly
                 // worth counting: mutated tokens stay visible to the client.
                 report.unrestored += 1;
-                out.extend_from_slice(TOKEN_PREFIX.as_bytes());
+                out.append(TOKEN_PREFIX.as_bytes())?;
             }
         }
         rest = &candidate[consumed..];
@@ -412,8 +421,8 @@ fn rehydrate_tokens_and_variants(data: &[u8], map: &RehydrationMap) -> (Vec<u8>,
         };
     }
 
-    out.extend_from_slice(rest);
-    (out, report)
+    out.append(rest)?;
+    Ok(report)
 }
 
 /// Counts `__PKV_` marker occurrences in bytes that pass through unrestored
@@ -431,6 +440,15 @@ pub(crate) fn count_unrestored_markers(data: &[u8], map: &RehydrationMap) -> u32
         }
     }
     count
+}
+
+/// Largest UTF-8 character boundary not greater than `index`.
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {

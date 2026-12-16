@@ -1,10 +1,12 @@
 use serde_json::json;
 
+mod native_prefix;
 mod substitution;
 
 use super::{
-    hex_encode, rehydrate_text, rehydrate_value, RehydrationMap, SseStreamRehydrator, TokenDeriver,
-    DEFAULT_TOKEN_HEX_LEN, MAX_TOKEN_BYTES, TOKEN_PREFIX, TOKEN_SUFFIX,
+    hex_encode, rehydrate_text, rehydrate_text_bounded, rehydrate_value, RehydrationMap,
+    RestoreLimitExceeded, SseStreamRehydrator, TokenDeriver, DEFAULT_TOKEN_HEX_LEN,
+    MAX_TOKEN_BYTES, TOKEN_PREFIX, TOKEN_SUFFIX,
 };
 
 fn deriver() -> TokenDeriver {
@@ -294,6 +296,34 @@ fn rehydrate_text_scales_on_representative_payload() {
     assert!(report.restored > 10_000);
     // Generous bound for debug builds; real budget is P95 <= 50 ms total.
     assert!(elapsed < std::time::Duration::from_secs(2), "rehydration too slow: {elapsed:?}");
+}
+
+#[test]
+fn rehydrate_text_bounded_matches_unbounded_and_rejects_atomic_overflow() {
+    let deriver = deriver();
+    let mut map = map_with(&deriver, &["acme-corp", "long-fragment-value"]);
+    let token_a = map.token_for(&deriver, "acme-corp");
+    let token_b = map.token_for(&deriver, "long-fragment-value");
+    let text = format!("prefix {token_a} café {token_b} {token_a} suffix");
+    let (expected, expected_report) = rehydrate_text(&text, &map);
+    let (bounded, bounded_report) =
+        rehydrate_text_bounded(&text, &map, expected.len()).expect("exact budget fits");
+    assert_eq!(bounded, expected);
+    assert_eq!(bounded_report.restored, expected_report.restored);
+    assert_eq!(bounded_report.unrestored, expected_report.unrestored);
+
+    let error = rehydrate_text_bounded(&text, &map, expected.len() - 1)
+        .expect_err("one byte below output size must fail");
+    assert_eq!(error, RestoreLimitExceeded);
+    let text_only_budget = text.len() - token_b.len() - token_a.len() + 8;
+    let error = rehydrate_text_bounded(&text, &map, text_only_budget)
+        .expect_err("budget must fail before a later expanded fragment");
+    assert_eq!(error, RestoreLimitExceeded);
+
+    let empty = RehydrationMap::new();
+    let (plain, _) = rehydrate_text_bounded("é", &empty, 2).expect("utf-8 bytes fit");
+    assert_eq!(plain, "é");
+    assert!(rehydrate_text_bounded("é", &empty, 1).is_err());
 }
 
 #[test]
