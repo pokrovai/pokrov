@@ -14,6 +14,8 @@ fn base_config() -> LlmConfig {
             base_url: "https://api.example/v1".to_string(),
             profile_id: None,
             upstream_path: None,
+            codex_passthrough: false,
+            upstream_auth_mode: None,
             auth: LlmProviderAuthConfig::default(),
             timeout_ms: 30_000,
             retry_budget: 0,

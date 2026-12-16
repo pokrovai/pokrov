@@ -1,7 +1,4 @@
-use std::{
-    collections::{HashMap, HashSet},
-    path::Path,
-};
+use std::{collections::HashSet, path::Path};
 
 use regex::Regex;
 
@@ -9,12 +6,8 @@ use crate::{
     error::{ConfigError, ValidationIssue},
     model::{
         ApiKeyBinding, CategoryAction, CategoryActionsConfig, DeterministicRecognizerConfig,
-        GatewayAuthMode, LlmConfig, LlmProviderConfig, LlmRouteConfig, McpConfig,
-        McpServerDefinition, PromptInjectionConfig, PromptInjectionProviderConfig,
-        PromptInjectionSourceSetting, ProviderHeaders, RuntimeConfig, SanitizationProfile,
-        SecretRef, ToolArgumentConstraints,
+        GatewayAuthMode, RuntimeConfig, SanitizationProfile, SecretRef, UpstreamAuthMode,
     },
-    normalize_model_key, wildcard_model_prefix,
     rate_limit::RateLimitConfig,
 };
 
@@ -26,6 +19,12 @@ pub(crate) use guards::validate_guard_config;
 
 mod dictionary;
 mod rule_action;
+// LLM provider, route, header and native passthrough validation.
+mod llm;
+// MCP server, tool allowlist and argument constraint validation.
+mod mcp;
+// Prompt-injection provider, chunking and source threshold validation.
+mod prompt_injection;
 
 pub fn validate_runtime_config(config: &RuntimeConfig, path: &Path) -> Result<(), ConfigError> {
     let mut issues = Vec::new();
@@ -51,9 +50,9 @@ pub fn validate_runtime_config(config: &RuntimeConfig, path: &Path) -> Result<()
 
     validate_api_key_bindings(&config.security.api_keys, &mut issues);
     validate_sanitization(config, &mut issues);
-    validate_llm(config.llm.as_ref(), &mut issues);
-    validate_mcp(config.mcp.as_ref(), config.sanitization.enabled, &mut issues);
-    validate_prompt_injection(&config.prompt_injection, &mut issues);
+    llm::validate_llm(config.llm.as_ref(), &config.auth, &mut issues);
+    mcp::validate_mcp(config.mcp.as_ref(), config.sanitization.enabled, &mut issues);
+    prompt_injection::validate_prompt_injection(&config.prompt_injection, &mut issues);
     validate_rate_limit(&config.rate_limit, &mut issues);
     validate_identity(config, &mut issues);
 
@@ -67,7 +66,11 @@ pub fn validate_runtime_config(config: &RuntimeConfig, path: &Path) -> Result<()
 fn validate_identity(config: &RuntimeConfig, issues: &mut Vec<ValidationIssue>) {
     validate_gateway_mode(config, issues);
 
-    if matches!(config.auth.upstream_auth_mode, crate::model::UpstreamAuthMode::Passthrough)
+    let passthrough_active =
+        matches!(config.auth.upstream_auth_mode, UpstreamAuthMode::Passthrough)
+            || llm::has_enabled_provider_passthrough(config);
+
+    if passthrough_active
         && matches!(config.auth.gateway_auth_mode, GatewayAuthMode::ApiKey)
         && config.security.api_keys.is_empty()
     {
@@ -76,7 +79,7 @@ fn validate_identity(config: &RuntimeConfig, issues: &mut Vec<ValidationIssue>) 
             "passthrough_requires_api_key_gateway_auth: security.api_keys must define at least one gateway credential",
         ));
     }
-    if matches!(config.auth.upstream_auth_mode, crate::model::UpstreamAuthMode::Passthrough)
+    if passthrough_active
         && matches!(config.auth.gateway_auth_mode, GatewayAuthMode::MeshMtls)
         && !config.auth.mesh.require_header
     {
@@ -86,12 +89,29 @@ fn validate_identity(config: &RuntimeConfig, issues: &mut Vec<ValidationIssue>) 
         ));
     }
     if config.auth.allow_single_bearer_passthrough
-        && !matches!(config.auth.upstream_auth_mode, crate::model::UpstreamAuthMode::Passthrough)
+        && !matches!(config.auth.upstream_auth_mode, UpstreamAuthMode::Passthrough)
     {
         issues.push(ValidationIssue::new(
             "auth.allow_single_bearer_passthrough",
             "must be false when auth.upstream_auth_mode is not passthrough",
         ));
+    }
+
+    if llm::has_enabled_native_route(config) {
+        if !matches!(config.auth.gateway_auth_mode, GatewayAuthMode::ApiKey) {
+            issues.push(ValidationIssue::new(
+                "auth.gateway_auth_mode",
+                "must be api_key when an enabled codex_passthrough route is configured",
+            ));
+        }
+        if matches!(config.auth.gateway_auth_mode, GatewayAuthMode::ApiKey)
+            && config.security.api_keys.is_empty()
+        {
+            issues.push(ValidationIssue::new(
+                "security.api_keys",
+                "must define at least one gateway credential when an enabled codex_passthrough route is configured",
+            ));
+        }
     }
 
     if config.identity.resolution_order.is_empty() {
@@ -507,685 +527,6 @@ fn validate_categories(
             ));
         }
     }
-}
-
-fn validate_llm(config: Option<&LlmConfig>, issues: &mut Vec<ValidationIssue>) {
-    let Some(config) = config else {
-        return;
-    };
-
-    validate_guard_config(config, issues);
-
-    if config.providers.is_empty() {
-        issues.push(ValidationIssue::new("llm.providers", "must contain at least one provider"));
-    }
-
-    if config.routes.is_empty() {
-        issues.push(ValidationIssue::new("llm.routes", "must contain at least one route"));
-    }
-
-    if !matches!(config.defaults.profile_id.as_str(), "minimal" | "strict" | "custom") {
-        issues.push(ValidationIssue::new(
-            "llm.defaults.profile_id",
-            "must be one of minimal|strict|custom",
-        ));
-    }
-
-    if !(1_024..=16 * 1024 * 1024).contains(&config.defaults.stream_sanitization_max_buffer_bytes) {
-        issues.push(ValidationIssue::new(
-            "llm.defaults.stream_sanitization_max_buffer_bytes",
-            "must be in range 1024..=16777216",
-        ));
-    }
-
-    let mut provider_ids = HashSet::new();
-    let mut enabled_provider_ids = HashSet::new();
-
-    for (idx, provider) in config.providers.iter().enumerate() {
-        validate_llm_provider(idx, provider, issues);
-
-        if !provider_ids.insert(provider.id.clone()) {
-            issues.push(ValidationIssue::new(format!("llm.providers[{idx}].id"), "must be unique"));
-        }
-
-        if provider.enabled {
-            enabled_provider_ids.insert(provider.id.clone());
-        }
-    }
-
-    let mut enabled_models = HashSet::new();
-    let mut wildcard_patterns = HashSet::new();
-    let mut normalized_lookup = HashMap::new();
-    for (idx, route) in config.routes.iter().enumerate() {
-        validate_llm_route(idx, route, &enabled_provider_ids, issues);
-
-        if !route.enabled {
-            continue;
-        }
-
-        if route.model.contains('*') {
-            let normalized_pattern = match wildcard_model_prefix(&route.model) {
-                Some(prefix) => normalize_model_key(prefix),
-                None => normalize_model_key(&route.model),
-            };
-            if !wildcard_patterns.insert(normalized_pattern) {
-                issues.push(ValidationIssue::new(
-                    format!("llm.routes[{idx}].model"),
-                    "must map to at most one enabled wildcard route",
-                ));
-            }
-            continue;
-        }
-
-        if !enabled_models.insert(route.model.clone()) {
-            issues.push(ValidationIssue::new(
-                format!("llm.routes[{idx}].model"),
-                "must map to at most one enabled route",
-            ));
-        }
-
-        let canonical_key = normalize_model_key(&route.model);
-        validate_unique_normalized_lookup_key(
-            &mut normalized_lookup,
-            canonical_key.clone(),
-            route.model.as_str(),
-            format!("llm.routes[{idx}].model"),
-            issues,
-        );
-
-        for (alias_idx, alias) in route.aliases.iter().enumerate() {
-            let alias_key = normalize_model_key(alias);
-            if alias_key == canonical_key {
-                issues.push(ValidationIssue::new(
-                    format!("llm.routes[{idx}].aliases[{alias_idx}]"),
-                    "must not duplicate route model after lower-case normalization",
-                ));
-                continue;
-            }
-            validate_unique_normalized_lookup_key(
-                &mut normalized_lookup,
-                alias_key,
-                alias.as_str(),
-                format!("llm.routes[{idx}].aliases[{alias_idx}]"),
-                issues,
-            );
-        }
-    }
-}
-
-fn validate_mcp(
-    config: Option<&McpConfig>,
-    sanitization_enabled: bool,
-    issues: &mut Vec<ValidationIssue>,
-) {
-    let Some(config) = config else {
-        return;
-    };
-
-    // `sanitize_arguments` promises pseudonymized tool arguments; without the
-    // sanitization engine the handler would forward raw arguments upstream.
-    // Reject the misconfiguration at load time — the MCP handler also fails
-    // closed at runtime as a second barrier.
-    if !sanitization_enabled {
-        if config.defaults.sanitize_arguments {
-            issues.push(ValidationIssue::new(
-                "mcp.defaults.sanitize_arguments",
-                "requires sanitization.enabled: true",
-            ));
-        }
-        for (idx, server) in config.servers.iter().enumerate() {
-            for (tool, policy) in &server.tools {
-                if policy.sanitize_arguments == Some(true) {
-                    issues.push(ValidationIssue::new(
-                        format!("mcp.servers[{idx}].tools.{tool}.sanitize_arguments"),
-                        "requires sanitization.enabled: true",
-                    ));
-                }
-            }
-        }
-    }
-
-    if config.servers.is_empty() {
-        issues.push(ValidationIssue::new("mcp.servers", "must contain at least one server"));
-    }
-
-    if !matches!(config.defaults.profile_id.as_str(), "minimal" | "strict" | "custom") {
-        issues.push(ValidationIssue::new(
-            "mcp.defaults.profile_id",
-            "must be one of minimal|strict|custom",
-        ));
-    }
-
-    if !(100..=120_000).contains(&config.defaults.upstream_timeout_ms) {
-        issues.push(ValidationIssue::new(
-            "mcp.defaults.upstream_timeout_ms",
-            "must be in range 100..=120000",
-        ));
-    }
-
-    let mut server_ids = HashSet::new();
-    let mut enabled_endpoints = HashSet::new();
-    for (idx, server) in config.servers.iter().enumerate() {
-        let server_path = format!("mcp.servers[{idx}]");
-        validate_mcp_server(idx, server, issues);
-
-        if !server_ids.insert(server.id.clone()) {
-            issues.push(ValidationIssue::new(format!("{server_path}.id"), "must be unique"));
-        }
-
-        if server.enabled && !enabled_endpoints.insert(server.endpoint.clone()) {
-            issues.push(ValidationIssue::new(
-                format!("{server_path}.endpoint"),
-                "must be unique for enabled servers",
-            ));
-        }
-    }
-}
-
-fn validate_prompt_injection(config: &PromptInjectionConfig, issues: &mut Vec<ValidationIssue>) {
-    if !config.enabled {
-        return;
-    }
-
-    if matches!(config.provider, PromptInjectionProviderConfig::None) {
-        issues.push(ValidationIssue::new(
-            "prompt_injection.provider",
-            "must be configured when prompt_injection.enabled=true",
-        ));
-    }
-
-    if !(0.0 < config.threshold && config.threshold <= 1.0) {
-        issues.push(ValidationIssue::new("prompt_injection.threshold", "must be in range (0, 1]"));
-    }
-
-    if config.timeout_ms == 0 {
-        issues
-            .push(ValidationIssue::new("prompt_injection.timeout_ms", "must be greater than zero"));
-    }
-
-    match &config.provider {
-        PromptInjectionProviderConfig::Onnx { model, model_path, tokenizer_path, .. } => {
-            if model.trim().is_empty() {
-                issues.push(ValidationIssue::new(
-                    "prompt_injection.provider.model",
-                    "must not be empty",
-                ));
-            }
-            if model_path.trim().is_empty() {
-                issues.push(ValidationIssue::new(
-                    "prompt_injection.provider.model_path",
-                    "must not be empty",
-                ));
-            }
-            if tokenizer_path.trim().is_empty() {
-                issues.push(ValidationIssue::new(
-                    "prompt_injection.provider.tokenizer_path",
-                    "must not be empty",
-                ));
-            }
-        }
-        PromptInjectionProviderConfig::Static { static_match, static_score } => {
-            // An empty marker list scores 0.0 on everything: `action: block`
-            // would then protect nothing while looking configured.
-            if static_match.iter().all(|marker| marker.trim().is_empty()) {
-                issues.push(ValidationIssue::new(
-                    "prompt_injection.provider.static_match",
-                    "must contain at least one non-empty marker",
-                ));
-            }
-            if !(0.0..=1.0).contains(static_score) {
-                issues.push(ValidationIssue::new(
-                    "prompt_injection.provider.static_score",
-                    "must be in range 0..=1",
-                ));
-            }
-        }
-        PromptInjectionProviderConfig::None => {}
-    }
-
-    // `max_tokens` covers the full model input including special tokens, so
-    // a usable window requires room for them plus at least one content token.
-    if config.chunking.max_tokens < 3 {
-        issues.push(ValidationIssue::new(
-            "prompt_injection.chunking.max_tokens",
-            "must be >= 3 (special tokens plus at least one content token)",
-        ));
-    }
-    if config.chunking.overlap_tokens >= config.chunking.max_tokens.saturating_sub(2) {
-        issues.push(ValidationIssue::new(
-            "prompt_injection.chunking.overlap_tokens",
-            "must be smaller than max_tokens minus reserved special tokens",
-        ));
-    }
-    if config.chunking.max_chunks == 0 {
-        issues.push(ValidationIssue::new(
-            "prompt_injection.chunking.max_chunks",
-            "must be greater than zero",
-        ));
-    }
-    if config.chunking.max_content_bytes == 0 {
-        issues.push(ValidationIssue::new(
-            "prompt_injection.chunking.max_content_bytes",
-            "must be greater than zero",
-        ));
-    }
-
-    // Content beyond the chunk budget degrades as `content_truncated`; a byte
-    // cap so far above coverage that truncation is guaranteed is almost always
-    // a misconfiguration. 32 bytes/token is a deliberately generous ceiling —
-    // even long BPE tokens average well under it — so this only fires on
-    // configs that can never succeed.
-    if matches!(config.provider, PromptInjectionProviderConfig::Onnx { .. }) {
-        let content_window = config.chunking.max_tokens;
-        let step = content_window.saturating_sub(config.chunking.overlap_tokens);
-        let covered_tokens = content_window
-            .saturating_add(config.chunking.max_chunks.saturating_sub(1).saturating_mul(step));
-        if config.chunking.max_content_bytes > covered_tokens.saturating_mul(32) {
-            issues.push(ValidationIssue::new(
-                "prompt_injection.chunking.max_content_bytes",
-                "exceeds even a generous token-to-byte coverage bound of the \
-                 configured chunk limits; the tail would always degrade",
-            ));
-        }
-    }
-
-    for (name, setting) in [
-        ("mcp_tool_output", &config.sources.mcp_tool_output),
-        ("mcp_tool_description", &config.sources.mcp_tool_description),
-        ("mcp_resource", &config.sources.mcp_resource),
-        ("mcp_prompt", &config.sources.mcp_prompt),
-        ("rag", &config.sources.rag),
-    ] {
-        if let PromptInjectionSourceSetting::Detailed { threshold: Some(threshold), .. } = setting {
-            if !(0.0 < *threshold && *threshold <= 1.0) {
-                issues.push(ValidationIssue::new(
-                    format!("prompt_injection.sources.{name}.threshold"),
-                    "must be in range (0, 1]",
-                ));
-            }
-        }
-    }
-}
-
-fn validate_mcp_server(
-    idx: usize,
-    server: &McpServerDefinition,
-    issues: &mut Vec<ValidationIssue>,
-) {
-    let server_path = format!("mcp.servers[{idx}]");
-
-    if server.id.len() < 2 || server.id.len() > 64 {
-        issues.push(ValidationIssue::new(
-            format!("{server_path}.id"),
-            "length must be in range 2..=64",
-        ));
-    }
-
-    if !server.id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-') {
-        issues.push(ValidationIssue::new(
-            format!("{server_path}.id"),
-            "must match ^[a-zA-Z0-9_\\-]+$",
-        ));
-    }
-
-    if !is_valid_provider_base_url(&server.endpoint) {
-        issues.push(ValidationIssue::new(
-            format!("{server_path}.endpoint"),
-            "must be a valid http/https URL",
-        ));
-    }
-
-    let mut allowed_tools = HashSet::new();
-    for (tool_idx, tool) in server.allowed_tools.iter().enumerate() {
-        if tool.trim().is_empty() {
-            issues.push(ValidationIssue::new(
-                format!("{server_path}.allowed_tools[{tool_idx}]"),
-                "must not be empty",
-            ));
-        }
-        if !allowed_tools.insert(tool.clone()) {
-            issues.push(ValidationIssue::new(
-                format!("{server_path}.allowed_tools[{tool_idx}]"),
-                "duplicate tool id",
-            ));
-        }
-    }
-
-    if server.enabled && server.allowed_tools.is_empty() {
-        issues.push(ValidationIssue::new(
-            format!("{server_path}.allowed_tools"),
-            "must contain at least one tool id when server is enabled",
-        ));
-    }
-
-    let mut blocked_tools = HashSet::new();
-    for (tool_idx, tool) in server.blocked_tools.iter().enumerate() {
-        if tool.trim().is_empty() {
-            issues.push(ValidationIssue::new(
-                format!("{server_path}.blocked_tools[{tool_idx}]"),
-                "must not be empty",
-            ));
-        }
-        if !blocked_tools.insert(tool.clone()) {
-            issues.push(ValidationIssue::new(
-                format!("{server_path}.blocked_tools[{tool_idx}]"),
-                "duplicate tool id",
-            ));
-        }
-
-        if allowed_tools.contains(tool) {
-            issues.push(ValidationIssue::new(
-                format!("{server_path}.blocked_tools[{tool_idx}]"),
-                "blocked tool cannot be listed in allowed_tools",
-            ));
-        }
-    }
-
-    for (tool_name, policy) in &server.tools {
-        if !server.allowed_tools.iter().any(|name| name == tool_name) {
-            issues.push(ValidationIssue::new(
-                format!("{server_path}.tools.{tool_name}"),
-                "tool policy key must reference an allowlisted tool",
-            ));
-        }
-
-        if let Some(schema) = policy.argument_schema.as_ref() {
-            if !schema.is_object() {
-                issues.push(ValidationIssue::new(
-                    format!("{server_path}.tools.{tool_name}.argument_schema"),
-                    "must be a JSON object schema fragment",
-                ));
-            }
-        }
-
-        validate_mcp_constraints(
-            &format!("{server_path}.tools.{tool_name}.argument_constraints"),
-            &policy.argument_constraints,
-            issues,
-        );
-    }
-}
-
-fn validate_mcp_constraints(
-    path: &str,
-    constraints: &ToolArgumentConstraints,
-    issues: &mut Vec<ValidationIssue>,
-) {
-    if let Some(max_depth) = constraints.max_depth {
-        if max_depth == 0 || max_depth > 16 {
-            issues
-                .push(ValidationIssue::new(format!("{path}.max_depth"), "must be in range 1..=16"));
-        }
-    }
-
-    if let Some(max_string_length) = constraints.max_string_length {
-        if max_string_length == 0 || max_string_length > 16_384 {
-            issues.push(ValidationIssue::new(
-                format!("{path}.max_string_length"),
-                "must be in range 1..=16384",
-            ));
-        }
-    }
-
-    let required: HashSet<&str> = constraints.required_keys.iter().map(String::as_str).collect();
-    for (idx, key) in constraints.forbidden_keys.iter().enumerate() {
-        if required.contains(key.as_str()) {
-            issues.push(ValidationIssue::new(
-                format!("{path}.forbidden_keys[{idx}]"),
-                "must not overlap with required_keys",
-            ));
-        }
-    }
-}
-
-fn validate_llm_provider(
-    idx: usize,
-    provider: &LlmProviderConfig,
-    issues: &mut Vec<ValidationIssue>,
-) {
-    let provider_path = format!("llm.providers[{idx}]");
-
-    if provider.id.len() < 2 || provider.id.len() > 64 {
-        issues.push(ValidationIssue::new(
-            format!("{provider_path}.id"),
-            "length must be in range 2..=64",
-        ));
-    }
-
-    if !provider.id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-') {
-        issues.push(ValidationIssue::new(
-            format!("{provider_path}.id"),
-            "must match ^[a-zA-Z0-9_\\-]+$",
-        ));
-    }
-
-    if !is_valid_provider_base_url(&provider.base_url) {
-        issues.push(ValidationIssue::new(
-            format!("{provider_path}.base_url"),
-            "must be a valid http/https URL",
-        ));
-    }
-
-    if let Some(profile_id) = provider.profile_id.as_deref() {
-        if !matches!(profile_id, "minimal" | "strict" | "custom") {
-            issues.push(ValidationIssue::new(
-                format!("{provider_path}.profile_id"),
-                "must be one of minimal|strict|custom",
-            ));
-        }
-    }
-
-    if let Some(upstream_path) = provider.upstream_path.as_ref() {
-        if !is_valid_upstream_path(upstream_path) {
-            issues.push(ValidationIssue::new(
-                format!("{provider_path}.upstream_path"),
-                "must be a normalized absolute path without traversal, query/fragment, repeated slashes, or trailing slash",
-            ));
-        }
-    }
-
-    let auth_api_key = provider.auth.api_key.trim();
-    if !auth_api_key.is_empty() && SecretRef::parse(auth_api_key).is_none() {
-        issues.push(ValidationIssue::new(
-            format!("{provider_path}.auth.api_key"),
-            "must use env:VAR or file:/path format when provided",
-        ));
-    }
-
-    validate_llm_provider_headers(&provider_path, &provider.auth.headers, issues);
-
-    if !(100..=600_000).contains(&provider.timeout_ms) {
-        issues.push(ValidationIssue::new(
-            format!("{provider_path}.timeout_ms"),
-            "must be in range 100..=600000",
-        ));
-    }
-
-    if provider.retry_budget > 3 {
-        issues.push(ValidationIssue::new(
-            format!("{provider_path}.retry_budget"),
-            "must be in range 0..=3",
-        ));
-    }
-}
-
-/// Headers Pokrov manages itself or that are meaningless/hop-by-hop for the
-/// upstream HTTP client; letting config override them would corrupt framing
-/// or bypass the dedicated credential path.
-const RESERVED_LLM_PROVIDER_HEADERS: [&str; 13] = [
-    "authorization",
-    "proxy-authorization",
-    "proxy-authenticate",
-    "host",
-    "content-length",
-    "content-type",
-    "connection",
-    "transfer-encoding",
-    "upgrade",
-    "te",
-    "trailer",
-    "proxy-connection",
-    "keep-alive",
-];
-
-fn validate_llm_provider_headers(
-    provider_path: &str,
-    headers: &ProviderHeaders,
-    issues: &mut Vec<ValidationIssue>,
-) {
-    // Header names are case-insensitive, so duplicates must be detected on the
-    // lower-cased form while preserving the configured spelling in issue paths.
-    let mut normalized_names = HashSet::new();
-
-    for (name, value) in headers {
-        let header_path = format!("{provider_path}.auth.headers.{name}");
-        let normalized_name = name.to_ascii_lowercase();
-
-        if !is_valid_http_header_name(name) {
-            issues.push(ValidationIssue::new(
-                header_path.clone(),
-                "must be a valid HTTP header token name",
-            ));
-        }
-
-        if RESERVED_LLM_PROVIDER_HEADERS.contains(&normalized_name.as_str()) {
-            issues.push(ValidationIssue::new(
-                header_path.clone(),
-                "must not override a reserved or hop-by-hop header",
-            ));
-        }
-
-        if !normalized_names.insert(normalized_name) {
-            issues.push(ValidationIssue::new(
-                header_path.clone(),
-                "must not duplicate another header name case-insensitively",
-            ));
-        }
-
-        if SecretRef::parse(value).is_none() {
-            issues.push(ValidationIssue::new(
-                header_path,
-                "must use env:VAR or file:/path format when provided",
-            ));
-        }
-    }
-}
-
-/// Punctuation allowed by RFC 7230 `tchar` in addition to ASCII alphanumerics.
-const HTTP_TOKEN_PUNCTUATION: &str = "!#$%&'*+-.^_`|~";
-
-fn is_valid_http_header_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || HTTP_TOKEN_PUNCTUATION.contains(ch))
-}
-
-fn validate_llm_route(
-    idx: usize,
-    route: &LlmRouteConfig,
-    enabled_provider_ids: &HashSet<String>,
-    issues: &mut Vec<ValidationIssue>,
-) {
-    let route_path = format!("llm.routes[{idx}]");
-
-    if route.model.trim().is_empty() || route.model.len() > 128 {
-        issues.push(ValidationIssue::new(
-            format!("{route_path}.model"),
-            "length must be in range 1..=128",
-        ));
-    }
-
-    if route.model.contains('*') {
-        if wildcard_model_prefix(&route.model).is_none() {
-            issues.push(ValidationIssue::new(
-                format!("{route_path}.model"),
-                "wildcard model must be a single trailing '*' with no interior '*' or whitespace before it",
-            ));
-        }
-
-        if !route.aliases.is_empty() {
-            issues.push(ValidationIssue::new(
-                format!("{route_path}.aliases"),
-                "must be empty for wildcard routes",
-            ));
-        }
-    }
-
-    if route.provider_id.len() < 2 || route.provider_id.len() > 64 {
-        issues.push(ValidationIssue::new(
-            format!("{route_path}.provider_id"),
-            "length must be in range 2..=64",
-        ));
-    }
-
-    if route.enabled && !enabled_provider_ids.contains(&route.provider_id) {
-        issues.push(ValidationIssue::new(
-            format!("{route_path}.provider_id"),
-            "must reference an existing enabled provider",
-        ));
-    }
-
-    for (alias_idx, alias) in route.aliases.iter().enumerate() {
-        if alias.trim().is_empty() || alias.len() > 128 {
-            issues.push(ValidationIssue::new(
-                format!("{route_path}.aliases[{alias_idx}]"),
-                "length must be in range 1..=128",
-            ));
-        }
-    }
-}
-
-fn validate_unique_normalized_lookup_key(
-    keys: &mut HashMap<String, String>,
-    normalized_key: String,
-    raw_value: &str,
-    path: String,
-    issues: &mut Vec<ValidationIssue>,
-) {
-    if normalized_key.is_empty() {
-        issues.push(ValidationIssue::new(path, "must not be empty after normalization"));
-        return;
-    }
-
-    if let Some(existing) = keys.insert(normalized_key.clone(), raw_value.to_string()) {
-        issues.push(ValidationIssue::new(
-            path,
-            format!("alias_conflict_after_normalization: collides with '{existing}'"),
-        ));
-    }
-}
-
-fn is_valid_provider_base_url(value: &str) -> bool {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-
-    let has_http_scheme = trimmed.starts_with("http://") || trimmed.starts_with("https://");
-    if !has_http_scheme {
-        return false;
-    }
-
-    if let Some(rest) = trimmed.split("://").nth(1) {
-        return !rest.trim().is_empty();
-    }
-
-    false
-}
-
-fn is_valid_upstream_path(value: &str) -> bool {
-    if !value.starts_with('/') {
-        return false;
-    }
-    if value.len() > 1 && value.ends_with('/') {
-        return false;
-    }
-    if value.contains('?') || value.contains('#') || value.contains("//") {
-        return false;
-    }
-
-    !value.split('/').skip(1).any(|segment| segment == "." || segment == "..")
 }
 
 #[cfg(test)]

@@ -8,8 +8,6 @@ use crate::{
     validate::validate_runtime_config,
 };
 
-const DEFAULT_LLM_UPSTREAM_PATH: &str = "/chat/completions";
-
 pub fn load_runtime_config(path: impl AsRef<Path>) -> Result<RuntimeConfig, ConfigError> {
     let path = path.as_ref();
     let path_buf = PathBuf::from(path);
@@ -88,7 +86,7 @@ fn apply_llm_defaults(config: &mut RuntimeConfig) {
 
     for provider in &mut llm.providers {
         if provider.upstream_path.is_none() {
-            provider.upstream_path = Some(DEFAULT_LLM_UPSTREAM_PATH.to_string());
+            provider.upstream_path = Some(provider.default_upstream_path().to_string());
         }
     }
 }
@@ -112,6 +110,7 @@ mod tests {
     };
 
     use super::load_runtime_config;
+    use crate::model::UpstreamAuthMode;
 
     #[test]
     fn rejects_duplicate_provider_auth_header_keys_at_yaml_load() {
@@ -165,6 +164,95 @@ llm:
             !error.to_string().contains("duplicate provider auth header key"),
             "parser detail must not be exposed: {error}"
         );
+
+        let _ = fs::remove_file(config_path);
+    }
+
+    #[test]
+    fn codex_config_defaults_and_provider_override() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock should be monotonic for test id")
+            .as_nanos();
+        let config_path = std::env::temp_dir().join(format!(
+            "pokrov-config-loader-codex-{unique}.yaml"
+        ));
+        let config = r#"
+server:
+  host: 127.0.0.1
+  port: 8080
+logging:
+  level: info
+  format: json
+shutdown:
+  drain_timeout_ms: 5000
+  grace_period_ms: 10000
+security:
+  api_keys:
+    - key: env:POKROV_API_KEY
+      profile: strict
+sanitization:
+  enabled: false
+auth:
+  upstream_auth_mode: static
+llm:
+  providers:
+    - id: corporate-gateway
+      codex_passthrough: true
+      upstream_auth_mode: passthrough
+      base_url: https://codex-gateway.corp.example/v1
+      auth:
+        headers:
+          X-Upstream-Api-Key: env:UPSTREAM_API_KEY
+      enabled: true
+    - id: legacy
+      base_url: https://api.openai.com/v1
+      auth:
+        api_key: env:OPENAI_API_KEY
+      enabled: true
+    - id: explicit
+      base_url: https://api.example.com/v1
+      upstream_path: /custom/responses
+      auth:
+        api_key: env:EXPLICIT_API_KEY
+      enabled: true
+  routes:
+    - model: gpt-5.4
+      provider_id: corporate-gateway
+      enabled: true
+    - model: gpt-4o-mini
+      provider_id: legacy
+      enabled: true
+  defaults:
+    profile_id: strict
+    output_sanitization: false
+"#;
+        fs::write(&config_path, config).expect("temp config file must be written");
+
+        let loaded = load_runtime_config(&config_path).expect("mixed provider config should load");
+        assert_eq!(loaded.auth.upstream_auth_mode, UpstreamAuthMode::Static);
+        let llm = loaded.llm.expect("llm config should be present");
+
+        let native = &llm.providers[0];
+        assert!(native.codex_passthrough);
+        assert_eq!(native.upstream_auth_mode, Some(UpstreamAuthMode::Passthrough));
+        assert_eq!(native.upstream_path.as_deref(), Some("/responses"));
+        assert_eq!(
+            native.effective_upstream_auth_mode(loaded.auth.upstream_auth_mode),
+            UpstreamAuthMode::Passthrough
+        );
+
+        let legacy = &llm.providers[1];
+        assert!(!legacy.codex_passthrough);
+        assert_eq!(legacy.upstream_auth_mode, None);
+        assert_eq!(legacy.upstream_path.as_deref(), Some("/chat/completions"));
+        assert_eq!(
+            legacy.effective_upstream_auth_mode(loaded.auth.upstream_auth_mode),
+            UpstreamAuthMode::Static
+        );
+
+        let explicit = &llm.providers[2];
+        assert_eq!(explicit.upstream_path.as_deref(), Some("/custom/responses"));
 
         let _ = fs::remove_file(config_path);
     }

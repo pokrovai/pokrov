@@ -9,6 +9,7 @@ use serde::{
     Deserialize, Deserializer, Serialize,
 };
 
+use super::auth::UpstreamAuthMode;
 use super::guards::{
     present_guard_carrier, present_guard_list, present_prompt_guards, GuardCarrier, GuardIdList,
     PromptGuardConfig,
@@ -32,6 +33,15 @@ pub struct LlmProviderConfig {
     pub profile_id: Option<String>,
     #[serde(default)]
     pub upstream_path: Option<String>,
+    /// Selects the native Codex Responses protocol for this provider;
+    /// credential selection is configured independently through the auth mode
+    /// and provider credentials.
+    #[serde(default)]
+    pub codex_passthrough: bool,
+    /// Provider-scoped upstream credential source; inherits the global mode
+    /// when absent and is independent of native protocol selection.
+    #[serde(default)]
+    pub upstream_auth_mode: Option<UpstreamAuthMode>,
     #[serde(default)]
     pub auth: LlmProviderAuthConfig,
     #[serde(default = "default_llm_timeout_ms")]
@@ -47,8 +57,26 @@ pub struct LlmProviderConfig {
     pub enabled: bool,
 }
 
+impl LlmProviderConfig {
+    /// Resolves the effective upstream auth mode against the global default.
+    pub fn effective_upstream_auth_mode(&self, global: UpstreamAuthMode) -> UpstreamAuthMode {
+        self.upstream_auth_mode.unwrap_or(global)
+    }
+
+    /// Returns the default upstream path for the configured provider kind.
+    pub fn default_upstream_path(&self) -> &'static str {
+        if self.codex_passthrough {
+            "/responses"
+        } else {
+            "/chat/completions"
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct LlmProviderAuthConfig {
+    /// Configured upstream credential used in static mode; forbidden in
+    /// passthrough mode and independent of native protocol selection.
     #[serde(default)]
     pub api_key: String,
     #[serde(default)]
