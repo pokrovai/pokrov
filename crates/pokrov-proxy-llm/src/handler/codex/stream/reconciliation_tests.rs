@@ -1,6 +1,6 @@
 //! Terminal reconciliation tests for buffered argument fragments.
 
-use std::sync::Arc;
+use std::sync::{atomic::Ordering, Arc};
 
 use pokrov_metrics::registry::RuntimeMetricsRegistry;
 use serde_json::{json, Value};
@@ -113,7 +113,7 @@ async fn codex_stream_marker_echo_overflow_is_controlled_limit() {
 }
 
 #[tokio::test]
-async fn codex_stream_part_done_finalizes_buffered_text() {
+async fn codex_stream_part_done_matches_released_deltas() {
     let metrics = Arc::new(RuntimeMetricsRegistry::default());
     let gate = SourceGate::new();
     let chunks = vec![
@@ -145,28 +145,37 @@ async fn codex_stream_part_done_finalizes_buffered_text() {
         ),
     ];
     let (mut stream, receiver) = stream_for(chunks, Arc::clone(&gate), policy(true), &metrics);
-    let mut body = Vec::new();
-    for _ in 0..5 {
+    let expected_types = [
+        "response.created",
+        "response.output_item.added",
+        "response.output_text.delta",
+        "response.output_text.delta",
+        "response.content_part.done",
+    ];
+    let mut events = Vec::new();
+    for (index, expected) in expected_types.iter().enumerate() {
         let item = tokio::time::timeout(std::time::Duration::from_secs(1), stream.next())
             .await
-            .expect("part completion releases the held field while the source is open")
+            .expect("approved frame arrives while the source is open")
             .expect("stream yields the approved frame")
             .expect("driver yields bytes");
-        body.extend_from_slice(&item);
+        let yielded = delivered_events(&item);
+        assert_eq!(yielded.len(), 1, "one source frame yields one event");
+        assert_eq!(yielded[0]["type"], *expected);
+        assert_eq!(
+            gate.polls.load(Ordering::SeqCst),
+            index + 1,
+            "frame {index} releases without pulling later source frames"
+        );
+        events.extend(yielded);
     }
-    let events = delivered_events(&body);
-    let types: Vec<&str> = events.iter().filter_map(|event| event["type"].as_str()).collect();
-    assert_eq!(
-        types,
-        vec![
-            "response.created",
-            "response.output_item.added",
-            "response.output_text.delta",
-            "response.output_text.delta",
-            "response.content_part.done",
-        ]
-    );
-    assert_eq!(events[4]["part"]["text"], "hello world");
+    let released: String = events
+        .iter()
+        .filter(|event| event["type"] == "response.output_text.delta")
+        .filter_map(|event| event["delta"].as_str())
+        .collect();
+    assert_eq!(released, "hello world");
+    assert_eq!(events[4]["part"]["text"], released);
     drop(stream);
     let (_, outcome) = single_event(receiver);
     assert_eq!(outcome, Some("client_dropped"));

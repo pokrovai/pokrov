@@ -2,10 +2,32 @@
 
 use serde_json::Value;
 
+use super::super::remainder::FieldSegment;
 use super::super::terminal::NativeTerminal;
+use super::super::text::collect_item_texts;
 use super::super::{NativeFrame, NativeStreamFailure};
 use super::support::TerminalError;
-use super::{EvalState, TerminalApprovals};
+use super::{EvalState, ItemFamily, TerminalApprovals};
+
+pub(super) fn item_family(item: &Value) -> ItemFamily {
+    match item.get("type").and_then(Value::as_str) {
+        Some("message") | Some("reasoning") => ItemFamily::Text,
+        Some("function_call") => ItemFamily::FunctionCall,
+        Some("custom_tool_call") => ItemFamily::CustomToolCall,
+        _ => ItemFamily::Other,
+    }
+}
+
+pub(super) fn item_identity_ref(frame: &NativeFrame) -> Option<(&str, u64)> {
+    let object = frame.value().as_object()?;
+    let output_index = object.get("output_index")?.as_u64()?;
+    let item_id = object
+        .get("item")?
+        .get("id")?
+        .as_str()
+        .filter(|id| !id.trim().is_empty())?;
+    Some((item_id, output_index))
+}
 
 impl EvalState {
     pub(super) fn prepare_terminal(
@@ -63,6 +85,9 @@ impl EvalState {
                     .as_object()
                     .and_then(|object| object.get("type"))
                     .and_then(Value::as_str);
+                self.text
+                    .bind_item_identity(&item_id, index as u64, item_family(item))
+                    .map_err(TerminalError::Text)?;
                 let is_call = item_type == Some("function_call");
                 let is_custom = item_type == Some("custom_tool_call");
                 if is_call {
@@ -124,6 +149,18 @@ impl EvalState {
                         approvals.custom_inputs.push((index, input));
                     }
                 } else {
+                    let base = vec![
+                        FieldSegment::Key("response"),
+                        FieldSegment::Key("output"),
+                        FieldSegment::Index(index),
+                    ];
+                    let fields = collect_item_texts(item, base, &item_id, index as u64)
+                        .map_err(TerminalError::Text)?;
+                    let texts = self
+                        .text
+                        .resolve_item_texts(fields, &mut self.pending, policy)
+                        .map_err(TerminalError::Text)?;
+                    approvals.texts.extend(texts);
                     self.text
                         .finish_item(&item_id, index as u64, &mut self.pending, policy)
                         .map_err(TerminalError::Text)?;

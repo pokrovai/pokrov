@@ -8,7 +8,7 @@
 use serde_json::{Map, Value};
 
 use super::super::super::NativeOutputPolicy;
-use super::super::remainder::process_frame_remainder;
+use super::super::remainder::{process_frame_remainder, FieldSegment, HeldField};
 use super::super::{
     EventSlot, NativeFrame, NativeStreamFailure, NativeStreamFailureKind, PendingEvents,
 };
@@ -181,11 +181,8 @@ impl NativeTextState {
             .collect();
         for key in unfinished {
             let field = self.remove_field(&key);
-            for slot in field.delta_slots {
-                pending.discard(slot);
-            }
-            if let Some(open) = field.open_slot {
-                pending.discard(open.slot);
+            for frame in field.frames {
+                pending.discard(frame.slot);
             }
         }
     }
@@ -200,11 +197,14 @@ impl NativeTextState {
         if !exists && self.custom_completed.len() >= MAX_COMPLETED_CUSTOM_INPUTS {
             return Err(self.failure(NativeStreamFailureKind::InputLimit));
         }
-        let next_len = raw.len().saturating_add(approved.len());
-        let previous = self
-            .custom_completed
-            .remove(&key)
-            .map_or(0, |completed| completed.retained_len());
+        let key_len = key.item_id.len();
+        let next_len = raw
+            .len()
+            .saturating_add(approved.len())
+            .saturating_add(key_len);
+        let previous = self.custom_completed.remove(&key).map_or(0, |completed| {
+            completed.retained_len().saturating_add(key_len)
+        });
         let adjusted = self.retained_bytes.saturating_sub(previous);
         let next_total = adjusted
             .checked_add(next_len)
@@ -251,13 +251,7 @@ impl NativeTextState {
         pending: &mut PendingEvents,
     ) -> Result<String, NativeStreamFailure> {
         let raw = field.raw.clone();
-        let approved = if policy.enabled {
-            let approved = self.process_complete(&field.raw, policy)?;
-            self.approve_buffered(&field.delta_slots, &approved, pending, policy)?;
-            approved
-        } else {
-            self.finish_disabled(field, pending, policy)?
-        };
+        let approved = self.flush_field(field, pending, policy)?;
         self.put_custom_completed(key.clone(), raw, approved.clone())?;
         Ok(approved)
     }
@@ -269,12 +263,20 @@ impl NativeTextState {
         pending: &mut PendingEvents,
         policy: &NativeOutputPolicy,
     ) -> Result<(), NativeStreamFailure> {
-        let path = ["item", "input"];
+        let held = match approved {
+            Some(text) => vec![HeldField {
+                path: vec![
+                    FieldSegment::Key("item"),
+                    FieldSegment::Key("input"),
+                ],
+                text: text.to_string(),
+            }],
+            None => Vec::new(),
+        };
         let frame = pending
             .frame_mut(slot)
             .map_err(|failure| self.pending_failure(failure))?;
-        let held = approved.map(|text| (&path[..], text.to_string()));
-        process_frame_remainder(frame, held, policy, &mut self.observations)?;
+        process_frame_remainder(frame, &held, policy, &mut self.observations)?;
         pending
             .approve(slot)
             .map_err(|failure| self.pending_failure(failure))

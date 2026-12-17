@@ -111,57 +111,6 @@ async fn codex_stream_standalone_error_event_is_bounded_failure() {
 }
 
 #[tokio::test]
-async fn codex_stream_rechecks_terminal_response() {
-    let metrics = Arc::new(RuntimeMetricsRegistry::default());
-    let delta = event_frame(
-        "response.output_text.delta",
-        json!({"sequence_number": 2, "item_id": "msg_1", "output_index": 0,
-               "content_index": 0, "delta": "safe"}),
-    );
-    let done = event_frame(
-        "response.output_text.done",
-        json!({"sequence_number": 3, "item_id": "msg_1", "output_index": 0,
-               "content_index": 0, "text": "safe"}),
-    );
-    let completed = event_frame(
-        "response.completed",
-        json!({
-            "sequence_number": 4,
-            "response": {
-                "id": "resp_stream_1", "object": "response", "status": "completed",
-                "output": [{
-                    "id": "msg_1", "type": "message", "role": "assistant",
-                    "content": [{"type": "output_text", "text": "block-me"}]
-                }]
-            }
-        }),
-    );
-    let gate = SourceGate::new();
-    let (stream, receiver) = stream_for(
-        vec![created(1), delta, done, completed],
-        Arc::clone(&gate),
-        blocking_policy(),
-        &metrics,
-    );
-    let text = String::from_utf8(collect_body(stream).await).expect("stream is utf-8");
-    assert!(!text.contains("block-me"), "hostile terminal leaked: {text}");
-    let events = delivered_events(text.as_bytes());
-    let types: Vec<&str> = events.iter().filter_map(|value| value["type"].as_str()).collect();
-    assert_eq!(
-        types,
-        vec![
-            "response.created",
-            "response.output_text.delta",
-            "response.output_text.done",
-            "response.failed"
-        ]
-    );
-    assert_eq!(events[3]["response"]["error"]["code"], "policy_blocked");
-    let (_, outcome) = single_event(receiver);
-    assert_eq!(outcome, Some("policy_blocked"));
-}
-
-#[tokio::test]
 async fn codex_stream_provider_terminals_are_distinct() {
     let metrics = Arc::new(RuntimeMetricsRegistry::default());
     let gate = SourceGate::new();
@@ -517,3 +466,6 @@ async fn codex_stream_interleaves_content_and_calls() {
     let (_, outcome) = single_event(receiver);
     assert_eq!(outcome, Some("complete"));
 }
+
+mod terminal_family;
+mod terminal_snapshot;

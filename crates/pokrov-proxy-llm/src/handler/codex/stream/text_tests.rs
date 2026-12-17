@@ -20,8 +20,8 @@ use crate::{
 };
 
 use super::{
-    staging_output_cap, NativeFrame, NativeStreamFailureKind, NativeTextState, PendingEvents,
-    TextKind,
+    staging_output_cap, NativeFrame, NativeStreamFailure, NativeStreamFailureKind,
+    NativeTextState, PendingEvents, TextKind,
 };
 
 fn policy(
@@ -159,6 +159,16 @@ fn ordered_scrub_restore(
     }
 }
 
+fn accept_text(
+    state: &mut NativeTextState,
+    frame: NativeFrame,
+    pending: &mut PendingEvents,
+    policy: &NativeOutputPolicy,
+) -> Result<(), NativeStreamFailure> {
+    let frame_source_bytes = frame.source_bytes();
+    state.accept(frame, frame_source_bytes, pending, policy)
+}
+
 #[test]
 fn codex_text_parses_and_bounds_native_frames() {
     let raw = "\u{feff}: keepalive\r\nevent: response.created\r\nretry: 5\r\ndata: {\"type\":\"response.created\",\r\ndata: \"sequence_number\":1}\r\n\r\n";
@@ -259,9 +269,13 @@ fn codex_text_interleaves_items_and_reasoning() {
         (TextKind::OutputText, "msg_a", 0, 0, "beta"),
     ];
     for (kind, item, output, content, text) in inputs {
-        state
-            .accept(delta_frame(kind, item, output, content, text), &mut pending, &policy)
-            .expect("delta accepted");
+        accept_text(
+            &mut state,
+            delta_frame(kind, item, output, content, text),
+            &mut pending,
+            &policy,
+        )
+        .expect("delta accepted");
     }
     let frames = drain(&mut pending);
     let types: Vec<&str> = frames.iter().map(NativeFrame::event_type).collect();
@@ -300,12 +314,20 @@ fn codex_text_rechecks_full_done_values() {
     let plain = policy(false, None, SecretScrubber::default(), RehydrationMap::new());
     let mut state = NativeTextState::new(64 * 1024);
     let mut pending = PendingEvents::new(64 * 1024);
-    state
-        .accept(delta_frame(TextKind::OutputText, "msg", 0, 0, "safe "), &mut pending, &plain)
-        .unwrap();
-    let failure = state
-        .accept(done_frame(TextKind::OutputText, "msg", 0, 0, json!("safe but different")), &mut pending, &plain)
-        .expect_err("changed done value must fail");
+    accept_text(
+        &mut state,
+        delta_frame(TextKind::OutputText, "msg", 0, 0, "safe "),
+        &mut pending,
+        &plain,
+    )
+    .unwrap();
+    let failure = accept_text(
+        &mut state,
+        done_frame(TextKind::OutputText, "msg", 0, 0, json!("safe but different")),
+        &mut pending,
+        &plain,
+    )
+    .expect_err("changed done value must fail");
     assert_eq!(failure.kind(), NativeStreamFailureKind::InvalidFrame);
     let released = drain(&mut pending);
     assert!(released.iter().all(|frame| !frame.event_type().ends_with(".done")));
@@ -314,13 +336,13 @@ fn codex_text_rechecks_full_done_values() {
 
     let mut state = NativeTextState::new(64 * 1024);
     let mut pending = PendingEvents::new(64 * 1024);
-    let failure = state
-        .accept(
-            done_frame(TextKind::ReasoningText, "msg", 0, 0, json!(42)),
-            &mut pending,
-            &plain,
-        )
-        .expect_err("numeric done value must fail");
+    let failure = accept_text(
+        &mut state,
+        done_frame(TextKind::ReasoningText, "msg", 0, 0, json!(42)),
+        &mut pending,
+        &plain,
+    )
+    .expect_err("numeric done value must fail");
     assert_eq!(failure.kind(), NativeStreamFailureKind::InvalidFrame);
     assert!(pending.is_empty());
 
@@ -329,9 +351,13 @@ fn codex_text_rechecks_full_done_values() {
     let policy = policy(false, None, scrubber.clone(), map.clone());
     let mut state = NativeTextState::new(64 * 1024);
     let mut pending = PendingEvents::new(64 * 1024);
-    state
-        .accept(done_frame(TextKind::OutputText, "msg", 2, 0, json!(raw)), &mut pending, &policy)
-        .unwrap();
+    accept_text(
+        &mut state,
+        done_frame(TextKind::OutputText, "msg", 2, 0, json!(raw)),
+        &mut pending,
+        &policy,
+    )
+    .unwrap();
     let frames = drain(&mut pending);
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0].event_type(), "response.output_text.done");
@@ -341,12 +367,20 @@ fn codex_text_rechecks_full_done_values() {
 
     let mut state = NativeTextState::new(64 * 1024);
     let mut pending = PendingEvents::new(64 * 1024);
-    state
-        .accept(delta_frame(TextKind::OutputText, "msg", 3, 0, &raw), &mut pending, &policy)
-        .unwrap();
-    state
-        .accept(done_frame(TextKind::OutputText, "msg", 3, 0, json!(raw)), &mut pending, &policy)
-        .unwrap();
+    accept_text(
+        &mut state,
+        delta_frame(TextKind::OutputText, "msg", 3, 0, &raw),
+        &mut pending,
+        &policy,
+    )
+    .unwrap();
+    accept_text(
+        &mut state,
+        done_frame(TextKind::OutputText, "msg", 3, 0, json!(raw)),
+        &mut pending,
+        &policy,
+    )
+    .unwrap();
     let frames = drain(&mut pending);
     assert_eq!(frames.len(), 2);
     assert_eq!(delta_text(&frames), expected);
@@ -360,28 +394,32 @@ fn codex_text_preserves_order_and_bounds_pending_state() {
     let policy = policy(false, None, SecretScrubber::default(), map);
     let mut state = NativeTextState::new(64 * 1024);
     let mut pending = PendingEvents::new(64 * 1024);
-    state
-        .accept(
-            delta_frame(TextKind::OutputText, "msg_a", 0, 0, first_half),
-            &mut pending,
-            &policy,
-        )
-        .unwrap();
+    accept_text(
+        &mut state,
+        delta_frame(TextKind::OutputText, "msg_a", 0, 0, first_half),
+        &mut pending,
+        &policy,
+    )
+    .unwrap();
     assert!(drain(&mut pending).is_empty(), "pending field blocks release");
     assert!(pending.retained_bytes() > 0);
     assert!(state.retained_bytes() >= first_half.len());
-    state
-        .accept(delta_frame(TextKind::OutputText, "msg_b", 1, 0, "visible"), &mut pending, &policy)
-        .unwrap();
+    accept_text(
+        &mut state,
+        delta_frame(TextKind::OutputText, "msg_b", 1, 0, "visible"),
+        &mut pending,
+        &policy,
+    )
+    .unwrap();
     assert_eq!(pending.ready_count(), 1);
     assert!(drain(&mut pending).is_empty(), "later ready slot waits for head");
-    state
-        .accept(
-            delta_frame(TextKind::OutputText, "msg_a", 0, 0, second_half),
-            &mut pending,
-            &policy,
-        )
-        .unwrap();
+    accept_text(
+        &mut state,
+        delta_frame(TextKind::OutputText, "msg_a", 0, 0, second_half),
+        &mut pending,
+        &policy,
+    )
+    .unwrap();
     let frames = drain(&mut pending);
     assert_eq!(frames.len(), 3);
     assert_eq!(frames[0].value()["item_id"], "msg_a");
@@ -402,13 +440,13 @@ fn codex_text_preserves_order_and_bounds_pending_state() {
 
     let mut tight_state = NativeTextState::new(32);
     let mut pending = PendingEvents::new(64 * 1024);
-    let failure = tight_state
-        .accept(
-            delta_frame(TextKind::OutputText, "msg", 0, 0, &"y".repeat(100)),
-            &mut pending,
-            &policy,
-        )
-        .expect_err("field overflow rejected");
+    let failure = accept_text(
+        &mut tight_state,
+        delta_frame(TextKind::OutputText, "msg", 0, 0, &"y".repeat(100)),
+        &mut pending,
+        &policy,
+    )
+    .expect_err("field overflow rejected");
     assert_eq!(failure.kind(), NativeStreamFailureKind::InputLimit);
 
     let mut slots = PendingEvents::new(64 * 1024);
@@ -436,12 +474,20 @@ fn codex_text_scrubs_every_secret_split() {
         let policy = policy(false, Some(engine.clone()), scrubber.clone(), map.clone());
         let mut state = NativeTextState::new(64 * 1024);
         let mut pending = PendingEvents::new(64 * 1024);
-        state
-            .accept(delta_frame(TextKind::OutputText, "msg", 0, 0, first), &mut pending, &policy)
-            .expect("first delta");
-        state
-            .accept(delta_frame(TextKind::OutputText, "msg", 0, 0, second), &mut pending, &policy)
-            .expect("second delta");
+        accept_text(
+            &mut state,
+            delta_frame(TextKind::OutputText, "msg", 0, 0, first),
+            &mut pending,
+            &policy,
+        )
+        .expect("first delta");
+        accept_text(
+            &mut state,
+            delta_frame(TextKind::OutputText, "msg", 0, 0, second),
+            &mut pending,
+            &policy,
+        )
+        .expect("second delta");
         state.finish_item("msg", 0, &mut pending, &policy).expect("finish");
         let frames = drain(&mut pending);
         let output = delta_text(&frames);
@@ -458,8 +504,8 @@ fn codex_text_scrubs_every_secret_split() {
     let mut state = NativeTextState::new(64 * 1024);
     let mut pending = PendingEvents::new(64 * 1024);
     let (first, second) = overlap.split_at(overlap.len() / 2);
-    state.accept(delta_frame(TextKind::OutputText, "msg", 0, 0, first), &mut pending, &marker_policy).unwrap();
-    state.accept(delta_frame(TextKind::OutputText, "msg", 0, 0, second), &mut pending, &marker_policy).unwrap();
+    accept_text(&mut state, delta_frame(TextKind::OutputText, "msg", 0, 0, first), &mut pending, &marker_policy).unwrap();
+    accept_text(&mut state, delta_frame(TextKind::OutputText, "msg", 0, 0, second), &mut pending, &marker_policy).unwrap();
     state.finish_item("msg", 0, &mut pending, &marker_policy).unwrap();
     let output = delta_text(&drain(&mut pending));
     assert_eq!(output, overlap_expected);
@@ -473,67 +519,9 @@ fn codex_text_scrubs_every_secret_split() {
     let mut pending = PendingEvents::new(64 * 1024);
     let expected = escaped.value()["delta"].as_str().unwrap().to_string();
     assert_eq!(expected, "café 🙂");
-    state.accept(escaped, &mut pending, &escaped_policy).unwrap();
+    accept_text(&mut state, escaped, &mut pending, &escaped_policy).unwrap();
     state.finish_item("msg", 0, &mut pending, &escaped_policy).unwrap();
     assert_eq!(delta_text(&drain(&mut pending)), expected);
 }
 
-#[test]
-fn codex_text_holds_unproven_policy_context() {
-    let engine = rule_engine(
-        vec![custom_rule("custom.block", "HIDDEN-[0-9]+", PolicyAction::Block, None)],
-        None,
-    );
-    let block_policy =
-        policy(true, Some(engine.clone()), SecretScrubber::default(), RehydrationMap::new());
-    let mut state = NativeTextState::new(64 * 1024);
-    let mut pending = PendingEvents::new(64 * 1024);
-    state
-        .accept(delta_frame(TextKind::OutputText, "msg", 0, 0, "safe HID"), &mut pending, &block_policy)
-        .unwrap();
-    assert!(drain(&mut pending).is_empty(), "unproven policy prefix held");
-    assert!(!pending.drain_ready().iter().any(|frame| frame.event_type().ends_with(".delta")));
-    let full = "safe HIDDEN-42 danger";
-    state
-        .accept(delta_frame(TextKind::OutputText, "msg", 0, 0, "DEN-42 danger"), &mut pending, &block_policy)
-        .unwrap();
-    assert!(pending.ready_count() == 0);
-    let failure = state
-        .accept(done_frame(TextKind::OutputText, "msg", 0, 0, json!(full)), &mut pending, &block_policy)
-        .expect_err("cross-delta block must fail");
-    assert_eq!(failure.kind(), NativeStreamFailureKind::PolicyBlocked);
-    assert_eq!(failure.observations().final_action, PolicyAction::Block);
-    assert!(failure.observations().rule_hits_total >= 1);
-    assert!(drain(&mut pending).is_empty(), "blocked field released nothing");
-
-    let allow_policy = policy(true, Some(engine), SecretScrubber::default(), RehydrationMap::new());
-    let mut state = NativeTextState::new(64 * 1024);
-    let mut pending = PendingEvents::new(64 * 1024);
-    state
-        .accept(delta_frame(TextKind::OutputText, "msg", 0, 0, "safe "), &mut pending, &allow_policy)
-        .unwrap();
-    state
-        .accept(delta_frame(TextKind::OutputText, "msg", 0, 0, "text"), &mut pending, &allow_policy)
-        .unwrap();
-    assert!(drain(&mut pending).is_empty(), "enabled policy holds until completion");
-    state
-        .accept(done_frame(TextKind::OutputText, "msg", 0, 0, json!("safe text")), &mut pending, &allow_policy)
-        .unwrap();
-    let frames = drain(&mut pending);
-    assert_eq!(frames.len(), 3);
-    assert_eq!(delta_text(&frames), "safe text");
-    assert_eq!(frames[2].value()["text"], "safe text");
-
-    let mut state = NativeTextState::new(64 * 1024);
-    let mut pending = PendingEvents::new(64 * 1024);
-    state
-        .accept(delta_frame(TextKind::OutputText, "msg", 1, 0, "safe "), &mut pending, &allow_policy)
-        .unwrap();
-    state
-        .accept(delta_frame(TextKind::OutputText, "msg", 1, 0, "text"), &mut pending, &allow_policy)
-        .unwrap();
-    state.finish_item("msg", 1, &mut pending, &allow_policy).unwrap();
-    let frames = drain(&mut pending);
-    assert_eq!(frames.len(), 2);
-    assert_eq!(delta_text(&frames), "safe text");
-}
+mod streaming;

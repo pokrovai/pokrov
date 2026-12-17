@@ -11,6 +11,8 @@ use pokrov_core::{
     types::PolicyAction,
 };
 
+use super::NativeOutputFailureCause;
+
 mod arguments;
 mod driver;
 mod frame;
@@ -81,6 +83,27 @@ pub(crate) enum NativeStreamFailureKind {
     InputLimit,
     EvaluationFailed,
     TransportFailed,
+}
+
+/// Maps a bounded native output failure cause to its stream failure class.
+pub(crate) fn output_failure_kind(cause: NativeOutputFailureCause) -> NativeStreamFailureKind {
+    match cause {
+        NativeOutputFailureCause::PolicyBlocked
+        | NativeOutputFailureCause::PolicyStructuralConflict => {
+            NativeStreamFailureKind::PolicyBlocked
+        }
+        NativeOutputFailureCause::CredentialStructuralConflict => {
+            NativeStreamFailureKind::ProviderFailed
+        }
+        NativeOutputFailureCause::RestorationBudgetExceeded => {
+            NativeStreamFailureKind::InputLimit
+        }
+        NativeOutputFailureCause::OutputBudgetExceeded
+        | NativeOutputFailureCause::EvaluationFailed => {
+            NativeStreamFailureKind::EvaluationFailed
+        }
+        NativeOutputFailureCause::MalformedContent => NativeStreamFailureKind::InvalidFrame,
+    }
 }
 
 /// Bounded native stream failure with safe aggregate observations.

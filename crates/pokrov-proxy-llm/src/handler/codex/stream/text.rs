@@ -1,11 +1,10 @@
 //! Independent per-field native text and reasoning processing.
 //!
-//! Each field identity owns its own credential and restoration carry. With
-//! output policy disabled, safe prefixes are released as soon as possible.
-//! With output policy enabled, the complete logical field is accumulated and
-//! evaluated once at text, part or item completion.
+//! Each field identity owns its own credential, policy and restoration carry.
+//! Both policy modes release safe prefixes as soon as possible; enabled policy
+//! evaluates each source frame's scrubbed text with the live per-frame policy shape.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, VecDeque};
 
 use serde_json::Value;
 
@@ -15,12 +14,16 @@ use super::{
     NativeStreamObservations, PendingEvents,
 };
 
+mod completed;
 mod custom;
 mod kind;
 mod processing;
 mod rewrite;
+mod snapshot;
 
+use self::completed::CompletedText;
 use self::custom::{CustomBinding, CustomCompleted};
+pub(crate) use self::snapshot::collect_item_texts;
 pub(crate) use kind::TextKind;
 
 const MAX_TEXT_FIELDS: usize = 128;
@@ -36,9 +39,13 @@ pub(crate) struct TextKey {
     pub(crate) kind: TextKind,
 }
 
-struct OpenSlot {
+struct PendingFrame {
     slot: EventSlot,
-    approved: String,
+    scrubbed: String,
+    raw_held: usize,
+    source_bytes: usize,
+    policy_done: bool,
+    piece: String,
 }
 
 #[derive(Default)]
@@ -46,18 +53,26 @@ struct TextField {
     raw: String,
     approved: String,
     raw_carry: String,
-    scrubbed_carry: String,
-    open_slot: Option<OpenSlot>,
-    delta_slots: Vec<EventSlot>,
+    frames: VecDeque<PendingFrame>,
+    restore_carry: String,
 }
 
 impl TextField {
     fn retained_len(&self) -> usize {
+        let frame_bytes = self
+            .frames
+            .iter()
+            .map(|frame| frame.scrubbed.len().saturating_add(frame.piece.len()))
+            .fold(0usize, usize::saturating_add);
+        let frames = self
+            .frames
+            .len()
+            .saturating_mul(std::mem::size_of::<PendingFrame>())
+            .saturating_add(frame_bytes);
         self.raw.len().saturating_add(self.approved.len())
             .saturating_add(self.raw_carry.len())
-            .saturating_add(self.scrubbed_carry.len())
-            .saturating_add(self.open_slot.as_ref().map_or(0, |open| open.approved.len()))
-            .saturating_add(self.delta_slots.len() * std::mem::size_of::<EventSlot>())
+            .saturating_add(frames)
+            .saturating_add(self.restore_carry.len())
     }
 }
 
@@ -66,7 +81,7 @@ pub(crate) struct NativeTextState {
     max_retained_bytes: usize,
     retained_bytes: usize,
     fields: BTreeMap<TextKey, TextField>,
-    completed: BTreeSet<TextKey>,
+    completed: BTreeMap<TextKey, CompletedText>,
     custom_completed: BTreeMap<TextKey, CustomCompleted>,
     custom_bindings: BTreeMap<TextKey, CustomBinding>,
     item_outputs: BTreeMap<String, u64>,
@@ -80,7 +95,7 @@ impl NativeTextState {
             max_retained_bytes,
             retained_bytes: 0,
             fields: BTreeMap::new(),
-            completed: BTreeSet::new(),
+            completed: BTreeMap::new(),
             custom_completed: BTreeMap::new(),
             custom_bindings: BTreeMap::new(),
             item_outputs: BTreeMap::new(),
@@ -93,6 +108,7 @@ impl NativeTextState {
     pub(crate) fn accept(
         &mut self,
         frame: NativeFrame,
+        frame_source_bytes: usize,
         pending: &mut PendingEvents,
         policy: &NativeOutputPolicy,
     ) -> Result<(), NativeStreamFailure> {
@@ -108,7 +124,7 @@ impl NativeTextState {
             .map(str::to_string)
             .ok_or_else(|| self.failure(NativeStreamFailureKind::InvalidFrame))?;
         if !done
-            && (self.completed.contains(&key) || self.custom_completed.contains_key(&key))
+            && (self.completed.contains_key(&key) || self.custom_completed.contains_key(&key))
         {
             return Err(self.failure(NativeStreamFailureKind::InvalidFrame));
         }
@@ -118,7 +134,7 @@ impl NativeTextState {
         if done {
             self.accept_done(key, kind, text, slot, pending, policy)
         } else {
-            self.accept_delta(key, text, slot, pending, policy)
+            self.accept_delta(key, text, slot, frame_source_bytes, pending, policy)
         }
     }
 
@@ -142,13 +158,8 @@ impl NativeTextState {
             .collect();
         for key in keys {
             let field = self.remove_field(&key);
-            if policy.enabled {
-                let approved = self.process_complete(&field.raw, policy)?;
-                self.approve_buffered(&field.delta_slots, &approved, pending, policy)?;
-            } else {
-                self.finish_disabled(field, pending, policy)?;
-            }
-            self.mark_completed(key)?;
+            let (raw, approved) = self.flush_field_owned(field, pending, policy)?;
+            self.put_completed(key, raw, approved)?;
         }
         Ok(())
     }
@@ -174,24 +185,22 @@ impl NativeTextState {
         let slot = pending
             .push(frame)
             .map_err(|failure| self.pending_failure(failure))?;
-        if self.fields.contains_key(&key) {
+        let approved = if self.fields.contains_key(&key) {
             let field = self.remove_field(&key);
             if field.raw != text {
                 return Err(self.failure(NativeStreamFailureKind::InvalidFrame));
             }
-            if policy.enabled {
-                let approved = self.process_complete(&field.raw, policy)?;
-                self.approve_buffered(&field.delta_slots, &approved, pending, policy)?;
-                self.rewrite_part(slot, kind, approved, pending, policy)?;
-            } else {
-                let full = self.finish_disabled(field, pending, policy)?;
-                self.rewrite_part(slot, kind, full, pending, policy)?;
-            }
+            let (raw, approved) = self.flush_field_owned(field, pending, policy)?;
+            self.put_completed(key.clone(), raw, approved.clone())?;
+            approved
+        } else if let Some(approved) = self.completed_approved(&key, &text)? {
+            approved
         } else {
             let approved = self.process_complete(&text, policy)?;
-            self.rewrite_part(slot, kind, approved, pending, policy)?;
-        }
-        self.mark_completed(key)
+            self.put_completed(key.clone(), text, approved.clone())?;
+            approved
+        };
+        self.rewrite_part(slot, kind, approved, pending, policy)
     }
 
     pub(crate) fn observations(&self) -> NativeStreamObservations {
@@ -208,37 +217,35 @@ impl NativeTextState {
         key: TextKey,
         text: String,
         slot: EventSlot,
+        source_bytes: usize,
         pending: &mut PendingEvents,
         policy: &NativeOutputPolicy,
     ) -> Result<(), NativeStreamFailure> {
         let mut field = self.take_or_default_field(&key)?;
-        if policy.enabled {
-            if field.raw.len().checked_add(text.len()).is_none_or(|len| len > self.max_retained_bytes)
-            {
-                return Err(self.failure(NativeStreamFailureKind::InputLimit));
-            }
-            field.raw.push_str(&text);
-            field.delta_slots.push(slot);
-            return self.insert_field(key, field);
-        }
-        if let Some(open) = field.open_slot.take() {
-            field.approved.push_str(&open.approved);
-            self.rewrite_delta(open.slot, open.approved, pending, policy)?;
+        if field.frames.len() == 1
+            && field.frames.front().is_some_and(|frame| frame.policy_done)
+        {
+            let frame = field.frames.pop_front().expect("sole frame exists");
+            field.approved.push_str(&frame.piece);
+            self.rewrite_delta(frame.slot, frame.piece, pending, policy)?;
         }
         if field.raw.len().checked_add(text.len()).is_none_or(|len| len > self.max_retained_bytes)
             || field.raw_carry.len().checked_add(text.len()).is_none_or(|len| len > self.max_retained_bytes)
         {
             return Err(self.failure(NativeStreamFailureKind::InputLimit));
         }
+        let raw_held = text.len();
         field.raw.push_str(&text);
         field.raw_carry.push_str(&text);
-        let approved = self.stream_disabled(&mut field, policy)?;
-        if field.raw_carry.is_empty() && field.scrubbed_carry.is_empty() {
-            field.approved.push_str(&approved);
-            self.rewrite_delta(slot, approved, pending, policy)?;
-        } else {
-            field.open_slot = Some(OpenSlot { slot, approved });
-        }
+        field.frames.push_back(PendingFrame {
+            slot,
+            scrubbed: String::new(),
+            raw_held,
+            source_bytes,
+            policy_done: false,
+            piece: String::new(),
+        });
+        self.stream_piece(&mut field, pending, policy)?;
         self.insert_field(key, field)
     }
 
@@ -256,59 +263,33 @@ impl NativeTextState {
             if field.raw != text {
                 return Err(self.failure(NativeStreamFailureKind::InvalidFrame));
             }
-            let (raw, approved) = if policy.enabled {
-                let approved = self.process_complete(&field.raw, policy)?;
-                self.approve_buffered(&field.delta_slots, &approved, pending, policy)?;
-                (field.raw, approved)
-            } else {
-                let raw = field.raw.clone();
-                let full = self.finish_disabled(field, pending, policy)?;
-                (raw, full)
-            };
+            let (raw, approved) = self.flush_field_owned(field, pending, policy)?;
             if kind == TextKind::CustomToolInput {
                 self.put_custom_completed(key.clone(), raw, approved.clone())?;
+            } else {
+                self.put_completed(key.clone(), raw, approved.clone())?;
             }
             self.rewrite_done(slot, kind, approved, pending, policy)?;
-        } else if kind == TextKind::CustomToolInput
-            && self.custom_completed.contains_key(&key)
-        {
-            let approved = match self.custom_completed.get(&key) {
-                Some(completed) if completed.raw == text => completed.approved.clone(),
-                _ => return Err(self.failure(NativeStreamFailureKind::InvalidFrame)),
+        } else if kind == TextKind::CustomToolInput {
+            let approved = if let Some(completed) = self.custom_completed.get(&key) {
+                if completed.raw != text {
+                    return Err(self.failure(NativeStreamFailureKind::InvalidFrame));
+                }
+                completed.approved.clone()
+            } else {
+                let approved = self.process_complete(&text, policy)?;
+                self.put_custom_completed(key.clone(), text, approved.clone())?;
+                approved
             };
+            self.rewrite_done(slot, kind, approved, pending, policy)?;
+        } else if let Some(approved) = self.completed_approved(&key, &text)? {
             self.rewrite_done(slot, kind, approved, pending, policy)?;
         } else {
             let approved = self.process_complete(&text, policy)?;
-            if kind == TextKind::CustomToolInput {
-                self.put_custom_completed(key.clone(), text, approved.clone())?;
-            }
+            self.put_completed(key.clone(), text, approved.clone())?;
             self.rewrite_done(slot, kind, approved, pending, policy)?;
         }
-        if kind == TextKind::CustomToolInput {
-            Ok(())
-        } else {
-            self.mark_completed(key)
-        }
-    }
-
-    fn finish_disabled(
-        &mut self,
-        mut field: TextField,
-        pending: &mut PendingEvents,
-        policy: &NativeOutputPolicy,
-    ) -> Result<String, NativeStreamFailure> {
-        let flushed = Self::flush_disabled(&mut field, policy, &mut self.observations)?;
-        let mut full = field.approved;
-        if let Some(open) = field.open_slot.take() {
-            full.push_str(&open.approved);
-            let mut slot_text = open.approved;
-            slot_text.push_str(&flushed);
-            full.push_str(&flushed);
-            self.rewrite_delta(open.slot, slot_text, pending, policy)?;
-        } else if !flushed.is_empty() {
-            return Err(self.failure(NativeStreamFailureKind::InvalidFrame));
-        }
-        Ok(full)
+        Ok(())
     }
 
     fn extract_key(
@@ -341,7 +322,7 @@ impl NativeTextState {
         Ok(TextKey { item_id, output_index, content_index, kind })
     }
 
-    fn bind_identity(
+    pub(super) fn bind_identity(
         &mut self,
         item_id: &str,
         output_index: u64,
@@ -400,17 +381,6 @@ impl NativeTextState {
         }
         self.retained_bytes = next;
         self.fields.insert(key, field);
-        Ok(())
-    }
-
-    fn mark_completed(&mut self, key: TextKey) -> Result<(), NativeStreamFailure> {
-        if self.completed.contains(&key) {
-            return Ok(());
-        }
-        if self.completed.len() >= MAX_COMPLETED_TEXT_FIELDS {
-            return Err(self.failure(NativeStreamFailureKind::InputLimit));
-        }
-        self.completed.insert(key);
         Ok(())
     }
 

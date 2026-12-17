@@ -259,9 +259,7 @@ async fn codex_custom_restores_split_marker_across_representations() {
 }
 
 #[tokio::test]
-async fn codex_custom_blocks_cross_delta_content_once() {
-    let metrics = Arc::new(RuntimeMetricsRegistry::default());
-    let gate = SourceGate::new();
+async fn codex_custom_blocks_within_frame_content_once() {
     let engine = rule_engine(
         vec![custom_rule(
             "custom.block",
@@ -271,40 +269,77 @@ async fn codex_custom_blocks_cross_delta_content_once() {
         )],
         None,
     );
+    let metrics = Arc::new(RuntimeMetricsRegistry::default());
+    let gate = SourceGate::new();
+    let item = custom_item("ctc_1", "call_custom", "exec", "safe BLOCK_ME");
     let chunks = vec![
         created(1),
         custom_added(2, 0, "ctc_1", ""),
         custom_delta(3, 0, "ctc_1", "safe BL"),
         custom_delta(4, 0, "ctc_1", "OCK_ME"),
         custom_done(5, 0, "ctc_1", "safe BLOCK_ME"),
+        custom_item_done(6, 0, "ctc_1", "call_custom", "exec", "safe BLOCK_ME"),
+        completed(7, json!([item])),
     ];
     let output_policy = custom_policy(
         true,
-        Some(engine),
+        Some(engine.clone()),
         SecretScrubber::default(),
         RehydrationMap::new(),
     );
     let (stream, receiver) = stream_for(chunks, gate, output_policy, &metrics);
     let body = String::from_utf8(collect_body(stream).await).expect("stream is utf-8");
     let events = delivered_events(body.as_bytes());
+    assert_eq!(delta_text(&events, "ctc_1"), "safe BLOCK_ME");
+    let done = events
+        .iter()
+        .find(|event| event["type"] == "response.custom_tool_call_input.done")
+        .expect("done event");
+    assert_eq!(done["input"], "safe BLOCK_ME");
+    assert_eq!(events.last().map(|event| event["type"].as_str()), Some(Some("response.completed")));
+    let (_, outcome) = single_event(receiver);
+    assert_eq!(outcome, Some("complete"));
+
+    let block_metrics = Arc::new(RuntimeMetricsRegistry::default());
+    let block_gate = SourceGate::new();
+    let block_chunks = vec![
+        created(1),
+        custom_added(2, 0, "ctc_1", ""),
+        custom_delta(3, 0, "ctc_1", "safe BLOCK_ME"),
+        custom_done(4, 0, "ctc_1", "safe BLOCK_ME"),
+    ];
+    let block_policy = custom_policy(
+        true,
+        Some(engine),
+        SecretScrubber::default(),
+        RehydrationMap::new(),
+    );
+    let (block_stream, block_receiver) =
+        stream_for(block_chunks, block_gate, block_policy, &block_metrics);
+    let block_body =
+        String::from_utf8(collect_body(block_stream).await).expect("stream is utf-8");
+    let block_events = delivered_events(block_body.as_bytes());
     assert_eq!(
-        event_types(&events),
+        event_types(&block_events),
         vec![
             "response.created",
             "response.output_item.added",
             "response.failed",
         ]
     );
-    assert_eq!(events[2]["response"]["status"], "failed");
-    assert_eq!(events[2]["response"]["error"]["code"], "policy_blocked");
-    assert_eq!(events[2]["response"]["error"]["message"], "Stream output blocked by policy.");
+    assert_eq!(block_events[2]["response"]["status"], "failed");
+    assert_eq!(block_events[2]["response"]["error"]["code"], "policy_blocked");
     assert_eq!(
-        events.iter().filter(|event| event["type"] == "response.failed").count(),
+        block_events[2]["response"]["error"]["message"],
+        "Stream output blocked by policy."
+    );
+    assert_eq!(
+        block_events.iter().filter(|event| event["type"] == "response.failed").count(),
         1
     );
-    assert!(!body.contains("BLOCK_ME"));
-    assert!(!body.contains("safe"));
-    let (_, outcome) = single_event(receiver);
+    assert!(!block_body.contains("BLOCK_ME"));
+    assert!(!block_body.contains("safe"));
+    let (_, outcome) = single_event(block_receiver);
     assert_eq!(outcome, Some("policy_blocked"));
 }
 

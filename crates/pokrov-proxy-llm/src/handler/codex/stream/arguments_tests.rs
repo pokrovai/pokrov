@@ -547,3 +547,4 @@ fn codex_arguments_reject_conflicts_and_overflow() {
         .expect_err("call count overflow");
     assert_eq!(failure.kind(), NativeStreamFailureKind::InputLimit);
 }
+mod budget;

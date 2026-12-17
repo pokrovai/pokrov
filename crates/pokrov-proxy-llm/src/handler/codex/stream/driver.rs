@@ -25,6 +25,8 @@ use super::terminal::{
     output_failure_terminal, reinsert_approved_arguments, reinsert_approved_custom_inputs,
     NativeTerminal, ObservationTracker, TerminalIdentity,
 };
+use super::remainder::{put_held_fields, take_held_fields, FieldSegment, HeldField};
+use super::text::collect_item_texts;
 use super::{
     staging_output_cap, NativeArguments, NativeFrame, NativeStreamFailure,
     NativeStreamObservations, NativeTextState, PendingEvents, TextKind,
@@ -35,6 +37,7 @@ mod terminal;
 use support::{
     is_text_event, item_identity, ApproveError, FailureSource, TerminalError,
 };
+use terminal::{item_family, item_identity_ref};
 
 struct DriverState {
     reader: Option<FrameReader>,
@@ -55,6 +58,14 @@ struct EvalState {
     terminal: Option<EvalTerminal>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ItemFamily {
+    Text,
+    FunctionCall,
+    CustomToolCall,
+    Other,
+}
+
 enum EvalTerminal {
     Local(NativeTerminal),
     Provider(NativeTerminal),
@@ -64,6 +75,7 @@ enum EvalTerminal {
 struct TerminalApprovals {
     arguments: Vec<(usize, String)>,
     custom_inputs: Vec<(usize, String)>,
+    texts: Vec<HeldField>,
 }
 
 impl Drop for DriverState {
@@ -172,12 +184,35 @@ impl EvalState {
         }
         match event_type.as_str() {
             "response.output_item.added" | "response.output_item.done" => {
+                let done = event_type == "response.output_item.done";
                 let item_type = frame
                     .value()
                     .get("item")
                     .and_then(|item| item.get("type"))
                     .and_then(Value::as_str);
-                let done = event_type == "response.output_item.done";
+                if done || item_type == Some("function_call") {
+                    let Some((item_id, output_index)) = item_identity_ref(&frame) else {
+                        self.fail_stream(
+                            NativeStreamFailure::invalid_frame(),
+                            FailureSource::Driver,
+                        );
+                        return;
+                    };
+                    let Some(item) = frame.value().get("item") else {
+                        self.fail_stream(
+                            NativeStreamFailure::invalid_frame(),
+                            FailureSource::Driver,
+                        );
+                        return;
+                    };
+                    if let Err(failure) =
+                        self.text
+                            .bind_item_identity(item_id, output_index, item_family(item))
+                    {
+                        self.fail_stream(failure, FailureSource::Text);
+                        return;
+                    }
+                }
                 match item_type {
                     Some("function_call") => self.accept_arguments(frame),
                     Some("custom_tool_call") => self.accept_custom_item(frame, done),
@@ -198,7 +233,7 @@ impl EvalState {
             other if other.ends_with(".delta") => {
                 self.fail_stream(NativeStreamFailure::invalid_frame(), FailureSource::Driver);
             }
-            _ => self.accept_complete(frame, budget),
+            _ => self.accept_complete(frame, budget, Vec::new()),
         }
     }
 
@@ -211,7 +246,7 @@ impl EvalState {
         let Some(kind) = part_type
             .and_then(|part_type| TextKind::part_event_kind(frame.event_type(), part_type))
         else {
-            self.accept_complete(frame, budget);
+            self.accept_complete(frame, budget, Vec::new());
             return;
         };
         let Some(policy) = self.policy.as_ref() else {
@@ -229,7 +264,8 @@ impl EvalState {
             self.fail_stream(NativeStreamFailure::invalid_frame(), FailureSource::Driver);
             return;
         };
-        match self.text.accept(frame, &mut self.pending, policy) {
+        let frame_source_bytes = frame.source_bytes();
+        match self.text.accept(frame, frame_source_bytes, &mut self.pending, policy) {
             Ok(()) => self.commit_approved(),
             Err(failure) => self.fail_stream(failure, FailureSource::Text),
         }
@@ -268,10 +304,44 @@ impl EvalState {
             self.fail_stream(NativeStreamFailure::invalid_frame(), FailureSource::Driver);
             return;
         };
+        let mut texts = Vec::new();
         if done {
+            let Some(item) = frame.value().get("item") else {
+                self.fail_stream(NativeStreamFailure::invalid_frame(), FailureSource::Driver);
+                return;
+            };
+            if let Err(failure) =
+                self.text
+                    .bind_item_identity(&item_id, output_index, item_family(item))
+            {
+                self.fail_stream(failure, FailureSource::Text);
+                return;
+            }
             let Some(policy) = self.policy.as_ref() else {
                 self.fail_stream(NativeStreamFailure::invalid_frame(), FailureSource::Driver);
                 return;
+            };
+            let fields = match collect_item_texts(
+                item,
+                vec![FieldSegment::Key("item")],
+                &item_id,
+                output_index,
+            ) {
+                Ok(fields) => fields,
+                Err(failure) => {
+                    self.fail_stream(failure, FailureSource::Text);
+                    return;
+                }
+            };
+            texts = match self
+                .text
+                .resolve_item_texts(fields, &mut self.pending, policy)
+            {
+                Ok(texts) => texts,
+                Err(failure) => {
+                    self.fail_stream(failure, FailureSource::Text);
+                    return;
+                }
             };
             if let Err(failure) =
                 self.text
@@ -281,7 +351,7 @@ impl EvalState {
                 return;
             }
         }
-        self.accept_complete(frame, budget);
+        self.accept_complete(frame, budget, texts);
     }
 
     fn accept_error_event(&mut self) {
@@ -289,8 +359,8 @@ impl EvalState {
         self.finish_local(NativeTerminal::ProviderFailed);
     }
 
-    fn accept_complete(&mut self, frame: NativeFrame, budget: usize) {
-        match self.approve_complete(frame, budget) {
+    fn accept_complete(&mut self, frame: NativeFrame, budget: usize, held: Vec<HeldField>) {
+        match self.approve_complete(frame, budget, held) {
             Ok(()) => self.commit_approved(),
             Err(ApproveError::Output(failure)) => self.fail_output(failure),
             Err(ApproveError::Stream(failure)) => {
@@ -303,16 +373,25 @@ impl EvalState {
         &mut self,
         mut frame: NativeFrame,
         budget: usize,
+        held: Vec<HeldField>,
     ) -> Result<(), ApproveError> {
         let policy = self
             .policy
             .as_ref()
             .ok_or_else(|| ApproveError::Stream(NativeStreamFailure::invalid_frame()))?;
-        let value = std::mem::replace(frame.value_mut(), Value::Null);
+        let mut value = std::mem::replace(frame.value_mut(), Value::Null);
+        if !held.is_empty() {
+            take_held_fields(&mut value, &held)
+                .map_err(|_| ApproveError::Stream(NativeStreamFailure::invalid_frame()))?;
+        }
         let approved = policy
             .process_value(value, Some(budget))
             .map_err(ApproveError::Output)?;
-        let ApprovedNativeValue { value, final_action, rule_hits_total, restoration } = approved;
+        let ApprovedNativeValue { mut value, final_action, rule_hits_total, restoration } = approved;
+        if !held.is_empty() {
+            put_held_fields(&mut value, &held)
+                .map_err(|_| ApproveError::Stream(NativeStreamFailure::invalid_frame()))?;
+        }
         frame.set_value(value).map_err(ApproveError::Stream)?;
         let slot = self.pending.push(frame).map_err(ApproveError::Stream)?;
         self.pending.approve(slot).map_err(ApproveError::Stream)?;
@@ -342,12 +421,16 @@ impl EvalState {
                 return;
             }
         };
+        let mut value = std::mem::replace(frame.value_mut(), Value::Null);
+        if take_held_fields(&mut value, &approvals.texts).is_err() {
+            self.fail_stream(NativeStreamFailure::invalid_frame(), FailureSource::Driver);
+            return;
+        }
         let (mut value, final_action, hits, restoration) = {
             let Some(policy) = self.policy.as_ref() else {
                 self.fail_stream(NativeStreamFailure::invalid_frame(), FailureSource::Driver);
                 return;
             };
-            let value = std::mem::replace(frame.value_mut(), Value::Null);
             match policy.process_value(value, Some(budget)) {
                 Ok(ApprovedNativeValue {
                     value,
@@ -361,7 +444,8 @@ impl EvalState {
                 }
             }
         };
-        if reinsert_approved_arguments(&mut value, &approvals.arguments).is_err()
+        if put_held_fields(&mut value, &approvals.texts).is_err()
+            || reinsert_approved_arguments(&mut value, &approvals.arguments).is_err()
             || reinsert_approved_custom_inputs(&mut value, &approvals.custom_inputs).is_err()
         {
             self.fail_stream(NativeStreamFailure::invalid_frame(), FailureSource::Driver);

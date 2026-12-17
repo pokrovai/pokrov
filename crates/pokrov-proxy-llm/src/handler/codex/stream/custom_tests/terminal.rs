@@ -117,10 +117,12 @@ async fn codex_custom_unsuccessful_terminal_discards_unfinished_input() {
         vec![
             "response.created",
             "response.output_item.added",
+            "response.custom_tool_call_input.delta",
             "response.incomplete",
         ]
     );
-    assert!(events[2]["response"]["output"][0].get("input").is_none());
+    assert_eq!(events[2]["delta"], "partial");
+    assert!(events[3]["response"]["output"][0].get("input").is_none());
     let (_, outcome) = single_event(receiver);
     assert_eq!(outcome, Some("provider_incomplete"));
 

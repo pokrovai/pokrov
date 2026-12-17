@@ -498,3 +498,5 @@ async fn codex_stream_cancellation_drops_source_once() {
     let (_, outcome) = single_event(receiver);
     assert_eq!(outcome, Some("client_dropped"));
 }
+
+mod live_streaming;

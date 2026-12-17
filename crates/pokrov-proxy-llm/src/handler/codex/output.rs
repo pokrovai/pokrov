@@ -43,6 +43,13 @@ pub(crate) struct ApprovedNativeValue {
     pub(crate) restoration: RehydrateReport,
 }
 
+/// Approved text piece from one live per-frame policy evaluation.
+pub(crate) struct ApprovedTextPiece {
+    pub(crate) text: String,
+    pub(crate) final_action: PolicyAction,
+    pub(crate) rule_hits_total: u32,
+}
+
 /// Bounded failure classification for unsafe native output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NativeOutputFailureCause {
@@ -110,6 +117,80 @@ impl NativeOutputPolicy {
         output_budget: Option<usize>,
     ) -> Result<ApprovedNativeValue, NativeOutputFailure> {
         self.process_inner(value, output_budget, false)
+    }
+
+    /// Evaluates one already-scrubbed text piece with the live per-frame
+    /// policy shape. No structural capture, argument decoding or restoration:
+    /// scrub and restoration are owned by the streaming caller.
+    pub(crate) fn evaluate_text_piece(
+        &self,
+        text: &str,
+        output_budget: Option<usize>,
+    ) -> Result<ApprovedTextPiece, NativeOutputFailure> {
+        let request = EvaluateRequest {
+            request_id: self.request_id.clone(),
+            profile_id: self.profile_id.clone(),
+            mode: EvaluationMode::Enforce,
+            payload: Value::String(text.to_string()),
+            path_class: PathClass::Llm,
+            effective_language: "en".to_string(),
+            entity_scope_filters: Vec::new(),
+            recognizer_family_filters: Vec::new(),
+            allowlist_additions: Vec::new(),
+        };
+        let evaluated = match output_budget {
+            Some(max_output_bytes) => match self
+                .evaluator
+                .evaluate_with_output_budget(request, max_output_bytes)
+            {
+                Ok(result) => result,
+                Err(EvaluateWithBudgetError::OutputBudgetExceeded) => {
+                    return Err(NativeOutputFailure::new(
+                        NativeOutputFailureCause::OutputBudgetExceeded,
+                        PolicyAction::Allow,
+                        0,
+                    ));
+                }
+                Err(EvaluateWithBudgetError::Evaluation(_)) => {
+                    return Err(NativeOutputFailure::new(
+                        NativeOutputFailureCause::EvaluationFailed,
+                        PolicyAction::Allow,
+                        0,
+                    ));
+                }
+            },
+            None => self.evaluator.evaluate(request).map_err(|_| {
+                NativeOutputFailure::new(
+                    NativeOutputFailureCause::EvaluationFailed,
+                    PolicyAction::Allow,
+                    0,
+                )
+            })?,
+        };
+        let final_action = evaluated.decision.final_action;
+        let rule_hits_total = evaluated.decision.rule_hits_total;
+        if evaluated.transform.blocked || final_action == PolicyAction::Block {
+            return Err(NativeOutputFailure::new(
+                NativeOutputFailureCause::PolicyBlocked,
+                final_action,
+                rule_hits_total,
+            ));
+        }
+        let Some(sanitized) = evaluated.transform.sanitized_payload else {
+            return Err(NativeOutputFailure::new(
+                NativeOutputFailureCause::EvaluationFailed,
+                final_action,
+                rule_hits_total,
+            ));
+        };
+        let Value::String(text) = sanitized else {
+            return Err(NativeOutputFailure::new(
+                NativeOutputFailureCause::EvaluationFailed,
+                final_action,
+                rule_hits_total,
+            ));
+        };
+        Ok(ApprovedTextPiece { text, final_action, rule_hits_total })
     }
 
     fn process_inner(

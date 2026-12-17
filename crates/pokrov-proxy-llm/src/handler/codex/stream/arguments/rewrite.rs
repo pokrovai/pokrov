@@ -2,7 +2,8 @@
 
 use super::super::super::NativeOutputPolicy;
 use super::super::{
-    remainder::process_frame_remainder, EventSlot, NativeStreamFailure, PendingEvents,
+    remainder::{process_frame_remainder, FieldSegment, HeldField}, staging_output_cap, EventSlot,
+    NativeStreamFailure, PendingEvents,
 };
 use super::{CallKey, NativeArguments};
 
@@ -14,10 +15,18 @@ impl NativeArguments {
         policy: &NativeOutputPolicy,
         approved: Option<String>,
     ) -> Result<(), NativeStreamFailure> {
-        let path = ["item", "arguments"];
+        let held = match approved {
+            Some(text) => vec![HeldField {
+                path: vec![
+                    FieldSegment::Key("item"),
+                    FieldSegment::Key("arguments"),
+                ],
+                text,
+            }],
+            None => Vec::new(),
+        };
         let frame = pending.frame_mut(slot).map_err(|failure| self.pending_failure(failure))?;
-        let held = approved.map(|text| (&path[..], text));
-        process_frame_remainder(frame, held, policy, &mut self.observations)?;
+        process_frame_remainder(frame, &held, policy, &mut self.observations)?;
         self.approve_slot(pending, slot)
     }
 
@@ -28,14 +37,15 @@ impl NativeArguments {
         policy: &NativeOutputPolicy,
         arguments: &str,
     ) -> Result<(), NativeStreamFailure> {
-        let path = ["item", "arguments"];
+        let held = [HeldField {
+            path: vec![
+                FieldSegment::Key("item"),
+                FieldSegment::Key("arguments"),
+            ],
+            text: arguments.to_string(),
+        }];
         let frame = pending.frame_mut(slot).map_err(|failure| self.pending_failure(failure))?;
-        process_frame_remainder(
-            frame,
-            Some((&path, arguments.to_string())),
-            policy,
-            &mut self.observations,
-        )
+        process_frame_remainder(frame, &held, policy, &mut self.observations)
     }
 
     pub(super) fn rewrite_arguments_slot(
@@ -45,14 +55,12 @@ impl NativeArguments {
         policy: &NativeOutputPolicy,
         arguments: &str,
     ) -> Result<(), NativeStreamFailure> {
-        let path = ["arguments"];
+        let held = [HeldField {
+            path: vec![FieldSegment::Key("arguments")],
+            text: arguments.to_string(),
+        }];
         let frame = pending.frame_mut(slot).map_err(|failure| self.pending_failure(failure))?;
-        process_frame_remainder(
-            frame,
-            Some((&path, arguments.to_string())),
-            policy,
-            &mut self.observations,
-        )
+        process_frame_remainder(frame, &held, policy, &mut self.observations)
     }
 }
 
@@ -68,18 +76,76 @@ pub(super) fn resolve_delta_slots(
     let Some(approved) = call.approved.clone() else {
         return Err(state.invalid());
     };
-    let path = ["delta"];
-    for (index, slot) in call.delta_slots.iter().enumerate() {
-        let text = if index == 0 { approved.clone() } else { String::new() };
+    let mut offset = 0usize;
+    for slot in call.delta_slots.iter() {
         let frame = pending.frame_mut(*slot).map_err(|failure| state.pending_failure(failure))?;
-        process_frame_remainder(
-            frame,
-            Some((&path, text)),
-            policy,
-            &mut state.observations,
-        )?;
+        let source_bytes = frame.source_bytes();
+        let original = frame
+            .value()
+            .get("delta")
+            .and_then(|value| value.as_str())
+            .ok_or_else(|| state.invalid())?;
+        let escaped_len = serde_json::to_string(original)
+            .map_err(|_| state.invalid())?
+            .len();
+        let cap = staging_output_cap(source_bytes).ok_or_else(|| state.input_limit())?;
+        let overhead = source_bytes
+            .checked_sub(escaped_len)
+            .ok_or_else(|| state.input_limit())?;
+        let budget = cap
+            .checked_sub(overhead)
+            .ok_or_else(|| state.input_limit())?;
+        let text = if offset < approved.len() {
+            let remaining = &approved[offset..];
+            let length = longest_prefix_within_budget(remaining, budget)
+                .map_err(|_| state.invalid())?;
+            offset += length;
+            remaining[..length].to_string()
+        } else {
+            String::new()
+        };
+        let held = [HeldField {
+            path: vec![FieldSegment::Key("delta")],
+            text,
+        }];
+        process_frame_remainder(frame, &held, policy, &mut state.observations)?;
         pending.approve(*slot).map_err(|failure| state.pending_failure(failure))?;
+    }
+    if !call.delta_slots.is_empty() && offset < approved.len() {
+        return Err(state.input_limit());
     }
     call.delta_slots.clear();
     state.put_call(key, call)
+}
+
+fn longest_prefix_within_budget(text: &str, budget: usize) -> Result<usize, ()> {
+    if serde_json::to_string("").map_err(|_| ())?.len() > budget {
+        return Ok(0);
+    }
+    let mut low = 0usize;
+    let mut high = text.len();
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        let boundary = ceil_char_boundary(text, mid);
+        if serde_json::to_string(&text[..boundary]).map_err(|_| ())?.len() <= budget {
+            low = boundary;
+        } else {
+            high = floor_char_boundary(text, boundary - 1);
+        }
+    }
+    Ok(low)
+}
+
+fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
+    while index < text.len() && !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
+}
+
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
 }

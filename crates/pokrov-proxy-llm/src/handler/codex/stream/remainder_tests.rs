@@ -20,7 +20,8 @@ use crate::{
 };
 
 use super::{
-    NativeArguments, NativeFrame, NativeStreamFailureKind, NativeTextState, PendingEvents,
+    NativeArguments, NativeFrame, NativeStreamFailure, NativeStreamFailureKind, NativeTextState,
+    PendingEvents,
 };
 
 fn policy(
@@ -48,6 +49,16 @@ fn event_frame(event_type: &str, mut value: Value) -> NativeFrame {
         continuation: Bytes::new(),
     };
     NativeFrame::parse(frame).expect("frame parses").expect("application frame")
+}
+
+fn accept_text(
+    state: &mut NativeTextState,
+    frame: NativeFrame,
+    pending: &mut PendingEvents,
+    policy: &NativeOutputPolicy,
+) -> Result<(), NativeStreamFailure> {
+    let frame_source_bytes = frame.source_bytes();
+    state.accept(frame, frame_source_bytes, pending, policy)
 }
 
 fn added_function_call(name: &str) -> NativeFrame {
@@ -144,7 +155,7 @@ fn codex_remainder_drops_logprobs_before_emission() {
             }]
         }),
     );
-    state.accept(delta, &mut pending, &plain).expect("delta is accepted");
+    accept_text(&mut state, delta, &mut pending, &plain).expect("delta is accepted");
     let done = event_frame(
         "response.output_text.done",
         json!({
@@ -155,7 +166,7 @@ fn codex_remainder_drops_logprobs_before_emission() {
             "logprobs": [{"token": "safe", "bytes": [115, 101, 99, 114, 101, 116]}]
         }),
     );
-    state.accept(done, &mut pending, &plain).expect("done is accepted");
+    accept_text(&mut state, done, &mut pending, &plain).expect("done is accepted");
     let frames = pending.drain_ready();
     assert_eq!(frames.len(), 2);
     for frame in &frames {
@@ -184,7 +195,7 @@ fn codex_remainder_drops_logprobs_before_scrub_renames_key() {
             "logprobs": [{"token": "safe", "bytes": [108, 111, 103, 112]}]
         }),
     );
-    state.accept(delta, &mut pending, &plain).expect("delta is accepted");
+    accept_text(&mut state, delta, &mut pending, &plain).expect("delta is accepted");
     let frames = pending.drain_ready();
     assert_eq!(frames.len(), 1);
     let encoded = frames[0].encode(64 * 1024).expect("frame encodes");
@@ -320,21 +331,8 @@ fn codex_remainder_blocks_side_field_on_text_delta() {
             "provider_extra": "BLOCK-ME"
         }),
     );
-    state
-        .accept(delta, &mut pending, &blocking)
-        .expect("delta is held until field completion");
-    let done = event_frame(
-        "response.output_text.done",
-        json!({
-            "item_id": "msg_1",
-            "output_index": 0,
-            "content_index": 0,
-            "text": "safe"
-        }),
-    );
-    let failure = state
-        .accept(done, &mut pending, &blocking)
-        .expect_err("blocked side field must fail before release");
+    let failure = accept_text(&mut state, delta, &mut pending, &blocking)
+        .expect_err("blocked side field must fail at the delta frame");
     assert_eq!(failure.kind(), NativeStreamFailureKind::PolicyBlocked);
     assert!(pending.drain_ready().is_empty(), "no frame may release");
 }
